@@ -1,0 +1,20 @@
+{
+  "fill" : { "solid" : "srgb:1.0,1.0,1.0,1.0" },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "image-name" : "Case.svg",
+          "name" : "工具箱",
+          "fill-specializations" : [
+            { "value" : { "solid" : "srgb:0.20,0.20,0.20,1.0" } },
+            { "appearance" : "dark", "value" : { "solid" : "srgb:0.945,0.945,0.945,1.0" } }
+          ]
+        }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.14 },
+      "translucency" : { "enabled" : true, "value" : 0.10 }
+    }
+  ],
+  "supported-platforms" : { "circles" : [ "watchOS" ], "squares" : "shared" }
+}

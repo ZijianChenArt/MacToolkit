@@ -1,0 +1,25 @@
+# Installed apps, build products, local captures and test runs
+*.app/
+.DS_Store
+*.log
+*.html
+*.zip
+*.dmg
+*.xcuserstate
+*.dSYM/
+.swiftpm/
+.build/
+__pycache__/
+/work/*
+!/work/qa/
+/work/qa/*
+!/work/qa/*.swift
+!/work/qa/*.sh
+/使用说明.md
+# Local signing credentials
+.env*
+*.key
+*.p8
+*.pem
+*.p12
+*.mobileprovision
