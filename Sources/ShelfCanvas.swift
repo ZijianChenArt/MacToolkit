@@ -16,6 +16,7 @@ final class ShelfCanvas: ShelfDropView {
     var cameraHeight: CGFloat = 0
     var compactExtension: CGFloat = 0
     var compactRight: CGFloat = 0
+    weak var compactCaption: NSView?
 
     private let glass = NSGlassEffectView()
     private let lens = ShelfFlippedView()
@@ -41,6 +42,7 @@ final class ShelfCanvas: ShelfDropView {
     private var destination: CGFloat = 0
     private var animationCompletion: (() -> Void)?
     private var reduceMotion = false
+    private var opaqueBackdrop = false
     private var dropActive = false
     private var retrieving = false
 
@@ -235,6 +237,16 @@ final class ShelfCanvas: ShelfDropView {
         lens.frame = glass.bounds
         lens.layer?.cornerRadius = r
         shade.frame = CGRect(x: 0, y: extra, width: width, height: height)
+        // Match the idle external capsule at both ends. Grow the material
+        // and its gradient with the lens, independent of the file hit areas.
+        let material = floating && !opaqueBackdrop ? smooth(depth) : 1
+        let idle = ShelfLayout.compactGlassOpacity
+        glass.alphaValue = idle + (1 - idle) * material
+        shade.opacity = Float(material)
+        if let caption = compactCaption {
+            caption.setFrameOrigin(NSPoint(x: (bounds.width - caption.frame.width) / 2, y: 0))
+            caption.alphaValue = compactExtension > 0 ? 1 - smooth(depth / 0.46) : 0
+        }
         shoulders.isHidden = floating
         cameraCore.isHidden = floating
         if !floating {
@@ -254,7 +266,7 @@ final class ShelfCanvas: ShelfDropView {
         // Keep the file row fixed to the screen while the glass opens around it.
         // The lens clips both material overlays and controls to the same shape.
         content.frame = contentArea.offsetBy(dx: -rect.minX, dy: extra - (showingFiles ? 0 : 6 * (1 - reveal)))
-        alphaValue = reduceMotion ? progress : (!floating || destination == 1 ? 1 : min(1, progress * 8))
+        alphaValue = reduceMotion ? progress : (!floating || destination == 1 || compactExtension > 0 ? 1 : min(1, progress * 8))
     }
 
     func releaseContent() {
@@ -264,7 +276,21 @@ final class ShelfCanvas: ShelfDropView {
         files.removeAll()
     }
 
-    func present(files incomingFiles: [ShelfFile], incoming: Bool, dropped: Bool = false) {
+    func discardStaleContent(for current: [ShelfFile]) {
+        if !files.isEmpty && !files.elementsEqual(current, by: { $0.id == $1.id }) { releaseContent() }
+    }
+
+    func present(files incomingFiles: [ShelfFile], incoming: Bool, dropped: Bool = false, reusePage: Bool = false) {
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        // Keep at most one rendered page per screen. Reuse it on hover and
+        // reversal, but rebuild after a rename, page change, new drop or removal.
+        if reusePage, !incoming, !dropped, !dropActive, !tiles.isEmpty, opaque == opaqueBackdrop,
+           files.elementsEqual(incomingFiles, by: { $0.id == $1.id }),
+           tiles.allSatisfy({ $0.toolTip == $0.file.displayURL.path }) {
+            refreshSelection()
+            render()
+            return
+        }
         releaseContent()
         dropActive = incoming
         files = incomingFiles
@@ -276,7 +302,7 @@ final class ShelfCanvas: ShelfDropView {
         selected.formIntersection(Set(files.map(\.id)))
         page = min(page, max(0, (files.count - 1) / pageSize))
         content.frame = contentArea
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        opaqueBackdrop = opaque
         // The controls live inside glass. Make their background opaque for
         // Reduce Transparency instead of hiding the entire view hierarchy.
         if floating { shade.locations = [0, 0.12, 0.35, 0.77] }

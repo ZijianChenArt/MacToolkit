@@ -2,7 +2,7 @@
 
 一款运行在菜单栏的 macOS 小工具。把文件拖到屏幕上方暂存，在另一扇窗口或另一块屏幕取回。也可以分别设置鼠标和触控板的滚动方向，或把外设快捷键映射为常用按键。
 
-[下载最新版本](https://github.com/ZijianChenArt/MacToolkit/releases/latest) · [1.3.0 安装包](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.0/MacToolkit-1.3.0.zip) · [更新记录](CHANGELOG.md)
+[下载最新版本](https://github.com/ZijianChenArt/MacToolkit/releases/latest) · [1.3.1 安装包](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.1/MacToolkit-1.3.1.zip) · [更新记录](CHANGELOG.md)
 
 ![内屏刘海暂存区展开，示例背景和文件](docs/shelf.png)
 
@@ -10,7 +10,7 @@
 
 需要 Apple 芯片和 macOS 26 或更高版本。下载发行页中的 `MacToolkit-版本号.zip`，解压后将「Mac 工具集.app」移到「应用程序」文件夹，再打开。菜单栏的工具箱图标可进入设置。
 
-1.3.0 使用本地签名，尚未经过 Apple Developer ID 签名和公证。macOS 可能阻止首次启动，请先核对来源及发行页的 SHA-256。可参阅 [Apple 对打开第三方应用的说明](https://support.apple.com/zh-cn/102445)。也可从本仓库自行构建。
+1.3.1 使用本地签名，尚未经过 Apple Developer ID 签名和公证。macOS 可能阻止首次启动，请先核对来源及发行页的 SHA-256。可参阅 [Apple 对打开第三方应用的说明](https://support.apple.com/zh-cn/102445)。也可从本仓库自行构建。
 
 ## 使用
 

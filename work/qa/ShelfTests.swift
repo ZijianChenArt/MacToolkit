@@ -266,12 +266,21 @@ private extension ShelfController {
                 c.check(d.qaFixedCenters(earlyCenters), "75ms file centers match settled screen coordinates")
             }
             let settledCenters = d.qaCenters
+            let settledTiles = d.qaVisibleTiles.map(ObjectIdentifier.init)
             c.check(active === d && d.qaOpen && list.files.map(\.id) == ids,
                     "stale exit and cleanup leave committed references intact")
             qaMove(d.qaOutside)
             await pauseMS(775)
             c.check(active == nil && d.badge.isVisible && !d.panel.isVisible, "can leave after first drop")
             c.check(!d.panel.isKeyWindow && !d.panel.canBecomeKey, "focus released when panel was dismissed")
+            if !d.anchor.hasNotch, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                let effect = d.badgeView.qaChildren.compactMap { $0 as? NSGlassEffectView }.first
+                c.check(effect?.style == .clear && effect?.alphaValue == ShelfLayout.compactGlassOpacity
+                        && !d.badge.isKeyWindow && !d.badge.canBecomeKey,
+                        "compact material blends with desktop without key focus")
+                c.check(d.badgeView.qaChildren.contains { $0 is NSTextField && $0.alphaValue == 1
+                    && !($0.isDescendant(of: effect ?? d.badgeView)) }, "compact count stays at full contrast")
+            }
             let hover = d.anchor.hover
             let outer = NSPoint(x: delayed ? hover.minX + 2 : hover.maxX - 2, y: hover.minY + 2)
             let hovered = CACurrentMediaTime()
@@ -289,6 +298,8 @@ private extension ShelfController {
             c.check(!d.badge.frame.contains(outer) && active === d && d.qaOpen,
                     "new hover corner outside visible badge opens shelf")
             c.check(d.panel.isKeyWindow, "hover focuses the reopened shelf without a click")
+            c.check(d.qaVisibleTiles.map(ObjectIdentifier.init) == settledTiles,
+                    "reopening the same file page reuses its five original tiles")
             qaMove(d.qaOutside)
             await pauseMS(775)
             c.check(active == nil && !d.panel.isVisible && d.badge.isVisible, "leaving expanded hover region retracts")
@@ -298,6 +309,8 @@ private extension ShelfController {
         if active != nil { collapse() }
         if displays.contains(where: { $0.closing }) { await pauseMS(365) }
         c.check(count == 0 && displays.allSatisfy(\.qaIdle), "ready for a fresh drag")
+        c.check(displays.allSatisfy { !$0.canvas.qaChildren.contains(where: { $0 is ShelfTile }) },
+                "empty shelf discards cached tiles on both displays")
     }
 
     func qaBatch(_ d: ShelfDisplay, _ x: TestDrag, _ urls: [URL], _ c: ShelfChecks) async {

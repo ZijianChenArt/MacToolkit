@@ -39,6 +39,7 @@ struct ShelfList {
 }
 
 enum ShelfLayout {
+    static let compactGlassOpacity: CGFloat = 0.40
     static let panelWidth: CGFloat = 496
     static let contentHeight: CGFloat = 144
     static let previewHeight: CGFloat = 108
@@ -174,8 +175,7 @@ final class ShelfController: NSObject, ObservableObject {
         if displays.isEmpty { configureDisplays() }
         let target = displays.first { $0.screen.frame.contains(NSEvent.mouseLocation) } ?? displays.first
         guard let target else { return }
-        show(target, incoming: false)
-        target.panel.focusForInteraction()
+        show(target, incoming: false, requestFocus: true)
         closeAfterPreview = true
         dismiss(after: 4)
     }
@@ -316,7 +316,10 @@ final class ShelfController: NSObject, ObservableObject {
         if count != list.files.count { count = list.files.count }
         if enabled && count > 0 { startHover() } else { stopHover() }
         for display in displays {
-            display.badgeView.update(count, folder: count == 1 && list.files.first?.url.hasDirectoryPath == true)
+            let folder = count == 1 && list.files.first?.url.hasDirectoryPath == true
+            display.badgeView.update(count, folder: folder)
+            display.caption?.update(count, folder: folder)
+            if !display.panel.isVisible { display.canvas.discardStaleContent(for: list.files) }
             if enabled && count > 0 && !armed && display !== active && !display.closing {
                 if !display.badge.isVisible {
                     display.awaitExit = !display.canReverseClose && display.anchor.hover.contains(pointerLocation())
@@ -390,23 +393,21 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     private func revealFiles(_ display: ShelfDisplay) {
-        show(display, incoming: false)
         // Ask once on intentional entry, never on mouse movement within the
         // panel. Leave active typing and the settings field editor alone.
-        if keyboardIdle() >= 0.5, !(NSApp.keyWindow?.firstResponder is NSTextView) {
-            display.panel.focusForInteraction()
-        }
+        let focus = keyboardIdle() >= 0.5 && !(NSApp.keyWindow?.firstResponder is NSTextView)
+        show(display, incoming: false, requestFocus: focus)
         trackPointer(display)
     }
 
-    fileprivate func show(_ display: ShelfDisplay, incoming: Bool, dropped: Bool = false) {
+    fileprivate func show(_ display: ShelfDisplay, incoming: Bool, dropped: Bool = false, requestFocus: Bool = false) {
         guard exporting.isEmpty, displays.contains(where: { $0 === display }) else { return }
         clearHover()
         if active !== display { collapse() }
         cancelDismiss()
         closeAfterPreview = false
         active = display
-        display.open(files: list.files, incoming: incoming, allowDrop: enabled, dropped: dropped)
+        display.open(files: list.files, incoming: incoming, allowDrop: enabled, dropped: dropped, requestFocus: requestFocus)
     }
 
     private func cancelDismiss() {
@@ -498,7 +499,7 @@ final class ShelfController: NSObject, ObservableObject {
     private func updateList() {
         refreshBadges()
         if count == 0 { collapse() }
-        else { active?.canvas.present(files: list.files, incoming: false) }
+        else { active?.canvas.present(files: list.files, incoming: false, reusePage: true) }
     }
 
     func beginExport(_ ids: Set<UUID>) -> Bool {
@@ -602,6 +603,7 @@ private final class ShelfDisplay {
     let badge: ShelfPanel
     let badgeView: ShelfBadge
     let cue: ShelfCapsule?
+    let caption: ShelfCapsule?
     let canvas = ShelfCanvas()
     weak var owner: ShelfController?
     var incoming = false
@@ -623,6 +625,8 @@ private final class ShelfDisplay {
         anchor = a
         let receiver = ShelfDropView()
         badgeView = ShelfBadge(anchor: a)
+        caption = a.hasNotch ? nil : ShelfCapsule(frame: NSRect(origin: .zero, size: a.badge.size),
+                                                  hint: false, captionOnly: true)
         if a.hasNotch { cue = nil } else {
             let pill = ShelfCapsule(frame: NSRect(x: (a.trigger.width - a.neck) / 2,
                 y: a.panelTop - a.trigger.minY - 32, width: a.neck, height: 32), hint: true)
@@ -645,10 +649,14 @@ private final class ShelfDisplay {
         canvas.neck = a.neck
         canvas.floating = !a.hasNotch
         canvas.cameraHeight = a.cameraHeight
+        if let caption {
+            caption.alphaValue = 0
+            canvas.addSubview(caption)
+            canvas.compactCaption = caption
+        }
         badgeView.activate = { [weak self] in
             guard let self, self.badge.isVisible else { return }
-            self.owner?.show(self, incoming: false)
-            self.panel.focusForInteraction()
+            self.owner?.show(self, incoming: false, requestFocus: true)
         }
     }
 
@@ -679,9 +687,12 @@ private final class ShelfDisplay {
         setTargetFrame(anchor.trigger)
     }
 
-    func open(files: [ShelfFile], incoming: Bool, allowDrop: Bool, dropped: Bool) {
+    func open(files: [ShelfFile], incoming: Bool, allowDrop: Bool, dropped: Bool, requestFocus: Bool = false) {
         let expanded = panel.isVisible && !closing
-        if expanded && self.incoming == incoming && !dropped { return }
+        if expanded && self.incoming == incoming && !dropped {
+            if requestFocus { panel.focusForInteraction() }
+            return
+        }
         self.incoming = incoming
         let retrieving = !incoming && !files.isEmpty && !dropped
         canReverseClose = false
@@ -692,7 +703,6 @@ private final class ShelfDisplay {
             canvas.compactRight = retrieving && anchor.hasNotch ? ShelfLayout.countWing : 0
             canvas.neck = anchor.hasNotch || incoming ? anchor.neck : anchor.badge.width
         }
-        badge.orderOut(nil)
         let frame = anchor.frame(height: !incoming && files.isEmpty ? ShelfLayout.previewHeight : ShelfLayout.contentHeight)
         let routed = incoming && target.isVisible
         if routed { setTargetFrame(anchor.trigger.union(frame)) }
@@ -700,10 +710,12 @@ private final class ShelfDisplay {
         if !allowDrop || routed { canvas.unregisterDraggedTypes() }
         else if canvas.registeredDraggedTypes.isEmpty { canvas.registerForDraggedTypes([.fileURL]) }
         panel.setFrame(frame, display: false)
-        canvas.present(files: files, incoming: incoming, dropped: dropped)
+        canvas.present(files: files, incoming: incoming, dropped: dropped, reusePage: retrieving)
+        // Complete the key transition at compact size, before the first
+        // expansion tick. Never put the glass on top of the drag receiver.
         panel.orderFrontRegardless()
-        // A file drag requests focus on entry, never on every update.
-        if incoming { panel.focusForInteraction() }
+        if incoming || requestFocus { panel.focusForInteraction() }
+        badge.orderOut(nil)
         if !expanded { canvas.expand(retrieving: retrieving) }
     }
 
@@ -720,7 +732,8 @@ private final class ShelfDisplay {
             guard let self else { return }
             self.panel.orderOut(nil)
             self.cue?.isHidden = self.target.isVisible && self.completedDrag != nil
-            self.canvas.releaseContent()
+            // refreshBadges discards the page when its file IDs change.
+            if !returningToBadge { self.canvas.releaseContent() }
             self.closing = false
             completion()
         }
@@ -817,7 +830,7 @@ private final class ShelfCapsule: NSView {
     private let hint: Bool
     private let attached: Bool
     private let surface = NSView()
-    init(frame: NSRect, hint: Bool, attached: Bool = false) {
+    init(frame: NSRect, hint: Bool, attached: Bool = false, captionOnly: Bool = false) {
         self.hint = hint
         self.attached = attached
         super.init(frame: frame)
@@ -844,17 +857,21 @@ private final class ShelfCapsule: NSView {
             ring.addSubview(label)
             update(1)
             return
-        } else {
+        } else if !captionOnly {
             let glass = NSGlassEffectView(frame: bounds)
             glass.cornerRadius = bounds.height / 2
             glass.style = .clear
             surface.layer?.cornerRadius = glass.cornerRadius
             if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
                 surface.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+            } else {
+                // Blend the inactive material with the live desktop. Keep the
+                // glyphs at full contrast and leave the typing window key.
+                glass.alphaValue = ShelfLayout.compactGlassOpacity
             }
-            glass.contentView = surface
             addSubview(glass)
         }
+        addSubview(surface)
         icon.image = NSImage(systemSymbolName: hint ? "tray.and.arrow.down.fill" : "tray.fill",
                              accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight:.medium))
         icon.contentTintColor = .white
