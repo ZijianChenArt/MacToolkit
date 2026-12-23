@@ -73,7 +73,7 @@ private struct ModuleRows: View {
     var body: some View {
         VStack(spacing:0) {
             ForEach(Pane.modules) { pane in
-                if pane != .scroll { Divider() }
+                if pane != Pane.modules.first { Divider() }
                 HStack(spacing:12) {
                     Button {
                         m.navigate(pane)
@@ -155,7 +155,7 @@ struct SettingsRoot: View {
         let terms = ["登录 启动 后台 权限 自动 更新 版本 通用 菜单栏", "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
                      "刘海 灵动岛 暂存 文件 外接 屏幕 扩展 拖放 预览", "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘"]
         let needle = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return Pane.allCases.filter { needle.isEmpty || ($0.title + " " + terms[$0.rawValue]).localizedCaseInsensitiveContains(needle) }
+        return (Pane.modules + [.home]).filter { needle.isEmpty || ($0.title + " " + terms[$0.rawValue]).localizedCaseInsensitiveContains(needle) }
     }
     var body: some View {
         HStack(spacing:0) {
@@ -181,7 +181,7 @@ struct SettingsRoot: View {
                         .background(item == m.pane ? (active ? Color.accentColor.mix(with:Color(nsColor:.selectedContentBackgroundColor),by:0.43) : Color.primary.opacity(scheme == .dark ? 0.10 : 0.055)) : Color.clear,in:.rect(cornerRadius:7))
                         .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityAddTraits(m.pane == item ? .isSelected : [])
-                    .padding(.bottom,item == .home && query.isEmpty ? 11 : 0)
+                    .padding(.top,item == .home && query.isEmpty ? 11 : 0)
                 }
                 if filtered.isEmpty {
                     Text("没有匹配的设置").foregroundStyle(Color.detailLabel).padding(10)

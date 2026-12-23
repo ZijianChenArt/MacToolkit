@@ -9,7 +9,7 @@ enum Pane: Int, CaseIterable, Identifiable {
     var title: String { ["通用", "滚动方向", "刘海暂存", "按键映射"][rawValue] }
     var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill"][rawValue] }
     var hue: Color { [.blue, .blue, .teal, .indigo][rawValue] }
-    static var modules: [Pane] { [.scroll, .shelf, .keys] }
+    static var modules: [Pane] { [.shelf, .scroll, .keys] }
     var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled"][rawValue] }
 }
 

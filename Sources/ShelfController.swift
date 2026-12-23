@@ -8,14 +8,21 @@ struct ShelfFile: Identifiable {
     let reference: NSURL?
     // Keep the original drop URL in protected locations. Avoid file references,
     // existence probes and Quick Look requests that can touch the parent folder.
+    static func isCloudLocation(_ url: URL) -> Bool {
+        let path = url.standardized.path.lowercased()
+        let library = NSHomeDirectory().lowercased() + "/library/"
+        return ["mobile documents", "cloudstorage"].contains {
+            path == library + $0 || path.hasPrefix(library + $0 + "/")
+        }
+    }
     static func usesPathOnly(_ url: URL) -> Bool {
         let path = url.standardized.path.lowercased()
         let home = NSHomeDirectory().lowercased()
-        let roots = ["desktop", "documents", "downloads"].flatMap {
-            [home + "/" + $0, home + "/library/mobile documents/com~apple~clouddocs/" + $0]
-        }
-        return path == "/volumes" || path.hasPrefix("/volumes/") ||
-            roots.contains { path == $0 || path.hasPrefix($0 + "/") }
+        return isCloudLocation(url) || path == "/volumes" || path.hasPrefix("/volumes/") ||
+            ["desktop", "documents", "downloads"].contains {
+                let root = home + "/" + $0
+                return path == root || path.hasPrefix(root + "/")
+            }
     }
     // Owned only by a live shelf entry. Do not cache by path after removal.
     final class Preview {
@@ -116,8 +123,10 @@ struct ShelfAnchor {
                          width: zoneWidth, height: screen.frame.maxY - bottom)
     }
     func frame(height: CGFloat) -> NSRect {
-        NSRect(x: center - ShelfLayout.panelWidth / 2, y: top - height,
-               width: ShelfLayout.panelWidth, height: height + cameraHeight)
+        // Reserve space on both sides of wider camera housings.
+        let width = hasNotch ? max(ShelfLayout.panelWidth, ceil(neck / 2) * 2 + 284) : ShelfLayout.panelWidth
+        return NSRect(x: center - width / 2, y: top - height,
+                      width: width, height: height + cameraHeight)
     }
 
     enum Arrival { case open, settle, ignore }
@@ -603,6 +612,10 @@ final class ShelfController: NSObject, ObservableObject {
             guard ShelfFile.usesPathOnly(item) else { return false }
         }
         guard !ShelfFile.usesPathOnly(home.appending(path: "Desktop-other/example.txt", directoryHint: .notDirectory)) else { return false }
+        for folder in ["Library/Mobile Documents/com~apple~CloudDocs/Art", "Library/CloudStorage/Example"] {
+            let cloud = home.appending(path: folder + "/test.png", directoryHint: .notDirectory)
+            guard ShelfFile.isCloudLocation(cloud), ShelfFile(cloud).reference == nil else { return false }
+        }
         var items = ShelfList()
         let first = URL(fileURLWithPath: "/tmp/shelf-one")
         let second = URL(fileURLWithPath: "/tmp/shelf-two")
@@ -788,7 +801,7 @@ private final class ShelfDisplay {
             canvas.compactRight = retrieving && anchor.hasNotch ? ShelfLayout.countWing : 0
             canvas.neck = anchor.hasNotch || incoming ? anchor.neck : anchor.badge.width
         }
-        let frame = anchor.frame(height: !incoming && files.isEmpty ? ShelfLayout.previewHeight : ShelfLayout.contentHeight)
+        let frame = anchor.frame(height: anchor.hasNotch || (!incoming && files.isEmpty) ? ShelfLayout.previewHeight : ShelfLayout.contentHeight)
         let routed = incoming && target.isVisible
         if routed { setTargetFrame(anchor.trigger.union(frame)) }
         panel.ignoresMouseEvents = routed
