@@ -69,13 +69,13 @@ struct KeyRulesView: View {
             HStack {
                 Text("映射规则").font(.headline)
                 Spacer()
-                Button("添加规则…") { edit(nil) }.buttonStyle(.glass(.clear))
+                Button("添加规则…") { edit(nil) }
                     .controlSize(.regular).accessibilityIdentifier("add-key-rule")
             }
             VStack(spacing: 0) {
                 if engine.rules.isEmpty {
                     Text("还没有映射规则。添加规则后，可用外设的快捷键触发应用的快捷键。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.detailLabel)
                         .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                         .padding(.horizontal, 10)
                 } else {
@@ -87,7 +87,7 @@ struct KeyRulesView: View {
             }
             .systemGroup()
             Text("实体键盘区分左右修饰键。外设没有提供左右信息时，按组合键匹配。若要触发不同动作，请给外设分配不同的快捷键。")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(Color.detailLabel)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 2)
         }
@@ -108,18 +108,18 @@ struct KeyRulesView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(rule.trigger.display)  →  \(rule.command.display)")
                         .font(.body)
-                        .foregroundStyle(rule.enabled ? .primary : .secondary)
+                        .foregroundStyle(rule.enabled ? Color.primary : Color.detailLabel)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(rule.mode == .click ? "单击，松开时发送一次" : "按住，松开时同步释放")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(Color.detailLabel)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("编辑映射规则")
-            Button("编辑…") { edit(rule) }.buttonStyle(.glass(.clear))
+            Button("编辑…") { edit(rule) }
                 .accessibilityLabel("编辑 \(rule.trigger.display) 的映射")
                 .controlSize(.small).accessibilityIdentifier("edit-key-rule")
             Toggle("启用 \(rule.trigger.display)", isOn: Binding(get: { rule.enabled }, set: { enabled in
@@ -250,7 +250,7 @@ private struct KeyEditor: View {
                 .systemGroup()
                 help
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.detailLabel)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 51, alignment: .topLeading)
                     .padding(.horizontal, 2)
@@ -258,17 +258,16 @@ private struct KeyEditor: View {
             HStack(spacing: 8) {
                 if draft.existing {
                     Button("删除规则…", role: .destructive) { confirmDelete = true }
-                        .buttonStyle(.glass(.clear))
                         .disabled(recorder.target != nil)
                 }
                 Spacer()
-                Button("取消") { dismiss() }.buttonStyle(.glass(.clear)).keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存") {
                     guard let rule = draft.rule, issue == nil else { return }
                     engine.save(rule)
                     dismiss()
                 }
-                .buttonStyle(.glass(.clear)).keyboardShortcut(.defaultAction)
+                .keyboardShortcut(.defaultAction)
                 .disabled(draft.rule == nil || issue != nil || recorder.target != nil)
             }
         }
@@ -317,7 +316,7 @@ private struct KeyEditor: View {
                     if let seconds = recorder.measured {
                         Text("检测到按住 \(seconds.formatted(.number.precision(.fractionLength(2)))) 秒。" +
                              (seconds < 0.2 ? "若实际按得更久，请换键或改用单击。" : "可再次录入，核对时长。"))
-                            .foregroundStyle(seconds < 0.2 ? Color.orange : Color.secondary)
+                            .foregroundStyle(seconds < 0.2 ? Color.orange : Color.detailLabel)
                     } else {
                         Text("录入触发键时，可分别按住 1 秒和 3 秒，核对外设是否同步松开。")
                     }
@@ -336,7 +335,7 @@ private struct KeyEditor: View {
             Text(slot.rawValue).fixedSize()
             Spacer(minLength: 0)
             Text(shown?.display ?? (active ? "请按键…" : "未设置"))
-                .foregroundStyle(active ? Color.accentColor : (shown == nil ? Color.secondary : Color.primary))
+                .foregroundStyle(active ? Color.accentColor : (shown == nil ? Color.detailLabel : Color.primary))
                 .multilineTextAlignment(.trailing)
                 .fixedSize(horizontal: false, vertical: true)
             Button(active ? "取消录入" : "录入…") {
@@ -349,7 +348,7 @@ private struct KeyEditor: View {
                     }
                 }
             }
-            .buttonStyle(.glass(.clear)).fixedSize()
+            .fixedSize()
             .accessibilityLabel((active ? "取消录入" : "录入") + slot.rawValue)
             .controlSize(.small).accessibilityIdentifier(slot == .trigger ? "record-trigger" : "record-command")
         }

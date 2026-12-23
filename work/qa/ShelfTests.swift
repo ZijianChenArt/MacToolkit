@@ -49,6 +49,16 @@ private extension ShelfDisplay {
         c.check(matches(a.hover, hover), "hover region extends 40pt either side and 68pt below top inset")
         c.check(a.approach.contains(a.hover) && a.approach.minY == a.hover.minY - 42,
                 "42pt approach margin without changing the visible badge")
+        for gap: CGFloat in [7, 12, 25, 40] {
+            let point = NSPoint(x: a.center, y: a.badge.minY - gap)
+            for dt in [0.001, 0.008, 0.016, 0.05] {
+                let from = NSPoint(x: point.x, y: point.y - max(1, 200 * dt))
+                c.check(a.arrival(at: point, from: from, elapsed: dt) == .ignore, "slow rise gap=\(gap) dt=\(dt)")
+            }
+            c.check(a.arrival(at: point, from: nil, elapsed: 0) == .ignore, "rest outside narrow strip")
+        }
+        let closePoint = NSPoint(x: a.center, y: a.badge.minY - 6)
+        c.check(a.arrival(at: closePoint, from: NSPoint(x: closePoint.x, y: closePoint.y - 1), elapsed: 0.02) == .open, "slow rise at 6pt")
         let approachPoint = NSPoint(x: a.badge.midX, y: a.hover.minY - 25)
         for sign: CGFloat in [-1, 1] {
             let diagonal = NSPoint(x: approachPoint.x + sign * 12, y: approachPoint.y - 18)
@@ -282,7 +292,11 @@ private extension ShelfController {
                     && !($0.isDescendant(of: effect ?? d.badgeView)) }, "compact count stays at full contrast")
             }
             let hover = d.anchor.hover
-            let outer = NSPoint(x: delayed ? hover.minX + 2 : hover.maxX - 2, y: hover.minY + 2)
+            let far = NSPoint(x: delayed ? hover.minX + 2 : hover.maxX - 2, y: hover.minY + 2)
+            qaMove(far)
+            await pauseMS(110)
+            c.check(active == nil && hoverWork == nil, "pausing at old hover corner does not open")
+            let outer = NSPoint(x: d.anchor.badge.midX, y: d.anchor.badge.minY - 4)
             let hovered = CACurrentMediaTime()
             qaMove(outer)
             if !delayed {
@@ -296,7 +310,7 @@ private extension ShelfController {
                 await pauseMS(395)
             }
             c.check(!d.badge.frame.contains(outer) && active === d && d.qaOpen,
-                    "new hover corner outside visible badge opens shelf")
+                    "strip just below visible badge opens shelf")
             c.check(d.panel.isKeyWindow, "hover focuses the reopened shelf without a click")
             c.check(d.qaVisibleTiles.map(ObjectIdentifier.init) == settledTiles,
                     "reopening the same file page reuses its five original tiles")
@@ -536,6 +550,17 @@ private extension ShelfController {
         enabled = true
         configureDisplays()
         c.check(Self.selfTest(), "ShelfController.selfTest")
+        let fixture = files[0]
+        let frame = CGContext(data: nil, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 384,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        var cache = ShelfList()
+        cache.add([fixture], fromDock: true, supplied: [fixture: frame])
+        c.check(cache.files.first?.preview.frame === frame, "Dock uses supplied pixels")
+        cache.add([fixture], fromDock: true)
+        c.check(cache.files.first?.preview.frame === frame, "Dock reuses live preview")
+        cache.remove(Set(cache.files.map(\.id)))
+        cache.add([fixture], fromDock: true)
+        c.check(cache.files.first?.preview.frame == nil, "no preview retained after removal")
         for d in displays {
             print("DISPLAY", d.qaName, d.screen.frame, "camera", d.anchor.cameraHeight, "badge", d.anchor.badge)
         }

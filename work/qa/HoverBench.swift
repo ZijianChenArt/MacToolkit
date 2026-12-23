@@ -4,7 +4,7 @@ private extension ShelfCanvas {
     var benchOpacity: CGFloat { content.alphaValue }
 }
 
-private enum HoverPath: String, CaseIterable { case approach, direct, sweep }
+private enum HoverPath: String, CaseIterable { case approach, direct, sweep, slowStop }
 
 private struct HoverRecord {
     var panel: Double?
@@ -28,7 +28,7 @@ private extension ShelfController {
         let wing = a.center + a.neck / 2
         let badge = NSPoint(x: notch ? (wing + a.badge.maxX) / 2 : a.badge.midX, y: a.badge.midY)
         let span = min(430, frame.width * 0.4)
-        let startPoint = path == .sweep ? NSPoint(x: a.center - span, y: frame.maxY - 15) : center
+        let startPoint = path == .slowStop ? NSPoint(x: a.center, y: a.badge.minY - 80) : path == .sweep ? NSPoint(x: a.center - span, y: frame.maxY - 15) : center
         ShelfTestInput.mouseLocation = startPoint
         list.add(files)
         refreshBadges()
@@ -39,13 +39,15 @@ private extension ShelfController {
         let started = CACurrentMediaTime()
         var crossed: Double?, visible: Double?, half: Double?
         var previous = startPoint
-        let duration: Double = path == .direct ? 0 : 0.22
+        let duration: Double = path == .direct ? 0 : path == .slowStop ? 0.65 : 0.22
         while true {
             let now = CACurrentMediaTime()
             let elapsed = now - started
             let t = CGFloat(min(1, elapsed / max(0.001, duration)))
             let point: NSPoint
             switch path {
+            case .slowStop:
+                point = NSPoint(x: a.center, y: startPoint.y + 68 * t)
             case .approach:
                 point = NSPoint(x: a.center, y: center.y + (a.top - 4 - center.y) * t)
             case .direct:
@@ -64,7 +66,7 @@ private extension ShelfController {
                 if visible == nil { visible = sampled }
                 if half == nil && d.canvas.benchOpacity >= 0.5 { half = sampled }
             }
-            if path == .sweep {
+            if path == .sweep || path == .slowStop {
                 // Continue sampling after exit to count a timer firing on stale coordinates.
                 if elapsed >= duration + 0.4 { break }
             } else if (crossed != nil && half != nil && elapsed >= duration) || elapsed > duration + 1.4 {
@@ -72,7 +74,7 @@ private extension ShelfController {
             }
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
-        if path == .sweep { return HoverRecord(fired: visible != nil) }
+        if path == .sweep || path == .slowStop { return HoverRecord(fired: visible != nil) }
         guard let reference = crossed else { return nil }
         return HoverRecord(panel: visible.map { ($0 - reference) * 1000 },
                            content: half.map { ($0 - reference) * 1000 }, fired: visible != nil)
@@ -105,9 +107,9 @@ private extension ShelfController {
                     }
                     results.append(record)
                 }
-                if path == .sweep {
+                if path == .sweep || path == .slowStop {
                     let hits = results.filter(\.fired).count
-                    print(screen, "sweep false_opens=\(hits)/\(results.count)")
+                    print(screen, path.rawValue, "false_opens=\(hits)/\(results.count)")
                     if hits != 0 { ok = false }
                 } else {
                     let panels = results.compactMap(\.panel), contents = results.compactMap(\.content)

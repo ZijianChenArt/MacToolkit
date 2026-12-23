@@ -2,33 +2,48 @@ import AppKit
 import SwiftUI
 import ServiceManagement
 
+extension Color {
+    // Keep small labels readable even when the window isn't key.
+    static var detailLabel: Color { .secondary.mix(with: .primary, by: 0.5) }
+}
+
 extension View {
     func systemSwitch() -> some View {
         labelsHidden().toggleStyle(.switch).controlSize(.small).fixedSize()
     }
 
     func systemGroup() -> some View {
-        frame(maxWidth:.infinity, alignment:.leading)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.35), in:.rect(cornerRadius:11))
+        let shape = RoundedRectangle(cornerRadius: 11)
+        return frame(maxWidth:.infinity, alignment:.leading)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.55), in: shape)
+            .background(shape.strokeBorder(.primary.opacity(0.10), lineWidth: 1))
     }
 
-    func toolkitGlass(radius: CGFloat) -> some View {
-        modifier(ToolkitGlass(radius: radius))
+    func toolkitGlass(radius: CGFloat, fillOpacity: Double = 0.76) -> some View {
+        modifier(ToolkitGlass(radius: radius, fillOpacity: fillOpacity))
     }
 }
 
-// A single, full-strength material per window. Only the reading surface
-// provides contrast. No additional sidebar blur or faded window opacity.
+// Use one glass surface per window. The fill above it softens the backdrop
+// without reducing the opacity of text and controls.
 private struct ToolkitGlass: ViewModifier {
     let radius: CGFloat
+    let fillOpacity: Double
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    private var opacity: Double {
+        if reduceTransparency { return 1 }
+        return contrast == .increased ? 0.92 : fillOpacity
+    }
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let opacity = reduceTransparency ? 1.0 : (contrast == .increased ? 0.75 : 0)
         content
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             .background(Color(nsColor: .windowBackgroundColor).opacity(opacity), in: shape)
-            .glassEffect(reduceTransparency ? .identity : .clear, in: shape)
+            .glassEffect(reduceTransparency ? .identity : .regular, in: shape)
+            .clipShape(shape)
     }
 }
 
@@ -53,73 +68,34 @@ private struct IconMark: View {
             .frame(width:size,height:size).accessibilityHidden(true)
     }
 }
-struct QuickPanel: View {
-    static let panelSize = NSSize(width:314,height:286)
-    @ObservedObject var m: IsletModel
-    var body: some View {
-        VStack(spacing:10) {
-            HStack(spacing:6) {
-                IconMark(size:28)
-                Text("Mac 工具集").font(.headline)
-                Spacer()
-                if m.modules.contains(.shelf) {
-                    Button("展开暂存区") { m.previewAction() }.buttonStyle(.glass(.clear)).controlSize(.small)
-                }
-            }
-            Divider()
-            ModuleRows(m:m, compact:true)
-            Divider()
-            HStack {
-                Button("设置…") { m.showSettings(.home) }.keyboardShortcut(",",modifiers:.command)
-                Spacer()
-                if m.updates.availableVersion != nil {
-                    Button("有新版本") { m.showSettings(.home) }
-                        .foregroundStyle(Color.accentColor)
-                    Spacer()
-                }
-                Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q",modifiers:.command)
-            }.buttonStyle(.glass(.clear)).controlSize(.small)
-        }.padding(14)
-            .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .toolkitGlass(radius: 24)
-    }
-}
-
 private struct ModuleRows: View {
     @ObservedObject var m: IsletModel
-    var compact: Bool
     var body: some View {
         VStack(spacing:0) {
             ForEach(Pane.modules) { pane in
-                if pane != .scroll && !compact { Divider() }
+                if pane != .scroll { Divider() }
                 HStack(spacing:12) {
                     Button {
-                        if compact { m.showSettings(pane) } else { m.navigate(pane) }
+                        m.navigate(pane)
                     } label: {
                         HStack(spacing:10) {
-                            if compact {
-                                Image(systemName:pane.symbol).font(.system(size:16,weight:.medium))
-                                    .frame(width:22,height:22).accessibilityHidden(true)
-                            } else { Tile(pane:pane,size:23) }
-                            VStack(alignment:.leading,spacing:2) {
-                                Text(pane.title)
-                                if compact { info(pane) }
-                            }
+                            Tile(pane:pane,size:23)
+                            Text(pane.title)
                             Spacer(minLength:1)
-                            if !compact { info(pane) }
-                            Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary)
+                            info(pane)
+                            Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(Color.detailLabel)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).help("打开"+pane.title+"设置")
                     Toggle(pane.title,isOn:m.toggle(pane)).systemSwitch()
-                }.frame(height:compact ? 47 : 48)
+                }.frame(height:48)
             }
-        }.padding(.leading,compact ? 1 : 12).padding(.trailing,compact ? 1 : 10)
+        }.padding(.leading,12).padding(.trailing,10)
     }
     func info(_ pane: Pane) -> some View {
-        Text(m.status(pane,short:true)).font(.system(size:compact ? 11 : 12))
+        Text(m.status(pane,short:true)).font(.system(size:12))
             .foregroundStyle(m.modules.contains(pane) && !m.running(pane)
-                ? Color.orange.mix(with: .primary, by: compact ? 0.56 : 0.30)
-                : Color.secondary)
+                ? Color.orange.mix(with: .primary, by: 0.55)
+                : Color.detailLabel)
             .lineLimit(1).truncationMode(.tail)
     }
 }
@@ -130,18 +106,17 @@ private struct SidebarSearch: View {
     @Environment(\.appearsActive) var active
     var body: some View {
         HStack(spacing:4) {
-            Image(systemName:"magnifyingglass").font(.system(size:13,weight:.medium)).foregroundStyle(.secondary)
+            Image(systemName:"magnifyingglass").font(.system(size:13,weight:.medium)).foregroundStyle(Color.detailLabel)
             TextField("搜索", text:$value).textFieldStyle(.plain).focused($focused)
                 .onExitCommand { value = ""; focused = false }
             if !value.isEmpty {
                 Button { value = ""; focused = true } label: {
-                    Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName:"xmark.circle.fill").foregroundStyle(Color.detailLabel)
                 }.buttonStyle(.plain).accessibilityLabel("清除搜索")
             }
         }
         .padding(.horizontal,8).frame(height:28).contentShape(Capsule())
-        .background(Color.primary.opacity(active ? 0.037 : 0.04),in:.capsule)
-        .glassEffect(.clear.interactive(),in:.capsule)
+        .background(.quaternary, in: .capsule)
         .overlay { Capsule().strokeBorder(focused && active ? Color.accentColor.opacity(0.68) : Color.clear,lineWidth:2) }
         .onTapGesture { focused = true }
         .onAppear { DispatchQueue.main.async { focused = false } }
@@ -161,9 +136,9 @@ struct ToolbarNavigation: View {
                 Button { m.goForward() } label: { Image(systemName:"chevron.right").frame(width:36,height:36).contentShape(Rectangle()) }
                     .disabled(m.future.isEmpty).foregroundStyle(Color.primary.opacity(m.future.isEmpty ? 0.63 : active ? 1 : 0.40)).help("前进").accessibilityLabel("前进").keyboardShortcut("]")
             }.buttonStyle(.plain).font(.system(size:15,weight:.medium))
-                .glassEffect(.clear.interactive(),in:.capsule)
+                .background(.quaternary, in: .capsule)
                 .overlay { Rectangle().fill(Color.primary.opacity(0.255)).frame(width:1,height:20).allowsHitTesting(false) }
-            if m.pane != .home { Text(m.pane.title).font(.system(size:15,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.primary.opacity(0.30)) }
+            if m.pane != .home { Text(m.pane.title).font(.system(size:15,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.detailLabel) }
             Spacer(minLength:0)
         }.frame(width:205,height:44)
     }
@@ -174,6 +149,8 @@ struct SettingsRoot: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.appearsActive) private var active
     @State private var query = ""
+    @AppStorage("shelf.dockPreviews") private var dockPreviews = false
+    @AppStorage("shelf.mediaPreviews") private var mediaPreviews = true
     var filtered:[Pane] {
         let terms = ["登录 启动 后台 权限 自动 更新 版本 通用 菜单栏", "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
                      "刘海 灵动岛 暂存 文件 外接 屏幕 扩展 拖放 预览", "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘"]
@@ -188,8 +165,8 @@ struct SettingsRoot: View {
                     HStack(spacing:6) {
                         IconMark(size:46)
                         VStack(alignment:.leading,spacing:3) {
-                            Text("Mac 工具集").font(.system(size:14,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.secondary)
-                            Text("版本 " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.0")).font(.system(size:11)).foregroundStyle(.secondary)
+                            Text("Mac 工具集").font(.system(size:14,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.detailLabel)
+                            Text("版本 " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.0")).font(.system(size:12)).foregroundStyle(Color.detailLabel)
                         }
                     }.padding(.bottom,13)
                 }
@@ -200,18 +177,18 @@ struct SettingsRoot: View {
                             Text(item.title).lineLimit(1)
                             Spacer()
                         }.padding(.horizontal,9).frame(height:32)
-                        .foregroundStyle(active ? (item == m.pane ? Color.white : Color.primary) : Color.primary.opacity(0.50))
+                        .foregroundStyle(active ? (item == m.pane ? Color.white : Color.primary) : Color.detailLabel)
                         .background(item == m.pane ? (active ? Color.accentColor.mix(with:Color(nsColor:.selectedContentBackgroundColor),by:0.43) : Color.primary.opacity(scheme == .dark ? 0.10 : 0.055)) : Color.clear,in:.rect(cornerRadius:7))
                         .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityAddTraits(m.pane == item ? .isSelected : [])
                     .padding(.bottom,item == .home && query.isEmpty ? 11 : 0)
                 }
                 if filtered.isEmpty {
-                    Text("没有匹配的设置").foregroundStyle(.secondary).padding(10)
+                    Text("没有匹配的设置").foregroundStyle(Color.detailLabel).padding(10)
                 }
                 Spacer()
                 Button { NSApp.terminate(nil) } label: {
-                    Label("退出 Mac 工具集",systemImage:"power").foregroundStyle(.secondary).padding(10)
+                    Label("退出 Mac 工具集",systemImage:"power").foregroundStyle(Color.detailLabel).padding(10)
                 }.buttonStyle(.plain).keyboardShortcut("q",modifiers:.command)
             }.padding(.horizontal,10).padding(.bottom,10)
              .frame(width:232).background(Color(nsColor:.underPageBackgroundColor).opacity(active ? 0.16 : 0.25))
@@ -240,12 +217,12 @@ struct SettingsRoot: View {
             Tile(pane:.home,size:49).padding(.bottom,5)
             Text("通用").font(.system(size:20,weight:.semibold))
             Text("管理滚动、文件暂存、快捷键和登录启动设置。")
-                .font(.system(size:12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-        }.frame(maxWidth:.infinity).padding(.top,25).padding(.bottom,21).systemGroup()
-        ModuleRows(m:m, compact:false).systemGroup()
+                .font(.system(size:12)).foregroundStyle(Color.detailLabel).multilineTextAlignment(.center)
+        }.frame(maxWidth:.infinity).padding(.top,18).padding(.bottom,14).systemGroup()
+        ModuleRows(m:m).systemGroup()
         setting("登录时启动", m.loginHint.isEmpty ? "在菜单栏运行，保留上次的开关状态。" : m.loginHint) {
             if m.approval {
-                Button("登录项设置…") { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.glass(.clear))
+                Button("登录项设置…") { SMAppService.openSystemSettingsLoginItems() }
             } else {
                 Toggle("登录时启动",isOn:Binding(get:{m.login},set:m.changeLogin)).systemSwitch()
             }
@@ -253,7 +230,6 @@ struct SettingsRoot: View {
         setting("自动检查更新", updateMessage) {
             HStack(spacing: 12) {
                 Button(m.updates.availableVersion == nil ? "检查更新…" : "查看更新…") { m.updates.check() }
-                    .buttonStyle(.glass(.clear))
                     .disabled(!m.updates.canCheck || m.busyForUpdate)
                 Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: m.updates.setAutomatic))
                     .systemSwitch()
@@ -261,9 +237,9 @@ struct SettingsRoot: View {
         }.systemGroup()
         access
         HStack {
-            Text("关闭窗口后，已开启的功能会继续运行。").font(.callout).foregroundStyle(.secondary)
+            Text("关闭窗口后，已开启的功能会继续运行。").font(.callout).foregroundStyle(Color.detailLabel)
             Spacer()
-            Button("检查状态") { m.refresh() }.buttonStyle(.glass(.clear))
+            Button("检查状态") { m.refresh() }
         }.padding(.top,5)
     }
     private var updateMessage: String {
@@ -277,7 +253,7 @@ struct SettingsRoot: View {
             let listen = !m.needsPost
             setting(listen ? "允许输入监控" : "允许控制滚动与按键",
                     m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集。" : m.guidance) {
-                Button("去授权…") { m.authorize(input:listen) }.buttonStyle(.glass(.clear))
+                Button("去授权…") { m.authorize(input:listen) }
             }.systemGroup()
         }
     }
@@ -286,7 +262,7 @@ struct SettingsRoot: View {
             VStack(alignment:.leading,spacing:3) {
                 Text(name)
                 if !detail.isEmpty {
-                    Text(detail).font(.system(size:11.5)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    Text(detail).font(.system(size:12)).foregroundStyle(Color.detailLabel).fixedSize(horizontal:false,vertical:true)
                 }
             }
             Spacer(minLength:2)
@@ -320,7 +296,7 @@ struct SettingsRoot: View {
         }
     }
     func foot(_ text:String) -> some View {
-        Text(text).font(.system(size:12)).foregroundStyle(.secondary)
+        Text(text).font(.system(size:12)).foregroundStyle(Color.detailLabel)
             .fixedSize(horizontal:false,vertical:true).padding(.horizontal,4)
     }
     @ViewBuilder var shelf: some View {
@@ -331,6 +307,14 @@ struct SettingsRoot: View {
             setting("外接显示屏","拖动文件时，屏幕顶部中央出现悬浮胶囊。靠近即可展开。") { }
         }.systemGroup()
         VStack(spacing:0) {
+            setting("图片和视频预览","只从拖入的图片或视频生成缩略图。关闭后显示类型图标。") {
+                Toggle("图片和视频预览", isOn: $mediaPreviews).systemSwitch()
+            }
+            Divider().padding(.horizontal,11)
+            setting("读取 Dock 原件","关闭时仅用现有预览。开启后会读取拖入的图片或视频，可能需要文件夹授权。") {
+                Toggle("读取 Dock 原件", isOn: $dockPreviews).systemSwitch().disabled(!mediaPreviews)
+            }
+            Divider().padding(.horizontal,11)
             setting("靠近展开","有文件时，指针朝刘海或数量提示移动即可展开。移出后自动收起。") { }
             Divider().padding(.horizontal,11)
             setting("拖出后移除","目标接收后自动移除该项。取消拖动则保留。") { }
@@ -338,7 +322,7 @@ struct SettingsRoot: View {
         foot("暂存区只记住文件位置。拖出时按访达规则移动或复制，手动移除不删除原件。退出 Mac 工具集后清空列表。")
         HStack {
             Spacer()
-            Button("预览暂存区") { m.previewAction() }.buttonStyle(.glass(.clear))
+            Button("预览暂存区") { m.previewAction() }
         }.padding(.top,5)
     }
     @ViewBuilder var mapping: some View {

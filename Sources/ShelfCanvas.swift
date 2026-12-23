@@ -1,6 +1,9 @@
 import AppKit
 import QuartzCore
 import QuickLookThumbnailing
+import UniformTypeIdentifiers
+import ImageIO
+import AVFoundation
 
 @MainActor
 private final class ShelfFlippedView: NSView {
@@ -43,6 +46,8 @@ final class ShelfCanvas: ShelfDropView {
     private var animationCompletion: (() -> Void)?
     private var reduceMotion = false
     private var opaqueBackdrop = false
+    fileprivate private(set) var mediaPreviews = true
+    fileprivate private(set) var dockPreviews = false
     private var dropActive = false
     private var retrieving = false
 
@@ -284,7 +289,9 @@ final class ShelfCanvas: ShelfDropView {
         let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         // Keep at most one rendered page per screen. Reuse it on hover and
         // reversal, but rebuild after a rename, page change, new drop or removal.
-        if reusePage, !incoming, !dropped, !dropActive, !tiles.isEmpty, opaque == opaqueBackdrop,
+        let previews = UserDefaults.standard.object(forKey: "shelf.mediaPreviews") as? Bool ?? true
+        let dock = UserDefaults.standard.bool(forKey: "shelf.dockPreviews")
+        if dock == dockPreviews, previews == mediaPreviews, reusePage, !incoming, !dropped, !dropActive, !tiles.isEmpty, opaque == opaqueBackdrop,
            files.elementsEqual(incomingFiles, by: { $0.id == $1.id }),
            tiles.allSatisfy({ $0.toolTip == $0.file.displayURL.path }) {
             refreshSelection()
@@ -303,6 +310,8 @@ final class ShelfCanvas: ShelfDropView {
         page = min(page, max(0, (files.count - 1) / pageSize))
         content.frame = contentArea
         opaqueBackdrop = opaque
+        mediaPreviews = previews
+        dockPreviews = dock
         // The controls live inside glass. Make their background opaque for
         // Reduce Transparency instead of hiding the entire view hierarchy.
         if floating { shade.locations = [0, 0.12, 0.35, 0.77] }
@@ -451,7 +460,7 @@ final class ShelfCanvas: ShelfDropView {
         let ids: Set<UUID> = selected.contains(id) ? selected : [id]
         let values: [(UUID, URL)] = files.compactMap { file in
             guard ids.contains(file.id), let url = file.resolved,
-                  FileManager.default.fileExists(atPath: url.path) else { return nil }
+                  file.fromDock || ShelfFile.usesPathOnly(url) || FileManager.default.fileExists(atPath: url.path) else { return nil }
             return (file.id, url)
         }
         guard values.count == ids.count else {
@@ -476,6 +485,40 @@ private final class ShelfTile: NSView, NSDraggingSource {
     private var thumbnail: QLThumbnailGenerator.Request?
     override var isFlipped: Bool { true }
 
+    private var mediaTask: Task<Void, Never>?
+
+    private static func icon(for url: URL) -> NSImage {
+        let type: UTType = url.hasDirectoryPath ? .folder : (UTType(filenameExtension: url.pathExtension) ?? .data)
+        let icon = NSWorkspace.shared.icon(for: type).copy() as! NSImage
+        // Let IconServices render a large representation before scaling down.
+        icon.size = NSSize(width: 128, height: 128)
+        return icon
+    }
+
+    // Work from the URL received in the drop. Do not enumerate its parent or
+    // send a protected location to a separate Quick Look preview service.
+    nonisolated private static func preview(_ url: URL, movie: Bool) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if movie {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 192, height: 192)
+            let time = CMTime(value: 1, timescale: 3)
+            if let frame = try? await generator.image(at: time) { return frame.image }
+            guard !Task.isCancelled else { return nil }
+            return try? await generator.image(at: .zero).image
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 192
+        ] as CFDictionary)
+    }
+
     init(file: ShelfFile, shelf: ShelfCanvas) {
         self.file = file
         self.shelf = shelf
@@ -488,7 +531,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
         toolTip = url.path
         setAccessibilityLabel(url.lastPathComponent)
         image.imageScaling = .scaleProportionallyUpOrDown
-        image.image = NSWorkspace.shared.icon(forFile: url.path)
+        image.image = Self.icon(for: url)
         addSubview(image)
         let label = NSTextField(labelWithString: url.lastPathComponent)
         label.alignment = .center
@@ -510,6 +553,22 @@ private final class ShelfTile: NSView, NSDraggingSource {
         closeButton.target = self
         closeButton.action = #selector(removeFile)
         addSubview(closeButton)
+        if !url.hasDirectoryPath, let type = UTType(filenameExtension: url.pathExtension),
+           type.conforms(to: .image) || type.conforms(to: .movie) {
+            guard shelf.mediaPreviews else { return }
+            if file.fromDock && !shelf.dockPreviews {
+                if let frame = file.preview.frame { image.image = NSImage(cgImage: frame, size: .zero) }
+                return
+            }
+            let movie = type.conforms(to: .movie)
+            mediaTask = Task { [weak self] in
+                guard let frame = await Self.preview(url, movie: movie), !Task.isCancelled else { return }
+                self?.file.preview.frame = frame
+                self?.image.image = NSImage(cgImage: frame, size: .zero)
+            }
+            return
+        }
+        guard !file.fromDock, !ShelfFile.usesPathOnly(url) else { return }
         let request = QLThumbnailGenerator.Request(fileAt: url, size: image.frame.size, scale: 2, representationTypes: .thumbnail)
         thumbnail = request
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] item, _ in
@@ -522,6 +581,8 @@ private final class ShelfTile: NSView, NSDraggingSource {
     }
     required init?(coder: NSCoder) { nil }
     func cancelThumbnail() {
+        mediaTask?.cancel()
+        mediaTask = nil
         if let thumbnail { QLThumbnailGenerator.shared.cancel(thumbnail) }
         thumbnail = nil
     }
@@ -555,7 +616,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
         let center = convert(event.locationInWindow, from: nil)
         let items = values.map { id, url -> NSDraggingItem in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = id == file.id ? image.image : NSWorkspace.shared.icon(forFile: url.path)
+            let icon = id == file.id ? image.image : Self.icon(for: url)
             item.setDraggingFrame(NSRect(x: center.x - 24, y: center.y - 24, width: 48, height: 48),
                                   contents: icon)
             return item

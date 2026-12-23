@@ -47,7 +47,6 @@ final class IsletModel: ObservableObject {
     @Published private(set) var loginHint = ""
     @Published private(set) var approval = false
     @Published var guidance = ""
-    var showSettings: (Pane) -> Void = { _ in }
     var previewAction: () -> Void = {}
     var editRule: (KeyRule?) -> Void = { _ in }
     private var live = false
@@ -189,64 +188,10 @@ final class IsletModel: ObservableObject {
     }
 }
 
-// NSPopover chooses its own material. A nonactivating panel gives the SwiftUI
-// surface direct access to the desktop and only takes focus on an explicit click.
 @MainActor
-private final class QuickPanelWindow: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    init(model: IsletModel) {
-        let size = QuickPanel.panelSize
-        let rect = NSRect(origin: .zero, size: size)
-        super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
-        title = "Mac 工具集"
-        level = .popUpMenu
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        isReleasedWhenClosed = false
-        hidesOnDeactivate = false
-        isMovable = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        animationBehavior = .none
-        let host = NSHostingController(rootView: QuickPanel(m: model))
-        host.sizingOptions = []
-        host.safeAreaRegions = []
-        host.view.frame = rect
-        contentViewController = host
-        setContentSize(size)
-        host.view.layoutSubtreeIfNeeded()
-    }
-
-    func show(below button: NSStatusBarButton) {
-        guard let bar = button.window, let screen = bar.screen else { return }
-        let anchor = bar.convertToScreen(button.convert(button.bounds, to: nil))
-        let x = min(max(screen.frame.minX + 5, anchor.midX - frame.width / 2),
-                    screen.frame.maxX - frame.width - 5)
-        setFrameTopLeftPoint(NSPoint(x: x.rounded(), y: anchor.minY - 4))
-        contentView?.layoutSubtreeIfNeeded()
-        makeKeyAndOrderFront(nil)
-    }
-
-    override func cancelOperation(_ sender: Any?) { orderOut(nil) }
-
-    override func resignKey() {
-        super.resignKey()
-        // Finish a possible status-item toggle before responding to focus loss.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, !self.isKeyWindow else { return }
-            self.orderOut(nil)
-        }
-    }
-}
-
-@MainActor
-final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     var model: IsletModel!
     private var statusItem: NSStatusItem?
-    private var menuPanel: QuickPanelWindow?
     private var settings: NSWindow?
     private var testing = false
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -254,8 +199,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         testing = args.contains("--inspect-ui")
         if !testing { migratePreferences() }
         model = IsletModel()
-        model.showSettings = { [weak self] in self?.open($0) }
-        model.previewAction = { [weak self] in self?.menuPanel?.orderOut(nil); self?.model.shelf.preview() }
+        model.previewAction = { [weak self] in self?.model.shelf.preview() }
         model.editRule = { [weak self] rule in
             guard let self, let window = self.settings else { return }
             KeyRulesView.presentEditor(for: rule, engine: self.model.keys, in: window)
@@ -289,12 +233,11 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let button = item.button {
             button.image = Self.toolboxTemplate()
             button.setAccessibilityLabel("Mac 工具集")
-            button.sendAction(on: [.leftMouseDown])
             button.toolTip = "Mac 工具集"
-            button.target = self
-            button.action = #selector(clickMenu)
         }
-        menuPanel = QuickPanelWindow(model: model)
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
     }
     private static func toolboxTemplate() -> NSImage {
         // The menu bar and app use the same single, monochrome silhouette.
@@ -306,13 +249,51 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         icon.isTemplate = true
         return icon
     }
-    @objc private func clickMenu() {
-        guard let button = statusItem?.button, let menuPanel else { return }
-        if menuPanel.isVisible { menuPanel.orderOut(nil) }
-        else { menuPanel.show(below: button) }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let sections = NSMenu()
+        for pane in Pane.modules {
+            let toggle = menu.addItem(withTitle: pane.title, action: #selector(toggleModule(_:)), keyEquivalent: "")
+            toggle.target = self
+            toggle.tag = pane.rawValue
+            toggle.state = model.modules.contains(pane) ? .on : .off
+            toggle.toolTip = model.status(pane)
+            if toggle.state == .on && !model.running(pane) {
+                toggle.subtitle = model.status(pane, short: true)
+            }
+
+            let section = sections.addItem(withTitle: pane.title + "…", action: #selector(openSection(_:)), keyEquivalent: "")
+            section.target = self
+            section.tag = pane.rawValue
+        }
+        menu.addItem(.separator())
+        if model.modules.contains(.shelf) {
+            let count = model.shelf.count
+            let title = count == 0 ? "展开暂存区" : "展开暂存区（\(count) 项）"
+            menu.addItem(withTitle: title, action: #selector(showShelf), keyEquivalent: "").target = self
+        }
+        menu.addItem(withTitle: "功能设置", action: nil, keyEquivalent: "").submenu = sections
+        if model.updates.availableVersion != nil {
+            menu.addItem(withTitle: "有新版本…", action: #selector(openGeneral), keyEquivalent: "").target = self
+        }
+        menu.addItem(withTitle: "设置…", action: #selector(openGeneral), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 Mac 工具集", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
     }
+
+    @objc private func toggleModule(_ sender: NSMenuItem) {
+        guard let pane = Pane(rawValue: sender.tag) else { return }
+        model.toggle(pane).wrappedValue.toggle()
+    }
+
+    @objc private func openSection(_ sender: NSMenuItem) {
+        if let pane = Pane(rawValue: sender.tag) { open(pane) }
+    }
+
+    @objc private func showShelf() { model.shelf.preview() }
+    @objc private func openGeneral() { open(.home) }
+
     func open(_ section: Pane) {
-        menuPanel?.orderOut(nil)
         if let sheet = settings?.attachedSheet {
             NSApp.activate(ignoringOtherApps: true)
             sheet.makeKeyAndOrderFront(nil)

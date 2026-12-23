@@ -6,9 +6,27 @@ struct ShelfFile: Identifiable {
     let id = UUID()
     let url: URL
     let reference: NSURL?
-    init(_ url: URL) {
-        self.url = url.standardizedFileURL
-        reference = (url as NSURL).fileReferenceURL() as NSURL?
+    // Keep the original drop URL in protected locations. Avoid file references,
+    // existence probes and Quick Look requests that can touch the parent folder.
+    static func usesPathOnly(_ url: URL) -> Bool {
+        let path = url.standardized.path.lowercased()
+        let home = NSHomeDirectory().lowercased()
+        let roots = ["desktop", "documents", "downloads"].flatMap {
+            [home + "/" + $0, home + "/library/mobile documents/com~apple~clouddocs/" + $0]
+        }
+        return path == "/volumes" || path.hasPrefix("/volumes/") ||
+            roots.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+    // Owned only by a live shelf entry. Do not cache by path after removal.
+    final class Preview {
+        var frame: CGImage?
+    }
+    let preview = Preview()
+    let fromDock: Bool
+    init(_ url: URL, fromDock: Bool = false) {
+        self.fromDock = fromDock
+        self.url = url
+        reference = (fromDock || Self.usesPathOnly(url)) ? nil : (url as NSURL).fileReferenceURL() as NSURL?
     }
     var resolved: URL? {
         if let reference { return reference.filePathURL }
@@ -19,12 +37,16 @@ struct ShelfFile: Identifiable {
 
 struct ShelfList {
     private(set) var files: [ShelfFile] = []
-    mutating func add(_ urls: [URL]) {
+    mutating func add(_ urls: [URL], fromDock: Bool = false, supplied: [URL: CGImage] = [:]) {
         // Keep each new batch together at the front, including on a previously full page.
         var seen = Set<URL>()
         let added = urls.compactMap { url -> ShelfFile? in
             guard url.isFileURL, seen.insert(url.standardizedFileURL).inserted else { return nil }
-            return ShelfFile(url)
+            let file = ShelfFile(url, fromDock: fromDock)
+            if fromDock {
+                file.preview.frame = supplied[url] ?? files.first(where: { $0.url == url })?.preview.frame
+            }
+            return file
         }
         files = added + files.filter { !seen.contains($0.displayURL.standardizedFileURL) }
     }
@@ -100,26 +122,34 @@ struct ShelfAnchor {
 
     enum Arrival { case open, settle, ignore }
 
+    // Only the visible target and a narrow strip below it accept a pause.
+    // The larger hover rectangle still keeps an already open panel alive.
+    func acceptsPause(at point: NSPoint) -> Bool {
+        point.x >= badge.minX && point.x < badge.maxX &&
+        point.y >= badge.minY - 6 && point.y < approach.maxY
+    }
+
     func arrival(at point: NSPoint, from previous: NSPoint?, elapsed: TimeInterval) -> Arrival {
         guard approach.contains(point) else { return .ignore }
-        let near = hover.contains(point)
+        let close = acceptsPause(at: point)
         guard let previous, elapsed >= 0, elapsed < 0.16 else {
             if badge.contains(point) { return .open }
-            return near ? .settle : .ignore
+            return close ? .settle : .ignore
         }
         let dx = point.x - previous.x
         let dy = point.y - previous.y
-        // Do not open while crossing the menu bar or moving away from the shelf.
-        guard dy > 0, dy * 2 >= abs(dx) else { return near ? .settle : .ignore }
-        if near { return .open }
-        // Look ahead at most 75 ms. Limit the projection at the badge so a fast
-        // diagonal approach does not overshoot its target.
-        let travel = min(max(0, badge.midY - point.y), dy * 0.075 / max(elapsed, 0.004))
-        let landingX = point.x + dx * travel / dy
-        if point.y + travel >= hover.minY && abs(landingX - badge.midX) <= badge.width / 2 + 20 {
-            return .open
-        }
-        return .ignore
+        guard dy > 0, dy * 2 >= abs(dx) else { return close ? .settle : .ignore }
+        if close { return .open }
+
+        // Limit the effect of one-pixel jitter at high mouse polling rates.
+        // Only upward speed buys extra reach, smoothly from 450 to 1100 pt/s.
+        let speed = dy / max(elapsed, 0.008)
+        let reach = min(1, (speed - 450) / 650)
+        guard reach > 0 else { return .ignore }
+        let distance = max(0, badge.minY - point.y)
+        guard distance <= 6 + reach * (badge.minY - approach.minY - 6) else { return .ignore }
+        let landingX = point.x + dx * distance / dy
+        return abs(landingX - badge.midX) <= badge.width / 2 + 12 * reach ? .open : .ignore
     }
 }
 
@@ -149,6 +179,8 @@ final class ShelfController: NSObject, ObservableObject {
     private var preparingDrop = false
     private var armed = false
     private var dragChange = 0
+    private var dragOriginWindow: Int?
+    private var dockDrag = false
     private let dragBoard = NSPasteboard(name: .drag)
 
     func setEnabled(_ enabled: Bool) {
@@ -190,6 +222,7 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     private func disposeDisplays() {
+        dragOriginWindow = nil
         endTargets()
         stopHover()
         exporting.removeAll()
@@ -215,9 +248,20 @@ final class ShelfController: NSObject, ObservableObject {
             lastMotion = nil
             stopDetectionRetry()
             if armed { endTargets() }
+            dragOriginWindow = event.type == .leftMouseDown ? event.windowNumber : nil
             if let active, !active.contains(pointerLocation()) { collapse() }
         case .leftMouseDragged:
             guard !armed else { return }
+            // Dock stacks use a per-drag pasteboard, leaving .drag unchanged.
+            // Check the source window once, only after a drag has actually begun.
+            // The destination still validates the real pasteboard and file URLs.
+            if let origin = dragOriginWindow {
+                dragOriginWindow = nil
+                if Self.isDockWindow(origin > 0 ? origin : event.windowNumber) {
+                    armDropTargets(fromDock: true)
+                    return
+                }
+            }
             detectFileDrag()
             // A source can publish the drag types after the last motion event.
             // Recheck briefly while the button is down, never while idle.
@@ -237,6 +281,7 @@ final class ShelfController: NSObject, ObservableObject {
             RunLoop.main.add(retry, forMode: .common)
             detectionRetry = retry
         case .leftMouseUp:
+            dragOriginWindow = nil
             stopDetectionRetry()
             dragChange = dragBoard.changeCount
             if armed { disarmAfterMouseUp() }
@@ -249,12 +294,24 @@ final class ShelfController: NSObject, ObservableObject {
         detectionRetry = nil
     }
 
+    private static func isDockWindow(_ number: Int) -> Bool {
+        guard number > 0, let id = CGWindowID(exactly: number),
+              let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let pid = windows.first?[kCGWindowOwnerPID as String] as? pid_t else { return false }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock"
+    }
+
     private func detectFileDrag() {
         guard enabled, !armed, exporting.isEmpty else { return }
         let change = dragBoard.changeCount
         guard change != dragChange, dragBoard.types?.contains(.fileURL) == true else { return }
-        stopDetectionRetry()
         dragChange = change
+        armDropTargets()
+    }
+
+    private func armDropTargets(fromDock: Bool = false) {
+        dockDrag = fromDock
+        stopDetectionRetry()
         dragGeneration &+= 1
         armed = true
         clearHover()
@@ -303,6 +360,7 @@ final class ShelfController: NSObject, ObservableObject {
         dragGeneration &+= 1
         receivingSequence = nil
         preparingDrop = false
+        dockDrag = false
         let wasArmed = armed
         armed = false
         dropWatch?.invalidate()
@@ -385,7 +443,7 @@ final class ShelfController: NSObject, ObservableObject {
             guard let self, let next, self.hoverDisplay === next else { return }
             self.clearHover()
             guard next.canRetrieve, !self.armed, self.exporting.isEmpty,
-                  next.anchor.hover.contains(self.pointerLocation()), NSEvent.pressedMouseButtons == 0 else { return }
+                  next.anchor.acceptsPause(at: self.pointerLocation()), NSEvent.pressedMouseButtons == 0 else { return }
             self.revealFiles(next)
         }
         hoverWork = task
@@ -472,14 +530,33 @@ final class ShelfController: NSObject, ObservableObject {
         collapse()
     }
 
-    fileprivate func accept(_ urls: [URL], from display: ShelfDisplay) -> Bool {
+    fileprivate func accept(_ urls: [URL], from display: ShelfDisplay, sender: NSDraggingInfo? = nil) -> Bool {
         guard enabled, !urls.isEmpty, exporting.isEmpty, displays.contains(where: { $0 === display }) else { return false }
         // Snapshot file URLs before returning to the source. Resolving references, fetching
         // icons and changing windows can wait until AppKit has the result of the drop.
         let generation = dragGeneration
+        let fromDock = dockDrag
+        var supplied = [URL: CGImage]()
+        if fromDock, let sender {
+            // Retain only actual image pixels. Opaque drag-session surfaces expire
+            // on release and must never be used as file access credentials.
+            sender.enumerateDraggingItems(options: [], for: nil, classes: [NSURL.self],
+                searchOptions: [.urlReadingFileURLsOnly: true]) { item, _, _ in
+                guard let url = item.item as? URL,
+                      let icon = item.imageComponents?.first(where: { $0.key == .icon }),
+                      let contents = icon.contents else { return }
+                let frame: CGImage?
+                if let image = contents as? NSImage {
+                    frame = image.representations.compactMap { ($0 as? NSBitmapImageRep)?.cgImage }.max { $0.width < $1.width }
+                } else if CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+                    frame = (contents as! CGImage)
+                } else { return }
+                if let frame, (48...512).contains(max(frame.width, frame.height)) { supplied[url] = frame }
+            }
+        }
         DispatchQueue.main.async { [weak self, weak display] in
             guard let self else { return }
-            self.list.add(urls)
+            self.list.add(urls, fromDock: fromDock, supplied: supplied)
             if self.dragGeneration == generation, let display, self.enabled {
                 self.show(display, incoming: false, dropped: true)
                 self.endTargets()
@@ -520,11 +597,19 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     static func selfTest() -> Bool {
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        for name in ["Desktop", "Documents", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs/Desktop"] {
+            let item = home.appending(path: name + "/example.txt", directoryHint: .notDirectory)
+            guard ShelfFile.usesPathOnly(item) else { return false }
+        }
+        guard !ShelfFile.usesPathOnly(home.appending(path: "Desktop-other/example.txt", directoryHint: .notDirectory)) else { return false }
         var items = ShelfList()
         let first = URL(fileURLWithPath: "/tmp/shelf-one")
         let second = URL(fileURLWithPath: "/tmp/shelf-two")
+        items.add([first], fromDock: true)
+        guard items.files.first?.fromDock == true, items.files.first?.reference == nil else { return false }
         items.add([first, second, first, URL(string: "https://example.com")!])
-        guard items.files.count == 2 else { return false }
+        guard items.files.count == 2, !items.files[0].fromDock else { return false }
         let id = items.files[0].id
         items.finish([id], operation: [])
         guard items.files.count == 2 else { return false }
@@ -806,7 +891,7 @@ class ShelfDropView: NSView {
             }
             files = raw + urls
         }
-        let accepted = owner.accept(files, from: display)
+        let accepted = owner.accept(files, from: display, sender: sender)
         if accepted { display.completedDrag = sender.draggingSequenceNumber }
         else { owner.dragEnded(sender.draggingSequenceNumber) }
         return accepted

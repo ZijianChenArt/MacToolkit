@@ -26,7 +26,11 @@ swiftc -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library -O -whol
 if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
   codesign --force --sign "$DEVELOPER_ID_APPLICATION" --identifier local.chen.mactoolkit --options runtime --timestamp "$bundle"
   codesign --display --verbose=2 "$bundle" 2>&1 | grep -F 'Authority=Developer ID Application:'
+elif [[ -n "${APPLE_DEVELOPMENT:-}" ]]; then
+  codesign --force --sign "$APPLE_DEVELOPMENT" --identifier local.chen.mactoolkit --timestamp=none "$bundle"
+  codesign --display --verbose=2 "$bundle" 2>&1 | grep -F 'Authority=Apple Development:'
 else
+  echo "使用临时签名，更新后 macOS 可能要求重新授权。" >&2
   codesign --force --sign - --identifier local.chen.mactoolkit --timestamp=none "$bundle"
 fi
 codesign --verify --deep --strict --verbose=1 "$bundle"
@@ -36,14 +40,21 @@ if pgrep -x MacToolkit >/dev/null; then
   echo "请先退出 Mac 工具集。新版本保留在 $bundle"
   exit 1
 fi
-if [[ -e "$name" ]]; then
-  [[ "$(plutil -extract CFBundleIdentifier raw "$name/Contents/Info.plist")" == local.chen.mactoolkit ]] || { echo "文件名冲突，保留在 $bundle"; exit 1; }
-  ditto -c -k --keepParent "$name" "$stage/previous.zip"
-  mv "$name" "$stage/previous.app"
+mkdir -p "$HOME/Applications"
+dest="$HOME/Applications/$name"
+if [[ -L "$dest" ]]; then echo "安装位置为符号链接，保留在 $bundle"; exit 1; fi
+if [[ -e "$dest" ]]; then
+  [[ "$(plutil -extract CFBundleIdentifier raw "$dest/Contents/Info.plist")" == local.chen.mactoolkit ]] || { echo "文件名冲突，保留在 $bundle"; exit 1; }
+  if codesign --display --verbose=2 "$dest" 2>&1 | grep -q '^Authority=' && [[ -z "${DEVELOPER_ID_APPLICATION:-}${APPLE_DEVELOPMENT:-}" ]]; then
+    echo "已安装版使用证书签名，请指定原签名身份。新版本保留在 $bundle"
+    exit 1
+  fi
+  ditto -c -k --keepParent "$dest" "$stage/previous.zip"
+  mv "$dest" "$stage/previous.backup"
 fi
-if ! mv "$bundle" .; then
-  if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$name"; fi
+if ! mv "$bundle" "$dest"; then
+  if [[ -e "$stage/previous.backup" ]]; then mv "$stage/previous.backup" "$dest"; fi
   exit 1
 fi
-if [[ -e "$stage/previous.app" ]]; then trash "$stage/previous.app"; fi
-echo "已生成 $PWD/$name"
+if [[ -e "$stage/previous.backup" ]]; then trash "$stage/previous.backup"; fi
+echo "已安装 $dest"
