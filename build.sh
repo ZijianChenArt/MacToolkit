@@ -20,9 +20,10 @@ xcrun actool --compile "$assets" --platform macosx --minimum-deployment-target 2
 [[ -s "$assets/Assets.car" && -s "$assets/AppIcon.icns" ]]
 plutil -lint "$bundle/Contents/Info.plist"
 bash scripts/sparkle.sh "$bundle/Contents"
+swift_files=("$stage"/Sources/**/*.swift(N))
 swiftc -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library -O -whole-module-optimization \
   -F "$bundle/Contents/Frameworks" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
-  -module-name MacToolkit "$stage"/Sources/*.swift -o "$bundle/Contents/MacOS/MacToolkit"
+  -module-name MacToolkit "${swift_files[@]}" -o "$bundle/Contents/MacOS/MacToolkit"
 if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
   codesign --force --sign "$DEVELOPER_ID_APPLICATION" --identifier local.chen.mactoolkit --options runtime --timestamp "$bundle"
   codesign --display --verbose=2 "$bundle" 2>&1 | grep -F 'Authority=Developer ID Application:'

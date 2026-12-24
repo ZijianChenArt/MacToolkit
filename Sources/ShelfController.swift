@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreImage
 
 // Entries live only for the current session. A Finder drop does not transfer ownership.
 struct ShelfFile: Identifiable {
@@ -67,15 +68,28 @@ struct ShelfList {
     }
 }
 
+enum ShelfActivity: Equatable {
+    case none
+    case processing(Double?)
+    case lanShare
+}
+
 enum ShelfLayout {
     static let compactGlassOpacity: CGFloat = 0.40
-    static let panelWidth: CGFloat = 496
-    static let contentHeight: CGFloat = 144
+    static let panelWidth: CGFloat = 568
+    static let contentHeight: CGFloat = 178
+    static let notchContentHeight: CGFloat = 152
+    static let emptyHeight: CGFloat = 128
+    static let notchEmptyHeight: CGFloat = 110
+    static let clipboardHeight: CGFloat = 342
+    static let notchClipboardHeight: CGFloat = 316
     static let previewHeight: CGFloat = 108
     static let badgeHeight: CGFloat = 24
     static let countWing: CGFloat = 40
+    static let activityWing: CGFloat = 40
     static let topGap: CGFloat = 4
     static let sidePause: TimeInterval = 0.055
+    static let idleNotchDwell: TimeInterval = 0.20
     static let pageSize = 5
 }
 
@@ -87,9 +101,11 @@ struct ShelfAnchor {
     let panelTop: CGFloat
     let trigger: NSRect
     let badge: NSRect
+    let badgeHitRect: NSRect
     let hasNotch: Bool
     let hover: NSRect
     let approach: NSRect
+    let idleHoverRect: NSRect
 
     @MainActor init(_ screen: NSScreen) {
         let left = screen.auxiliaryTopLeftArea
@@ -104,27 +120,37 @@ struct ShelfAnchor {
         top = panelTop - cameraHeight
         neck = notch ? width : 122
 
+        // NSEvent.mouseLocation.y can equal screen.frame.maxY at the very top edge,
+        // so pure hit-test rects extend slightly past maxY (NSRect.contains is half-open).
+        let topOverhang: CGFloat = 4
+        let topEdge = screen.frame.maxY + topOverhang
+
         // The count occupies only the right side, never a row below the camera.
         // External displays keep a separate, centered capsule.
         badge = notch
             ? NSRect(x: center - width / 2, y: top, width: width + ShelfLayout.countWing, height: cameraHeight)
             : NSRect(x: center - 50, y: top - ShelfLayout.badgeHeight, width: 100, height: ShelfLayout.badgeHeight)
+        badgeHitRect = NSRect(x: badge.minX, y: badge.minY, width: badge.width, height: badge.height + topOverhang)
         // These two regions only observe movement. The outer one is for a pointer
         // already travelling toward the badge, never for a stationary pointer.
         let hoverBottom = top - 68
         hover = NSRect(x: badge.minX - 40, y: hoverBottom, width: badge.width + 80,
-                       height: screen.frame.maxY - hoverBottom)
-        approach = NSRect(x: hover.minX - 24, y: hover.minY - 42,
-                          width: hover.width + 48, height: hover.height + 42)
+                       height: topEdge - hoverBottom)
+        let approachBottom = hover.minY - 42
+        approach = NSRect(x: hover.minX - 24, y: approachBottom,
+                          width: hover.width + 48, height: topEdge - approachBottom)
+        idleHoverRect = notch
+            ? NSRect(x: center - neck / 2 - 14, y: top - 4, width: neck + 28, height: cameraHeight + 8)
+            : NSRect(x: center - 80, y: screen.frame.maxY - 10, width: 160, height: 14)
         let zoneWidth = notch ? max(260, neck + 118) : 256
         let bottom = top - (notch ? 96 : 128)
         // Allow a fast file drag to land against the screen edge, including the gap.
         trigger = NSRect(x: center - zoneWidth / 2, y: bottom,
-                         width: zoneWidth, height: screen.frame.maxY - bottom)
+                         width: zoneWidth, height: topEdge - bottom)
     }
     func frame(height: CGFloat) -> NSRect {
-        // Reserve space on both sides of wider camera housings.
-        let width = hasNotch ? max(ShelfLayout.panelWidth, ceil(neck / 2) * 2 + 284) : ShelfLayout.panelWidth
+        // Reserve generous space on both sides of the camera housing for tabs and actions.
+        let width = hasNotch ? max(628, ceil(neck / 2) * 2 + 420) : ShelfLayout.panelWidth
         return NSRect(x: center - width / 2, y: top - height,
                       width: width, height: height + cameraHeight)
     }
@@ -142,7 +168,7 @@ struct ShelfAnchor {
         guard approach.contains(point) else { return .ignore }
         let close = acceptsPause(at: point)
         guard let previous, elapsed >= 0, elapsed < 0.16 else {
-            if badge.contains(point) { return .open }
+            if badgeHitRect.contains(point) { return .open }
             return close ? .settle : .ignore
         }
         let dx = point.x - previous.x
@@ -165,8 +191,65 @@ struct ShelfAnchor {
 @MainActor
 final class ShelfController: NSObject, ObservableObject {
     @Published private(set) var count = 0
+    let processor = FileProcessorCoordinator()
+    var clipboardManager: ClipboardManager?
+    var onRequestScreenshot: (() -> Void)?
+    private var clipboardEnabled = true
+    private var screenPinEnabled = true
+    private var screenPinHotkeyText = "⇧ ⌘ 2"
+    private var clipboardHotkeyText = "⇧ ⌘ V"
+    private var processorSub: AnyCancellable?
+    private var lanSub: AnyCancellable?
+    private var lastActivity: ShelfActivity = .none
+    private var pinnedOpen = false
     private var list = ShelfList()
     private var enabled = false
+
+    var currentActivity: ShelfActivity {
+        if processor.isBusy { return .processing(processor.progress) }
+        if LANShareServer.shared.isActive { return .lanShare }
+        return .none
+    }
+
+    override init() {
+        super.init()
+        processor.onOutputsReady = { [weak self] outputs in
+            self?.addFiles(outputs, showShelf: true)
+        }
+        processorSub = processor.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.active?.canvas.refreshProcessorBar()
+                self.syncActivityBadges()
+            }
+        }
+        lanSub = LANShareServer.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.syncActivityBadges()
+            }
+        }
+    }
+
+    func setModuleFlags(clipboardEnabled: Bool, screenPinEnabled: Bool, screenPinHotkey: String, clipboardHotkey: String) {
+        self.clipboardEnabled = clipboardEnabled
+        self.screenPinEnabled = screenPinEnabled
+        self.screenPinHotkeyText = screenPinHotkey
+        self.clipboardHotkeyText = clipboardHotkey
+        for display in displays {
+            display.canvas.clipboardManager = clipboardManager
+            display.canvas.clipboardEnabled = clipboardEnabled
+            display.canvas.screenPinEnabled = screenPinEnabled
+            display.canvas.screenPinHotkeyText = screenPinHotkey
+            display.canvas.clipboardHotkeyText = clipboardHotkey
+        }
+    }
+
+    private func syncActivityBadges() {
+        let now = currentActivity
+        guard now != lastActivity else { return }
+        lastActivity = now
+        refreshBadges()
+    }
     private var monitors: [Any] = []
     private var hoverMonitors: [Any] = []
     private weak var hoverDisplay: ShelfDisplay?
@@ -210,15 +293,96 @@ final class ShelfController: NSObject, ObservableObject {
             self?.observe(event)
             return event
         }) { monitors.append(observer) }
+        startHover()
     }
 
     func preview() {
         if displays.isEmpty { configureDisplays() }
         let target = displays.first { $0.screen.frame.contains(NSEvent.mouseLocation) } ?? displays.first
         guard let target else { return }
+        target.canvas.activeTab = .files
         show(target, incoming: false, requestFocus: true)
         closeAfterPreview = true
         dismiss(after: 4)
+    }
+
+    func toggleClipboardTab() {
+        if let active, active.canvas.activeTab == .clipboard {
+            collapse()
+            return
+        }
+        showClipboardTab()
+    }
+
+    func showClipboardTab() {
+        guard enabled, clipboardEnabled else { return }
+        if displays.isEmpty { configureDisplays() }
+        let target = active ?? displays.first { $0.screen.frame.contains(pointerLocation()) } ?? displays.first
+        guard let target else { return }
+        if active === target {
+            switchTab(.clipboard, on: target, focusClipboard: true)
+            pinnedOpen = !target.contains(pointerLocation())
+            cancelDismiss()
+            return
+        }
+        target.canvas.activeTab = .clipboard
+        target.canvas.clipboardState.query = ""
+        target.canvas.clipboardState.filter = .all
+        target.canvas.clipboardState.selectedIndex = 0
+        target.canvas.clipboardState.focusTrigger &+= 1
+        show(target, incoming: false, requestFocus: true)
+        pinnedOpen = !target.contains(pointerLocation())
+        cancelDismiss()
+    }
+
+    func showFilesTab() {
+        guard enabled else { return }
+        if displays.isEmpty { configureDisplays() }
+        let target = active ?? displays.first { $0.screen.frame.contains(pointerLocation()) } ?? displays.first
+        guard let target else { return }
+        if active === target {
+            switchTab(.files, on: target, focusClipboard: false)
+            pinnedOpen = !target.contains(pointerLocation())
+            cancelDismiss()
+            return
+        }
+        target.canvas.activeTab = .files
+        show(target, incoming: false, requestFocus: true)
+        pinnedOpen = !target.contains(pointerLocation())
+        cancelDismiss()
+    }
+
+    func hideClipboardTab() {
+        if let active, active.canvas.activeTab == .clipboard {
+            collapse()
+        }
+    }
+
+    fileprivate func switchTab(_ tab: ShelfTab, on display: ShelfDisplay, focusClipboard: Bool = false) {
+        guard displays.contains(where: { $0 === display }) else { return }
+        if tab == .clipboard {
+            display.canvas.clipboardState.focusTrigger &+= 1
+        }
+        let targetHeight = display.targetHeight(files: list.files, incoming: false, tab: tab)
+        let targetFrame = display.anchor.frame(height: targetHeight)
+        let currentHeight = max(0, display.panel.frame.height - display.anchor.cameraHeight)
+        let maxHeight = max(currentHeight, targetHeight)
+        let workingFrame = display.anchor.frame(height: maxHeight)
+        // Expand transparent window instantly (non-blocking, top edge pinned to notch)
+        // so CADisplayLink can spring-morph the Liquid Glass at 120Hz.
+        if display.panel.frame != workingFrame {
+            display.panel.setFrame(workingFrame, display: false, animate: false)
+        }
+        display.canvas.switchTabAnimated(to: tab, files: list.files, targetWindowHeight: targetFrame.height) { [weak display] in
+            guard let display, display.panel.isVisible, !display.closing, display.canvas.activeTab == tab else { return }
+            if display.panel.frame != targetFrame {
+                display.panel.setFrame(targetFrame, display: false, animate: false)
+                display.canvas.settleAfterTrim()
+            }
+        }
+        if focusClipboard || tab == .clipboard {
+            display.panel.focusForInteraction()
+        }
     }
 
     func stop() {
@@ -245,8 +409,26 @@ final class ShelfController: NSObject, ObservableObject {
 
     @objc private func configureDisplays() {
         disposeDisplays()
-        displays = NSScreen.screens.map { ShelfDisplay(screen: $0, owner: self) }
+        displays = NSScreen.screens.map { screen in
+            let d = ShelfDisplay(screen: screen, owner: self)
+            d.canvas.clipboardManager = clipboardManager
+            d.canvas.clipboardEnabled = clipboardEnabled
+            d.canvas.screenPinEnabled = screenPinEnabled
+            d.canvas.screenPinHotkeyText = screenPinHotkeyText
+            d.canvas.clipboardHotkeyText = clipboardHotkeyText
+            d.canvas.onTabChange = { [weak self, weak d] tab in
+                guard let self, let d else { return }
+                self.switchTab(tab, on: d, focusClipboard: tab == .clipboard)
+            }
+            d.canvas.onRequestScreenshot = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    self?.onRequestScreenshot?()
+                }
+            }
+            return d
+        }
         refreshBadges()
+        if enabled { startHover() }
     }
 
     private func observe(_ event: NSEvent) {
@@ -381,13 +563,18 @@ final class ShelfController: NSObject, ObservableObject {
 
     private func refreshBadges() {
         if count != list.files.count { count = list.files.count }
-        if enabled && count > 0 { startHover() } else { stopHover() }
+        let activity = currentActivity
+        lastActivity = activity
+        if enabled { startHover() } else { stopHover() }
+        let showRight = count > 0
+        let showLeft = activity != .none
+        let folder = count == 1 && list.files.first?.url.hasDirectoryPath == true
         for display in displays {
-            let folder = count == 1 && list.files.first?.url.hasDirectoryPath == true
-            display.badgeView.update(count, folder: folder)
-            display.caption?.update(count, folder: folder)
+            display.updateBadgeGeometry(showLeft: showLeft, showRight: showRight)
+            display.badgeView.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
+            display.caption?.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
             if !display.panel.isVisible { display.canvas.discardStaleContent(for: list.files) }
-            if enabled && count > 0 && !armed && display !== active && !display.closing {
+            if enabled && (showRight || showLeft) && !armed && display !== active && !display.closing {
                 if !display.badge.isVisible {
                     display.awaitExit = !display.canReverseClose && display.anchor.hover.contains(pointerLocation())
                     display.canReverseClose = false
@@ -428,41 +615,90 @@ final class ShelfController: NSObject, ObservableObject {
 
     private func hoverMoved(_ point: NSPoint, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if let active { trackPointer(active) }
-        guard !armed, exporting.isEmpty, count > 0 else { return }
+        guard !armed, exporting.isEmpty else { return }
         let previous = lastMotion
         lastMotion = (point, time)
-        for display in displays where display.awaitExit && !display.anchor.hover.contains(point) {
+        for display in displays where display.awaitExit && !display.anchor.hover.contains(point) && !display.anchor.idleHoverRect.contains(point) {
             display.awaitExit = false
         }
-        guard let next = displays.first(where: {
-            $0 !== active && $0.anchor.approach.contains(point) && $0.canRetrieve
-        }) else { clearHover(); return }
-        let movement = next.anchor.arrival(at: point, from: previous?.point, elapsed: time - (previous?.time ?? time))
-        if movement == .settle && next === hoverDisplay && previous?.point == point { return }
-        clearHover()
-        guard movement != .ignore, NSEvent.pressedMouseButtons == 0 else { return }
-        if movement == .open {
-            revealFiles(next)
+
+        // Active items or background status: fast arrival retrieval.
+        if count > 0 || currentActivity != .none {
+            guard let next = displays.first(where: {
+                $0 !== active && $0.anchor.approach.contains(point) && $0.canRetrieve
+            }) else { clearHover(); return }
+            let movement = next.anchor.arrival(at: point, from: previous?.point, elapsed: time - (previous?.time ?? time))
+            if movement == .settle && next === hoverDisplay && previous?.point == point { return }
+            clearHover()
+            guard movement != .ignore, NSEvent.pressedMouseButtons == 0 else { return }
+            if movement == .open {
+                revealFiles(next)
+                return
+            }
+            hoverDisplay = next
+            let task = DispatchWorkItem { [weak self, weak next] in
+                guard let self, let next, self.hoverDisplay === next else { return }
+                self.clearHover()
+                guard next.canRetrieve, !self.armed, self.exporting.isEmpty,
+                      next.anchor.acceptsPause(at: self.pointerLocation()), NSEvent.pressedMouseButtons == 0 else { return }
+                self.revealFiles(next)
+            }
+            hoverWork = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + ShelfLayout.sidePause, execute: task)
             return
         }
-        // Only ambiguous, lateral motion needs a short pause. A new upward
-        // movement bypasses this work item immediately.
-        hoverDisplay = next
-        let task = DispatchWorkItem { [weak self, weak next] in
-            guard let self, let next, self.hoverDisplay === next else { return }
+
+        // Idle notch hub: dwell on the notch / top-center edge for ~0.2s to open tabs.
+        guard let idleTarget = displays.first(where: {
+            $0 !== active && !$0.awaitExit && $0.anchor.idleHoverRect.contains(point)
+        }) else {
+            clearHover()
+            return
+        }
+        guard hoverDisplay !== idleTarget, NSEvent.pressedMouseButtons == 0 else { return }
+        clearHover()
+        hoverDisplay = idleTarget
+        scheduleIdleDwell(for: idleTarget, delay: ShelfLayout.idleNotchDwell, canRetry: true)
+    }
+
+    private func scheduleIdleDwell(for idleTarget: ShelfDisplay, delay: TimeInterval, canRetry: Bool) {
+        let task = DispatchWorkItem { [weak self, weak idleTarget] in
+            guard let self, let idleTarget, self.hoverDisplay === idleTarget else { return }
+            guard !self.armed, self.exporting.isEmpty, !idleTarget.awaitExit,
+                  idleTarget.anchor.idleHoverRect.contains(self.pointerLocation()),
+                  NSEvent.pressedMouseButtons == 0,
+                  NSApp.modalWindow == nil,
+                  !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else {
+                self.clearHover()
+                return
+            }
+            let idle = self.keyboardIdle()
+            if idle < 0.25 {
+                if canRetry {
+                    self.scheduleIdleDwell(for: idleTarget, delay: max(0.08, 0.28 - idle), canRetry: false)
+                } else {
+                    self.clearHover()
+                }
+                return
+            }
             self.clearHover()
-            guard next.canRetrieve, !self.armed, self.exporting.isEmpty,
-                  next.anchor.acceptsPause(at: self.pointerLocation()), NSEvent.pressedMouseButtons == 0 else { return }
-            self.revealFiles(next)
+            idleTarget.canvas.activeTab = self.clipboardEnabled ? .clipboard : .files
+            if idleTarget.canvas.activeTab == .clipboard {
+                idleTarget.canvas.clipboardState.focusTrigger &+= 1
+            }
+            let focus = !(NSApp.keyWindow?.firstResponder is NSTextView)
+            self.show(idleTarget, incoming: false, requestFocus: focus)
+            self.trackPointer(idleTarget)
         }
         hoverWork = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + ShelfLayout.sidePause, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
     private func revealFiles(_ display: ShelfDisplay) {
         // Ask once on intentional entry, never on mouse movement within the
         // panel. Leave active typing and the settings field editor alone.
         let focus = keyboardIdle() >= 0.5 && !(NSApp.keyWindow?.firstResponder is NSTextView)
+        display.canvas.activeTab = count > 0 ? .files : (clipboardEnabled ? .clipboard : .files)
         show(display, incoming: false, requestFocus: focus)
         trackPointer(display)
     }
@@ -473,6 +709,10 @@ final class ShelfController: NSObject, ObservableObject {
         if active !== display { collapse() }
         cancelDismiss()
         closeAfterPreview = false
+        pinnedOpen = false
+        if incoming || dropped {
+            display.canvas.activeTab = .files
+        }
         active = display
         display.open(files: list.files, incoming: incoming, allowDrop: enabled, dropped: dropped, requestFocus: requestFocus)
     }
@@ -497,14 +737,15 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     fileprivate func collapse(automatic: Bool = false) {
+        ShelfTooltipPanel.shared.hide()
         guard let current = active, exporting.isEmpty else { return }
         cancelDismiss()
-        // A dwell on the other screen can overlap this display's delayed close.
-        // Let its pending hover finish even if the pointer has stopped moving.
         if hoverDisplay === current { clearHover() }
         closeAfterPreview = false
+        pinnedOpen = false
         active = nil
         current.canReverseClose = automatic && !current.incoming && count > 0
+        current.awaitExit = !automatic
         current.close { [weak self] in
             guard let self else { return }
             if self.enabled { self.refreshBadges() }
@@ -516,8 +757,12 @@ final class ShelfController: NSObject, ObservableObject {
     // The current screen position, not that stale event's direction, owns dismissal.
     fileprivate func trackPointer(_ display: ShelfDisplay) {
         guard display === active, !display.incoming, exporting.isEmpty, !closeAfterPreview else { return }
-        if display.contains(pointerLocation()) { cancelDismiss() }
-        else if dismissWork == nil { dismiss(after: 0.35) }
+        if display.contains(pointerLocation()) {
+            pinnedOpen = false
+            cancelDismiss()
+        } else if !pinnedOpen && dismissWork == nil {
+            dismiss(after: 0.35)
+        }
     }
 
     fileprivate func leaveDrop(_ display: ShelfDisplay) {
@@ -576,6 +821,26 @@ final class ShelfController: NSObject, ObservableObject {
         return true
     }
 
+    func addFiles(_ urls: [URL], showShelf: Bool = true) {
+        guard !urls.isEmpty else { return }
+        list.add(urls, fromDock: false)
+        refreshBadges()
+        if showShelf && enabled {
+            if displays.isEmpty { configureDisplays() }
+            let target = active ?? displays.first { $0.screen.frame.contains(NSEvent.mouseLocation) } ?? displays.first
+            if let target {
+                show(target, incoming: false, dropped: true, requestFocus: false)
+                if target.contains(pointerLocation()) {
+                    cancelDismiss()
+                } else {
+                    dismiss(after: 3.5)
+                }
+            }
+        } else if let active {
+            active.canvas.present(files: list.files, incoming: false, dropped: true)
+        }
+    }
+
     func remove(_ ids: Set<UUID>) {
         guard exporting.isEmpty else { return }
         list.remove(ids)
@@ -584,8 +849,12 @@ final class ShelfController: NSObject, ObservableObject {
 
     private func updateList() {
         refreshBadges()
-        if count == 0 { collapse() }
-        else { active?.canvas.present(files: list.files, incoming: false, reusePage: true) }
+        if count == 0 {
+            if active?.canvas.activeTab == .clipboard { return }
+            collapse()
+        } else {
+            active?.canvas.present(files: list.files, incoming: false, reusePage: true)
+        }
     }
 
     func beginExport(_ ids: Set<UUID>) -> Bool {
@@ -630,7 +899,19 @@ final class ShelfController: NSObject, ObservableObject {
         guard items.files.map(\.url) == [second] else { return false }
         items.add([first])
         items.finish(Set(items.files.map(\.id)), operation: .move)
-        return items.files.isEmpty
+        guard items.files.isEmpty else { return false }
+        for screen in NSScreen.screens {
+            let anchor = ShelfAnchor(screen)
+            let topEdge = NSPoint(x: anchor.center, y: screen.frame.maxY)
+            guard anchor.idleHoverRect.contains(topEdge),
+                  anchor.hover.contains(topEdge),
+                  anchor.approach.contains(topEdge),
+                  anchor.trigger.contains(topEdge),
+                  anchor.acceptsPause(at: topEdge) else {
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -675,9 +956,14 @@ private final class ShelfPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == 53, isKeyWindow, contentView is ShelfCanvas {
-            cancelOperation(nil)
-            return
+        if event.type == .keyDown, isKeyWindow, let canvas = contentView as? ShelfCanvas {
+            if canvas.activeTab == .clipboard, canvas.handleClipboardKeyEvent(event) {
+                return
+            }
+            if event.keyCode == 53 {
+                cancelOperation(nil)
+                return
+            }
         }
         if event.type == .leftMouseDown && !ignoresMouseEvents { focusForInteraction() }
         super.sendEvent(event)
@@ -712,8 +998,10 @@ private final class ShelfDisplay {
     var completedDrag: Int?
 
     func contains(_ point: NSPoint) -> Bool {
-        panel.frame.contains(point) || anchor.hover.contains(point) ||
-        anchor.badge.contains(point) || anchor.trigger.contains(point)
+        let inPanel = point.x >= panel.frame.minX && point.x <= panel.frame.maxX &&
+                      point.y >= panel.frame.minY && point.y <= panel.frame.maxY + 4
+        return inPanel || anchor.hover.contains(point) ||
+               anchor.badgeHitRect.contains(point) || anchor.trigger.contains(point)
     }
 
     init(screen: NSScreen, owner: ShelfController) {
@@ -737,9 +1025,10 @@ private final class ShelfDisplay {
         target.backgroundColor = NSColor.black.withAlphaComponent(0.01)
         badge = ShelfPanel(frame: a.badge, view: badgeView)
         badge.acceptsMouseMovedEvents = true
+
         panel = ShelfPanel(frame: a.frame(height: ShelfLayout.contentHeight), view: canvas)
-        // Let AppKit follow the visible glass silhouette, never the drop target.
-        panel.hasShadow = true
+        // Native NSGlassEffectView(style: .regular) renders its own optical shadow.
+        panel.hasShadow = false
         panel.acceptsMouseMovedEvents = true
         receiver.display = self
         canvas.display = self
@@ -785,6 +1074,42 @@ private final class ShelfDisplay {
         setTargetFrame(anchor.trigger)
     }
 
+    func targetHeight(files: [ShelfFile], incoming: Bool, tab: ShelfTab) -> CGFloat {
+        if incoming { return ShelfLayout.previewHeight }
+        if tab == .clipboard {
+            return anchor.hasNotch ? ShelfLayout.notchClipboardHeight : ShelfLayout.clipboardHeight
+        }
+        if files.isEmpty {
+            return anchor.hasNotch ? ShelfLayout.notchEmptyHeight : ShelfLayout.emptyHeight
+        }
+        return anchor.hasNotch ? ShelfLayout.notchContentHeight : ShelfLayout.contentHeight
+    }
+
+    func updateBadgeGeometry(showLeft: Bool, showRight: Bool) {
+        if anchor.hasNotch {
+            let leftExtra = showLeft ? ShelfLayout.activityWing : 0
+            let rightExtra = showRight ? ShelfLayout.countWing : 0
+            let frame = NSRect(
+                x: anchor.center - anchor.neck / 2 - leftExtra,
+                y: anchor.top,
+                width: anchor.neck + leftExtra + rightExtra,
+                height: anchor.cameraHeight
+            )
+            if badge.frame != frame { badge.setFrame(frame, display: true) }
+            badgeView.frame = NSRect(origin: .zero, size: frame.size)
+        } else {
+            let width: CGFloat = showLeft ? 128 : 100
+            let frame = NSRect(
+                x: anchor.center - width / 2,
+                y: anchor.top - ShelfLayout.badgeHeight,
+                width: width,
+                height: ShelfLayout.badgeHeight
+            )
+            if badge.frame != frame { badge.setFrame(frame, display: true) }
+            badgeView.frame = NSRect(origin: .zero, size: frame.size)
+        }
+    }
+
     func open(files: [ShelfFile], incoming: Bool, allowDrop: Bool, dropped: Bool, requestFocus: Bool = false) {
         let expanded = panel.isVisible && !closing
         if expanded && self.incoming == incoming && !dropped {
@@ -792,7 +1117,7 @@ private final class ShelfDisplay {
             return
         }
         self.incoming = incoming
-        let retrieving = !incoming && !files.isEmpty && !dropped
+        let retrieving = !incoming && !files.isEmpty && !dropped && canvas.activeTab == .files
         canReverseClose = false
         closing = false
         cue?.isHidden = true
@@ -801,7 +1126,8 @@ private final class ShelfDisplay {
             canvas.compactRight = retrieving && anchor.hasNotch ? ShelfLayout.countWing : 0
             canvas.neck = anchor.hasNotch || incoming ? anchor.neck : anchor.badge.width
         }
-        let frame = anchor.frame(height: anchor.hasNotch || (!incoming && files.isEmpty) ? ShelfLayout.previewHeight : ShelfLayout.contentHeight)
+        let height = targetHeight(files: files, incoming: incoming, tab: canvas.activeTab)
+        let frame = anchor.frame(height: height)
         let routed = incoming && target.isVisible
         if routed { setTargetFrame(anchor.trigger.union(frame)) }
         panel.ignoresMouseEvents = routed
@@ -818,6 +1144,7 @@ private final class ShelfDisplay {
     }
 
     func close(completion: @escaping () -> Void) {
+        ShelfTooltipPanel.shared.hide()
         incoming = false
         closing = true
         if target.isVisible && completedDrag == nil { setTargetFrame(anchor.trigger) }
@@ -828,6 +1155,7 @@ private final class ShelfDisplay {
         panel.ignoresMouseEvents = true
         canvas.retract { [weak self] in
             guard let self else { return }
+            ShelfTooltipPanel.shared.hide()
             self.panel.orderOut(nil)
             self.cue?.isHidden = self.target.isVisible && self.completedDrag != nil
             // refreshBadges discards the page when its file IDs change.
@@ -925,15 +1253,23 @@ class ShelfDropView: NSView {
 private final class ShelfCapsule: NSView {
     private let label = NSTextField(labelWithString: "")
     private let icon = NSImageView()
+    private let ringView = NSView()
+    private let activityRingView = NSView()
+    private let progressTrackLayer = CAShapeLayer()
+    private let progressArcLayer = CAShapeLayer()
+    private let activityIcon = NSImageView()
     private let hint: Bool
     private let attached: Bool
     private let surface = NSView()
+    private var spinning = false
+
     init(frame: NSRect, hint: Bool, attached: Bool = false, captionOnly: Bool = false) {
         self.hint = hint
         self.attached = attached
         super.init(frame: frame)
         appearance = NSAppearance(named: .darkAqua)
         surface.frame = bounds
+        surface.autoresizingMask = [.width, .height]
         surface.wantsLayer = true
         surface.layer?.cornerCurve = .continuous
         if attached {
@@ -941,37 +1277,68 @@ private final class ShelfCapsule: NSView {
             surface.layer?.cornerRadius = 13
             surface.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
             addSubview(surface)
+
             let size = min(22, bounds.height - 4)
-            let centerX = bounds.width - ShelfLayout.countWing / 2 - 2
-            let ring = NSView(frame: NSRect(x: centerX - size/2, y: (bounds.height - size)/2, width: size, height: size))
-            ring.wantsLayer = true
-            ring.layer?.cornerRadius = size / 2
-            ring.layer?.borderWidth = 1
-            ring.layer?.borderColor = NSColor.white.withAlphaComponent(0.58).cgColor
-            ring.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            surface.addSubview(ring)
+            ringView.frame = NSRect(x: bounds.width - ShelfLayout.countWing / 2 - 2 - size / 2, y: (bounds.height - size) / 2, width: size, height: size)
+            ringView.wantsLayer = true
+            ringView.layer?.cornerRadius = size / 2
+            ringView.layer?.borderWidth = 1
+            ringView.layer?.borderColor = NSColor.white.withAlphaComponent(0.58).cgColor
+            ringView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            surface.addSubview(ringView)
             label.textColor = .white
             label.alignment = .center
-            ring.addSubview(label)
+            ringView.addSubview(label)
+
+            activityRingView.frame = NSRect(x: ShelfLayout.activityWing / 2 - size / 2 + 2, y: (bounds.height - size) / 2, width: size, height: size)
+            activityRingView.wantsLayer = true
+            activityRingView.isHidden = true
+            let circleRect = activityRingView.bounds.insetBy(dx: 2.5, dy: 2.5)
+            let circlePath = CGPath(ellipseIn: circleRect, transform: nil)
+            progressTrackLayer.frame = activityRingView.bounds
+            progressTrackLayer.path = circlePath
+            progressTrackLayer.fillColor = nil
+            progressTrackLayer.strokeColor = NSColor.white.withAlphaComponent(0.24).cgColor
+            progressTrackLayer.lineWidth = 2.0
+            activityRingView.layer?.addSublayer(progressTrackLayer)
+
+            progressArcLayer.frame = activityRingView.bounds
+            progressArcLayer.path = circlePath
+            progressArcLayer.fillColor = nil
+            progressArcLayer.strokeColor = NSColor.systemCyan.cgColor
+            progressArcLayer.lineWidth = 2.2
+            progressArcLayer.lineCap = .round
+            progressArcLayer.strokeStart = 0
+            progressArcLayer.strokeEnd = 0.25
+            activityRingView.layer?.addSublayer(progressArcLayer)
+
+            activityIcon.frame = activityRingView.bounds.insetBy(dx: 3, dy: 3)
+            activityIcon.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: "局域网传输")?
+                .withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold))
+            activityIcon.contentTintColor = .systemCyan
+            activityIcon.imageScaling = .scaleProportionallyDown
+            activityIcon.isHidden = true
+            activityRingView.addSubview(activityIcon)
+
+            surface.addSubview(activityRingView)
             update(1)
             return
         } else if !captionOnly {
             let glass = NSGlassEffectView(frame: bounds)
+            glass.autoresizingMask = [.width, .height]
             glass.cornerRadius = bounds.height / 2
             glass.style = .clear
             surface.layer?.cornerRadius = glass.cornerRadius
             if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
                 surface.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
             } else {
-                // Blend the inactive material with the live desktop. Keep the
-                // glyphs at full contrast and leave the typing window key.
                 glass.alphaValue = ShelfLayout.compactGlassOpacity
             }
             addSubview(glass)
         }
         addSubview(surface)
         icon.image = NSImage(systemSymbolName: hint ? "tray.and.arrow.down.fill" : "tray.fill",
-                             accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight:.medium))
+                             accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight: .medium))
         icon.contentTintColor = .white
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.8)
@@ -986,29 +1353,125 @@ private final class ShelfCapsule: NSView {
         surface.addSubview(label)
         update(1)
     }
-    func update(_ count: Int, folder: Bool = false) {
-        let quantity = count < 100 ? String(count) : "99+"
-        if attached, let ring = label.superview {
-            guard label.stringValue != quantity else { return }
-            label.stringValue = quantity
-            let size: CGFloat = count < 10 ? 13 : (count < 100 ? 11 : 9)
-            label.font = .monospacedDigitSystemFont(ofSize: size, weight: .semibold)
-            let height = label.intrinsicContentSize.height
-            label.frame = NSRect(x: -2, y: (ring.bounds.height - height) / 2,
-                                 width: ring.bounds.width + 4, height: height)
+
+    func update(_ count: Int, folder: Bool = false, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true) {
+        if attached {
+            let size = min(22, bounds.height - 4)
+            ringView.isHidden = !showRight
+            if showRight {
+                ringView.frame = NSRect(
+                    x: bounds.width - ShelfLayout.countWing / 2 - 2 - size / 2,
+                    y: (bounds.height - size) / 2,
+                    width: size,
+                    height: size
+                )
+                let quantity = count < 100 ? String(count) : "99+"
+                if label.stringValue != quantity {
+                    label.stringValue = quantity
+                    let fontSize: CGFloat = count < 10 ? 13 : (count < 100 ? 11 : 9)
+                    label.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+                    let height = label.intrinsicContentSize.height
+                    label.frame = NSRect(x: -2, y: (ringView.bounds.height - height) / 2,
+                                         width: ringView.bounds.width + 4, height: height)
+                }
+            }
+
+            activityRingView.isHidden = !showLeft
+            if showLeft {
+                activityRingView.frame = NSRect(
+                    x: ShelfLayout.activityWing / 2 - size / 2 + 2,
+                    y: (bounds.height - size) / 2,
+                    width: size,
+                    height: size
+                )
+                switch activity {
+                case .none:
+                    stopSpin()
+                case .processing(let progress):
+                    activityIcon.isHidden = true
+                    progressTrackLayer.isHidden = false
+                    progressArcLayer.isHidden = false
+                    if let progress {
+                        stopSpin()
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        progressArcLayer.strokeEnd = min(1, max(0.08, CGFloat(progress)))
+                        CATransaction.commit()
+                    } else {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        progressArcLayer.strokeEnd = 0.28
+                        CATransaction.commit()
+                        startSpin()
+                    }
+                case .lanShare:
+                    stopSpin()
+                    progressTrackLayer.isHidden = true
+                    progressArcLayer.isHidden = true
+                    activityIcon.isHidden = false
+                }
+            } else {
+                stopSpin()
+            }
             return
         }
-        let newText = hint ? "放入暂存区" : (folder ? "1 个文件夹" : quantity + " 个文件")
-        if label.stringValue == newText { return }
-        label.stringValue = newText
-        label.sizeToFit()
-        let w: CGFloat = hint ? 18 : 16
-        let gap: CGFloat = 5
-        let midY = bounds.midY
-        let x = (bounds.width - w - gap - label.frame.width) / 2
-        icon.frame = NSRect(x:x.rounded(),y:midY - 8,width:w,height:16)
-        label.setFrameOrigin(NSPoint(x:(x+w+gap).rounded(),y:(midY-label.frame.height/2).rounded()))
+
+        let quantity = count < 100 ? String(count) : "99+"
+        let symbolName: String
+        let newText: String
+        if hint {
+            symbolName = "tray.and.arrow.down.fill"
+            newText = "放入暂存区"
+        } else {
+            switch activity {
+            case .processing(let p):
+                symbolName = "arrow.triangle.2.circlepath"
+                newText = p.map { "处理中 \(Int(($0 * 100).rounded()))%" } ?? "正在处理…"
+            case .lanShare:
+                symbolName = "antenna.radiowaves.left.and.right"
+                newText = "局域网传输中"
+            case .none:
+                symbolName = "tray.fill"
+                newText = folder ? "1 个文件夹" : quantity + " 个文件"
+            }
+        }
+        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight: .medium))
+        icon.contentTintColor = activity == .none ? .white : .systemCyan
+        if label.stringValue != newText || surface.bounds.width != bounds.width {
+            label.stringValue = newText
+            label.sizeToFit()
+            let w: CGFloat = hint ? 18 : 16
+            let gap: CGFloat = 5
+            let midY = bounds.midY
+            let x = (bounds.width - w - gap - label.frame.width) / 2
+            icon.frame = NSRect(x: x.rounded(), y: ((bounds.height - 16) / 2 + 0.5).rounded(), width: w, height: 16)
+            label.setFrameOrigin(NSPoint(x: (x + w + gap).rounded(), y: (midY - label.frame.height / 2).rounded()))
+        }
     }
+
+    private func startSpin() {
+        guard !spinning else { return }
+        spinning = true
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = 0
+        anim.toValue = CGFloat.pi * 2
+        anim.duration = 1.0
+        anim.repeatCount = .infinity
+        progressArcLayer.add(anim, forKey: "spin")
+    }
+
+    private func stopSpin() {
+        guard spinning else { return }
+        spinning = false
+        progressArcLayer.removeAnimation(forKey: "spin")
+    }
+
+    override func layout() {
+        super.layout()
+        surface.frame = bounds
+    }
+
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -1018,17 +1481,23 @@ private final class ShelfBadge: NSView {
     var activate: (() -> Void)?
     private let capsule: ShelfCapsule
     init(anchor: ShelfAnchor) {
-        let frame = NSRect(origin:.zero, size:anchor.badge.size)
-        capsule = ShelfCapsule(frame:frame, hint:false, attached:anchor.hasNotch)
-        super.init(frame:frame)
+        let frame = NSRect(origin: .zero, size: anchor.badge.size)
+        capsule = ShelfCapsule(frame: frame, hint: false, attached: anchor.hasNotch)
+        capsule.autoresizingMask = [.width, .height]
+        super.init(frame: frame)
         addSubview(capsule)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
     }
     required init?(coder: NSCoder) { nil }
-    func update(_ count: Int, folder: Bool) {
-        capsule.update(count, folder: folder)
-        setAccessibilityLabel("展开暂存区，共 \(count) 项")
+    func update(_ count: Int, folder: Bool, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true) {
+        capsule.frame = bounds
+        capsule.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
+        if activity != .none {
+            setAccessibilityLabel("展开暂存区，后台任务进行中")
+        } else {
+            setAccessibilityLabel("展开暂存区，共 \(count) 项")
+        }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

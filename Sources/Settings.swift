@@ -9,18 +9,32 @@ extension Color {
 
 extension View {
     func systemSwitch() -> some View {
-        labelsHidden().toggleStyle(.switch).controlSize(.small).fixedSize()
+        labelsHidden().toggleStyle(.switch).fixedSize()
     }
 
     func systemGroup() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 11)
-        return frame(maxWidth:.infinity, alignment:.leading)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.55), in: shape)
-            .background(shape.strokeBorder(.primary.opacity(0.10), lineWidth: 1))
+        modifier(SettingsGroupModifier())
     }
 
     func toolkitGlass(radius: CGFloat, fillOpacity: Double = 0.76) -> some View {
         modifier(ToolkitGlass(radius: radius, fillOpacity: fillOpacity))
+    }
+}
+
+private struct SettingsGroupModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let fill = scheme == .dark
+            ? Color.white.opacity(0.048)
+            : Color(nsColor: NSColor(calibratedWhite: 0.968, alpha: 1.0))
+        let stroke = scheme == .dark
+            ? Color.white.opacity(0.075)
+            : Color.black.opacity(0.055)
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(stroke, lineWidth: 0.5))
     }
 }
 
@@ -47,287 +61,721 @@ private struct ToolkitGlass: ViewModifier {
     }
 }
 
-private struct Tile: View {
-    var pane: Pane
-    var size: CGFloat = 22
+struct SettingsHelpButton: View {
+    let title: String
+    let items: [String]
+    @State private var showing = false
+
     var body: some View {
-        let hue = pane == .home ? Color.gray : pane.hue
-        Image(systemName:pane == .home ? "gearshape" : pane.symbol)
-            .font(.system(size:size * (pane == .home ? 0.72 : 0.58),weight:.medium))
-            .foregroundStyle(.white)
-            .frame(width:size,height:size)
-            .background(LinearGradient(colors:[hue.mix(with:.white,by:0.20),hue.mix(with:.black,by:0.1)],startPoint:.top,endPoint:.bottom),in:.rect(cornerRadius:size*0.25))
-            .overlay { RoundedRectangle(cornerRadius:size*0.25).strokeBorder(.white.opacity(0.27)) }
-            .shadow(color:.black.opacity(0.12),radius:1,y:1).accessibilityHidden(true)
+        Button {
+            showing.toggle()
+        } label: {
+            Image(systemName: "questionmark")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.72))
+                .frame(width: 24, height: 24)
+                .background(Color.primary.opacity(0.065), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("说明")
+        .help("查看使用说明")
+        .popover(isPresented: $showing, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(items, id: \.self) { line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("•").foregroundStyle(.secondary)
+                            Text(line)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(width: 280, alignment: .leading)
+        }
     }
 }
+
 private struct IconMark: View {
     var size: CGFloat
     var body: some View {
-        Image(nsImage:Bundle.main.image(forResource:"AppIcon") ?? NSApp.applicationIconImage).resizable().interpolation(.high)
-            .frame(width:size,height:size).accessibilityHidden(true)
-    }
-}
-private struct ModuleRows: View {
-    @ObservedObject var m: IsletModel
-    var body: some View {
-        VStack(spacing:0) {
-            ForEach(Pane.modules) { pane in
-                if pane != Pane.modules.first { Divider() }
-                HStack(spacing:12) {
-                    Button {
-                        m.navigate(pane)
-                    } label: {
-                        HStack(spacing:10) {
-                            Tile(pane:pane,size:23)
-                            Text(pane.title)
-                            Spacer(minLength:1)
-                            info(pane)
-                            Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(Color.detailLabel)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("打开"+pane.title+"设置")
-                    Toggle(pane.title,isOn:m.toggle(pane)).systemSwitch()
-                }.frame(height:48)
-            }
-        }.padding(.leading,12).padding(.trailing,10)
-    }
-    func info(_ pane: Pane) -> some View {
-        Text(m.status(pane,short:true)).font(.system(size:12))
-            .foregroundStyle(m.modules.contains(pane) && !m.running(pane)
-                ? Color.orange.mix(with: .primary, by: 0.55)
-                : Color.detailLabel)
-            .lineLimit(1).truncationMode(.tail)
+        Image(nsImage: Bundle.main.image(forResource: "AppIcon") ?? NSApp.applicationIconImage)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
-private struct SidebarSearch: View {
-    @Binding var value: String
-    @FocusState private var focused: Bool
-    @Environment(\.appearsActive) var active
-    var body: some View {
-        HStack(spacing:4) {
-            Image(systemName:"magnifyingglass").font(.system(size:13,weight:.medium)).foregroundStyle(Color.detailLabel)
-            TextField("搜索", text:$value).textFieldStyle(.plain).focused($focused)
-                .onExitCommand { value = ""; focused = false }
-            if !value.isEmpty {
-                Button { value = ""; focused = true } label: {
-                    Image(systemName:"xmark.circle.fill").foregroundStyle(Color.detailLabel)
-                }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+private struct SidebarWidthEnforcer: NSViewRepresentable {
+    let width: CGFloat
+
+    final class EnforcerView: NSView {
+        var width: CGFloat = 231
+        private weak var focusedWindow: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            DispatchQueue.main.async { [weak self] in
+                self?.apply()
             }
         }
-        .padding(.horizontal,8).frame(height:28).contentShape(Capsule())
-        .background(.quaternary, in: .capsule)
-        .overlay { Capsule().strokeBorder(focused && active ? Color.accentColor.opacity(0.68) : Color.clear,lineWidth:2) }
-        .onTapGesture { focused = true }
-        .onAppear { DispatchQueue.main.async { focused = false } }
-        .background { Button("搜索") { focused = true }.keyboardShortcut("f").hidden() }
-    }
-}
 
-struct ToolbarNavigation: View {
-    @ObservedObject var m: IsletModel
-    @Environment(\.appearsActive) private var active
-    var body: some View {
-        HStack(spacing:12) {
-            HStack(spacing:0) {
-                Button { m.goBack() } label: { Image(systemName:"chevron.left").frame(width:36,height:36).contentShape(Rectangle()) }
-                    .disabled(m.past.isEmpty).foregroundStyle(Color.primary.opacity(m.past.isEmpty ? 0.63 : active ? 1 : 0.40)).help("后退").accessibilityLabel("后退").keyboardShortcut("[")
-                Color.clear.frame(width:1,height:20)
-                Button { m.goForward() } label: { Image(systemName:"chevron.right").frame(width:36,height:36).contentShape(Rectangle()) }
-                    .disabled(m.future.isEmpty).foregroundStyle(Color.primary.opacity(m.future.isEmpty ? 0.63 : active ? 1 : 0.40)).help("前进").accessibilityLabel("前进").keyboardShortcut("]")
-            }.buttonStyle(.plain).font(.system(size:15,weight:.medium))
-                .background(.quaternary, in: .capsule)
-                .overlay { Rectangle().fill(Color.primary.opacity(0.255)).frame(width:1,height:20).allowsHitTesting(false) }
-            if m.pane != .home { Text(m.pane.title).font(.system(size:15,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.detailLabel) }
-            Spacer(minLength:0)
-        }.frame(width:205,height:44)
+        func apply() {
+            guard let window, let root = window.contentView,
+                  let splitView = Self.findSplitView(in: root) else { return }
+            if let svc = splitView.delegate as? NSSplitViewController, svc.splitViewItems.count >= 2 {
+                let sidebar = svc.splitViewItems[0]
+                sidebar.minimumThickness = width
+                sidebar.maximumThickness = width
+                sidebar.canCollapse = false
+                let current = splitView.subviews.first(where: { $0.frame.width > 50 && $0.frame.width < splitView.bounds.width })?.frame.width ?? 0
+                if abs(current - width) > 0.5 {
+                    splitView.setPosition(width, ofDividerAt: 0)
+                    splitView.layoutSubtreeIfNeeded()
+                }
+                if focusedWindow !== window {
+                    focusedWindow = window
+                    DispatchQueue.main.async { [weak window, weak sidebar] in
+                        guard let window, let sidebar else { return }
+                        if window.firstResponder == nil || window.firstResponder === window,
+                           let table = Self.findTableView(in: sidebar.viewController.view) {
+                            window.makeFirstResponder(table)
+                        }
+                    }
+                }
+            } else {
+                splitView.setPosition(width, ofDividerAt: 0)
+                splitView.layoutSubtreeIfNeeded()
+            }
+        }
+
+        private static func findSplitView(in view: NSView) -> NSSplitView? {
+            if let sv = view as? NSSplitView { return sv }
+            for sub in view.subviews {
+                if let sv = findSplitView(in: sub) { return sv }
+            }
+            return nil
+        }
+
+        private static func findTableView(in view: NSView) -> NSTableView? {
+            if let tv = view as? NSTableView { return tv }
+            for sub in view.subviews {
+                if let tv = findTableView(in: sub) { return tv }
+            }
+            return nil
+        }
+    }
+
+    func makeNSView(context: Context) -> EnforcerView {
+        let view = EnforcerView()
+        view.width = width
+        return view
+    }
+
+    func updateNSView(_ nsView: EnforcerView, context: Context) {
+        nsView.width = width
+        nsView.apply()
     }
 }
 
 struct SettingsRoot: View {
     @ObservedObject var m: IsletModel
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.appearsActive) private var active
     @State private var query = ""
+    @State private var ffmpegPathInput = MediaProcessor.customFFmpegPath
+    @State private var detectedFFmpegPath: String? = MediaProcessor.resolveFFmpegPath()
+    @State private var cacheSizeLabel = "计算中…"
+    @State private var clipboardSizeLabel = "计算中…"
     @AppStorage("shelf.dockPreviews") private var dockPreviews = false
     @AppStorage("shelf.mediaPreviews") private var mediaPreviews = true
-    var filtered:[Pane] {
-        let terms = ["登录 启动 后台 权限 自动 更新 版本 通用 菜单栏", "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
-                     "刘海 灵动岛 暂存 文件 外接 屏幕 扩展 拖放 预览", "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘"]
-        let needle = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return (Pane.modules + [.home]).filter { needle.isEmpty || ($0.title + " " + terms[$0.rawValue]).localizedCaseInsensitiveContains(needle) }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.0"
     }
+
+    var filtered: [Pane] {
+        let terms = [
+            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏",
+            "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
+            "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 二维码 缓存 外接 屏幕 扩展 拖放 预览",
+            "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
+            "截图 贴图 悬浮 置顶 Pin 缩放 透明度 快捷键",
+            "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存"
+        ]
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ([.home] + Pane.modules).filter {
+            needle.isEmpty || ($0.title + " " + terms[$0.rawValue]).localizedCaseInsensitiveContains(needle)
+        }
+    }
+
     var body: some View {
-        HStack(spacing:0) {
-            VStack(alignment:.leading,spacing:0) {
-                SidebarSearch(value:$query).frame(height:28).padding(.top,61).padding(.bottom,9)
+        NavigationSplitView {
+            List(selection: Binding<Pane?>(
+                get: { m.pane },
+                set: { if let p = $0 { m.navigate(p) } }
+            )) {
                 if query.isEmpty {
-                    HStack(spacing:6) {
-                        IconMark(size:46)
-                        VStack(alignment:.leading,spacing:3) {
-                            Text("Mac 工具集").font(.system(size:14,weight:.semibold)).foregroundStyle(active ? Color.primary : Color.detailLabel)
-                            Text("版本 " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.3.0")).font(.system(size:12)).foregroundStyle(Color.detailLabel)
+                    Section {
+                        HStack(spacing: 10) {
+                            IconMark(size: 40)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Mac 工具集")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .lineLimit(1)
+                                Text("版本 \(appVersion)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
-                    }.padding(.bottom,13)
+                        .padding(.vertical, 2)
+                    }
                 }
-                ForEach(filtered) { item in
-                    Button { m.navigate(item) } label: {
-                        HStack(spacing:8) {
-                            Tile(pane:item,size:20)
-                            Text(item.title).lineLimit(1)
-                            Spacer()
-                        }.padding(.horizontal,9).frame(height:32)
-                        .foregroundStyle(active ? (item == m.pane ? Color.white : Color.primary) : Color.detailLabel)
-                        .background(item == m.pane ? (active ? Color.accentColor.mix(with:Color(nsColor:.selectedContentBackgroundColor),by:0.43) : Color.primary.opacity(scheme == .dark ? 0.10 : 0.055)) : Color.clear,in:.rect(cornerRadius:7))
-                        .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityAddTraits(m.pane == item ? .isSelected : [])
-                    .padding(.top,item == .home && query.isEmpty ? 11 : 0)
+                if filtered.contains(.home) {
+                    Section {
+                        sidebarRow(.home)
+                    }
                 }
-                if filtered.isEmpty {
-                    Text("没有匹配的设置").foregroundStyle(Color.detailLabel).padding(10)
-                }
-                Spacer()
-                Button { NSApp.terminate(nil) } label: {
-                    Label("退出 Mac 工具集",systemImage:"power").foregroundStyle(Color.detailLabel).padding(10)
-                }.buttonStyle(.plain).keyboardShortcut("q",modifiers:.command)
-            }.padding(.horizontal,10).padding(.bottom,10)
-             .frame(width:232).background(Color(nsColor:.underPageBackgroundColor).opacity(active ? 0.16 : 0.25))
-            .overlay(alignment:.trailing) { Divider() }
-            VStack(alignment:.leading,spacing:0) {
-                Color.clear.frame(height:52.5)
-                    .overlay(alignment:.bottom) { Divider().opacity(active ? 0 : 1) }
-                ScrollView {
-                    VStack(alignment:.leading,spacing:10) {
-                        switch m.pane {
-                        case .home: home
-                        case .scroll: scrolling
-                        case .shelf: shelf
-                        case .keys: mapping
+                let moduleItems = filtered.filter { $0 != .home }
+                if !moduleItems.isEmpty {
+                    Section {
+                        ForEach(moduleItems) { item in
+                            sidebarRow(item)
                         }
                     }
-                    .padding(.horizontal,20).padding(.bottom,24).padding(.top,11.5)
-                    .frame(maxWidth:700,alignment:.leading).frame(maxWidth:.infinity)
-                }.id(m.pane)
-            }
-        }.ignoresSafeArea().frame(minWidth:709,minHeight:475)
-            .toolkitGlass(radius: 26)
-    }
-    @ViewBuilder var home: some View {
-        VStack(spacing:4) {
-            Tile(pane:.home,size:49).padding(.bottom,5)
-            Text("通用").font(.system(size:20,weight:.semibold))
-            Text("管理滚动、文件暂存、快捷键和登录启动设置。")
-                .font(.system(size:12)).foregroundStyle(Color.detailLabel).multilineTextAlignment(.center)
-        }.frame(maxWidth:.infinity).padding(.top,18).padding(.bottom,14).systemGroup()
-        ModuleRows(m:m).systemGroup()
-        setting("登录时启动", m.loginHint.isEmpty ? "在菜单栏运行，保留上次的开关状态。" : m.loginHint) {
-            if m.approval {
-                Button("登录项设置…") { SMAppService.openSystemSettingsLoginItems() }
-            } else {
-                Toggle("登录时启动",isOn:Binding(get:{m.login},set:m.changeLogin)).systemSwitch()
-            }
-        }.systemGroup()
-        setting("自动检查更新", updateMessage) {
-            HStack(spacing: 12) {
-                Button(m.updates.availableVersion == nil ? "检查更新…" : "查看更新…") { m.updates.check() }
-                    .disabled(!m.updates.canCheck || m.busyForUpdate)
-                Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: m.updates.setAutomatic))
-                    .systemSwitch()
-            }
-        }.systemGroup()
-        access
-        HStack {
-            Text("关闭窗口后，已开启的功能会继续运行。").font(.callout).foregroundStyle(Color.detailLabel)
-            Spacer()
-            Button("检查状态") { m.refresh() }
-        }.padding(.top,5)
-    }
-    private var updateMessage: String {
-        if m.shelf.count > 0 { return "更新需要重新启动，请先取出暂存的文件。" }
-        if m.keys.busyForUpdate { return "完成按键操作后即可检查更新。" }
-        if let version = m.updates.availableVersion { return "新版本 " + version + " 已可用。" }
-        return m.updates.automatic ? "每天在后台检查，发现新版本时在菜单中提醒。" : "已关闭自动检查，仍可手动检查更新。"
-    }
-    @ViewBuilder var access: some View {
-        if m.needsPost || m.needsListen {
-            let listen = !m.needsPost
-            setting(listen ? "允许输入监控" : "允许控制滚动与按键",
-                    m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集。" : m.guidance) {
-                Button("去授权…") { m.authorize(input:listen) }
-            }.systemGroup()
-        }
-    }
-    func setting<C:View>(_ name:String,_ detail:String = "", @ViewBuilder control:()->C) -> some View {
-        HStack(spacing:15) {
-            VStack(alignment:.leading,spacing:3) {
-                Text(name)
-                if !detail.isEmpty {
-                    Text(detail).font(.system(size:12)).foregroundStyle(Color.detailLabel).fixedSize(horizontal:false,vertical:true)
+                }
+                if filtered.isEmpty {
+                    Text("没有匹配的设置")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength:2)
-            control().fixedSize()
-        }.frame(minHeight:27).padding(.vertical,10).padding(.horizontal,10)
-    }
-    func master(_ pane:Pane) -> some View {
-        setting("启用"+pane.title, m.status(pane)) {
-            Toggle("启用"+pane.title,isOn:m.toggle(pane)).systemSwitch()
-        }.systemGroup()
-    }
-    @ViewBuilder var scrolling: some View {
-        master(.scroll)
-        VStack(spacing:0) {
-            direction(mouse:true)
-            Divider().padding(.horizontal,11)
-            direction(mouse:false)
-        }.systemGroup()
-        foot("只调整上下滚动。横向滚动、网页翻页和切换桌面沿用系统设置。")
-        if m.modules.contains(.scroll) { access }
-    }
-    func direction(mouse: Bool) -> some View {
-        let natural = mouse ? m.mouseNatural : m.padNatural
-        let title = mouse ? "鼠标滚轮" : "触控板"
-        let effect = mouse ? (natural ? "向前推滚轮" : "向自己这边滚动") : (natural ? "双指向上滑" : "双指向下滑")
-        return setting(title, "阅读下文时，"+effect+"。") {
-            Picker(title,selection:m.direction(mouse:mouse)) {
-                Text("传统滚动").tag(false)
-                Text("自然滚动").tag(true)
-            }.labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).controlSize(.regular)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 231, ideal: 231, max: 231)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            Form {
+                switch m.pane {
+                case .home: home
+                case .scroll: scrolling
+                case .shelf: shelf
+                case .keys: mapping
+                case .pin: screenPinView
+                case .clipboard: clipboardView
+                }
+            }
+            .formStyle(.grouped)
+            .id(m.pane)
+            .navigationTitle(m.pane == .home ? "" : m.pane.title)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button { m.goBack() } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(m.past.isEmpty)
+                    .help("后退")
+                    .keyboardShortcut("[")
+
+                    Button { m.goForward() } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(m.future.isEmpty)
+                    .help("前进")
+                    .keyboardShortcut("]")
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .background(SidebarWidthEnforcer(width: 231))
+        .searchable(text: $query, placement: .sidebar, prompt: "搜索")
+        .frame(minWidth: 724, minHeight: 495)
+        .background {
+            Button("") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+                .hidden()
         }
     }
-    func foot(_ text:String) -> some View {
-        Text(text).font(.system(size:12)).foregroundStyle(Color.detailLabel)
-            .fixedSize(horizontal:false,vertical:true).padding(.horizontal,4)
+
+    private func sidebarRow(_ pane: Pane) -> some View {
+        HStack(spacing: 9) {
+            ToolkitIconView(pane: pane, size: 22)
+            Text(pane.title)
+                .lineLimit(1)
+        }
+        .tag(pane)
     }
-    @ViewBuilder var shelf: some View {
-        master(.shelf)
-        VStack(spacing:0) {
-            setting("内建显示屏","拖到刘海处，暂存区从刘海向两侧和下方展开。收起时，刘海右侧的圆圈显示暂存数量。悬停即可展开。") { }
-            Divider().padding(.horizontal,11)
-            setting("外接显示屏","拖动文件时，屏幕顶部中央出现悬浮胶囊。靠近即可展开。") { }
-        }.systemGroup()
-        VStack(spacing:0) {
-            setting("图片和视频预览","只从拖入的图片或视频生成缩略图。关闭后显示类型图标。") {
-                Toggle("图片和视频预览", isOn: $mediaPreviews).systemSwitch()
+
+    private static let permissionUpdateHint = "更新后若已勾选仍提示未授权，请先点「−」移除旧条目，再点「+」重新添加并重启应用。"
+    private static let permissionFixSteps: [String] = [
+        "因本应用使用本地临时签名，更新覆盖后 macOS 可能仍显示已勾选但实际失效。",
+        "打开「系统设置 → 隐私与安全性」，进入对应权限（辅助功能 / 输入监控 / 录屏与系统录音）。",
+        "选中旧的「Mac 工具集」，点击左下角「−」移除，再点击「+」重新添加本应用并打开开关。",
+        "完成后退出并重新打开 Mac 工具集即可生效。"
+    ]
+
+    private var needsPermission: Bool {
+        m.needsPost || m.needsListen
+    }
+
+    // MARK: - Pane 0: 通用
+    @ViewBuilder var home: some View {
+        Section {
+            VStack(spacing: 6) {
+                ToolkitIconView(pane: .home, size: 50)
+                    .padding(.bottom, 2)
+                Text("通用")
+                    .font(.system(size: 20, weight: .bold))
+                Text("管理各项功能模块、登录启动与软件更新。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
-            Divider().padding(.horizontal,11)
-            setting("读取 Dock 原件","关闭时仅用现有预览。开启后会读取拖入的图片或视频，可能需要文件夹授权。") {
-                Toggle("读取 Dock 原件", isOn: $dockPreviews).systemSwitch().disabled(!mediaPreviews)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        }
+
+        Section {
+            ForEach(Pane.modules) { pane in
+                Button {
+                    m.navigate(pane)
+                } label: {
+                    HStack(spacing: 10) {
+                        ToolkitIconView(pane: pane, size: 24)
+                        Text(pane.title)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(m.status(pane, short: true))
+                            .font(.system(size: 12))
+                            .foregroundStyle(
+                                m.modules.contains(pane) && !m.running(pane)
+                                    ? Color.orange
+                                    : Color.secondary
+                            )
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            Divider().padding(.horizontal,11)
-            setting("靠近展开","有文件时，指针朝刘海或数量提示移动即可展开。移出后自动收起。") { }
-            Divider().padding(.horizontal,11)
-            setting("拖出后移除","目标接收后自动移除该项。取消拖动则保留。") { }
-        }.systemGroup()
-        foot("暂存区只记住文件位置。拖出时按访达规则移动或复制，手动移除不删除原件。退出 Mac 工具集后清空列表。")
-        HStack {
+        }
+
+        Section {
+            if m.approval {
+                LabeledContent {
+                    Button("登录项设置…") { SMAppService.openSystemSettingsLoginItems() }
+                } label: {
+                    Text("登录时启动")
+                    if !m.loginHint.isEmpty { Text(m.loginHint) }
+                }
+            } else {
+                Toggle(isOn: Binding(get: { m.login }, set: { m.changeLogin($0) })) {
+                    Text("登录时启动")
+                    if !m.loginHint.isEmpty { Text(m.loginHint) }
+                }
+            }
+            Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: { m.updates.setAutomatic($0) }))
+            LabeledContent {
+                Button(m.updates.availableVersion == nil ? "检查更新…" : "查看更新…") {
+                    m.updates.check()
+                }
+                .disabled(!m.updates.canCheck || m.busyForUpdate)
+            } label: {
+                Text("软件更新")
+                Text(updateMessage)
+            }
+        } footer: {
+            if !needsPermission {
+                footerActionBar {
+                    SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                }
+            }
+        }
+
+        if needsPermission {
+            accessSection
+        }
+    }
+
+    private var updateMessage: String {
+        if m.shelf.count > 0 { return "请先取出暂存文件后再检查更新" }
+        if m.shelf.processor.isBusy { return "正在处理文件，完成后即可更新" }
+        if m.screenPin.isCapturing { return "正在截图，完成后即可更新" }
+        if LANShareServer.shared.isActive { return "局域网传输进行中" }
+        if m.keys.busyForUpdate { return "完成按键操作后即可更新" }
+        if let version = m.updates.availableVersion { return "新版本 \(version) 已可用" }
+        return "当前版本 \(appVersion)"
+    }
+
+    @ViewBuilder private var accessSection: some View {
+        let listen = !m.needsPost
+        Section {
+            LabeledContent {
+                HStack(spacing: 8) {
+                    Button("刷新") { m.refresh() }
+                    Button("前往设置…") { m.authorize(input: listen) }
+                    SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                }
+            } label: {
+                Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
+                Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
+            }
+        } footer: {
+            Text(Self.permissionUpdateHint)
+        }
+    }
+
+    private func footerActionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
             Spacer()
-            Button("预览暂存区") { m.previewAction() }
-        }.padding(.top,5)
+            content()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .foregroundStyle(.primary)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 6)
     }
+
+    // MARK: - Pane 1: 暂存盘
+    @ViewBuilder var shelf: some View {
+        Section {
+            Toggle(isOn: m.toggle(.shelf)) {
+                Text("启用暂存盘")
+                if m.shelf.count > 0 {
+                    Text("已暂存 \(m.shelf.count) 项")
+                }
+            }
+        }
+
+        Section {
+            Toggle("图片和视频缩略图", isOn: $mediaPreviews)
+            Toggle(isOn: $dockPreviews) {
+                Text("读取 Dock 原件")
+                Text("开启后可能请求文件夹访问权限")
+            }
+            .disabled(!mediaPreviews)
+        }
+
+        Section {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    TextField("", text: $ffmpegPathInput, prompt: Text("自动检测"))
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 148)
+                        .onChange(of: ffmpegPathInput) { _, newValue in
+                            MediaProcessor.customFFmpegPath = newValue
+                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        }
+                        .onSubmit {
+                            MediaProcessor.customFFmpegPath = ffmpegPathInput
+                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        }
+                    Button("选择…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            ffmpegPathInput = url.path
+                            MediaProcessor.customFFmpegPath = url.path
+                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        }
+                    }
+                }
+            } label: {
+                Text("FFmpeg 路径")
+                Text(detectedFFmpegPath.map { "已检测：\($0)" } ?? "未检测到，用于视频压缩与转 GIF")
+            }
+            LabeledContent {
+                Button("清理缓存") {
+                    Task {
+                        await Task.detached(priority: .utility) {
+                            FileProcessorCache.cleanupAll()
+                        }.value
+                        cacheSizeLabel = await Task.detached(priority: .utility) {
+                            FileProcessorCache.formattedCacheSize()
+                        }.value
+                    }
+                }
+            } label: {
+                Text("处理缓存")
+                Text("当前占用：\(cacheSizeLabel)")
+            }
+        } footer: {
+            footerActionBar {
+                Button("打开暂存盘") { m.previewAction() }
+                SettingsHelpButton(
+                    title: "暂存盘使用说明",
+                    items: [
+                        "内建显示屏：将文件拖到刘海处展开，收起时圆圈显示数量，悬停即可重新展开。",
+                        "外接显示屏：拖动文件时屏幕顶部中央出现悬浮胶囊，靠近即可展开。",
+                        "拖出文件后自动移出暂存区，取消拖动则保留；手动移除不会删除原文件。",
+                        "所有转换、压缩与打包结果均保存在缓存目录，退出应用后自动清理。"
+                    ]
+                )
+            }
+        }
+        .task {
+            ffmpegPathInput = MediaProcessor.customFFmpegPath
+            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+            cacheSizeLabel = await Task.detached(priority: .utility) {
+                FileProcessorCache.formattedCacheSize()
+            }.value
+        }
+    }
+
+    // MARK: - Pane 2: 截图贴图
+    @ViewBuilder var screenPinView: some View {
+        Section {
+            Toggle(isOn: m.toggle(.pin)) {
+                Text("启用截图贴图")
+                if m.screenPin.activeCount > 0 {
+                    Text("当前悬浮 \(m.screenPin.activeCount) 张贴图")
+                }
+            }
+        }
+
+        Section {
+            LabeledContent("截图快捷键") {
+                HotkeyRecorderButton(
+                    spec: Binding(get: { m.screenPin.hotkey }, set: { m.screenPin.hotkey = $0 }),
+                    defaultSpec: .defaultScreenshot
+                )
+            }
+            Toggle("截图后悬浮贴图", isOn: Binding(
+                get: { m.screenPin.pinAfterCapture },
+                set: { m.screenPin.pinAfterCapture = $0 }
+            ))
+            Toggle("同时复制到剪贴板", isOn: Binding(
+                get: { m.screenPin.copyToClipboardAfterCapture },
+                set: { m.screenPin.copyToClipboardAfterCapture = $0 }
+            ))
+            Toggle("同时发送到暂存盘", isOn: Binding(
+                get: { m.screenPin.sendToShelfAfterCapture },
+                set: { m.screenPin.sendToShelfAfterCapture = $0 }
+            ))
+        } footer: {
+            footerActionBar {
+                if m.screenPin.activeCount > 0 {
+                    Button("关闭全部贴图（\(m.screenPin.activeCount)）") { m.screenPin.closeAllPins() }
+                }
+                Button("立即截图") { m.screenPin.startInteractiveCapture() }
+                SettingsHelpButton(
+                    title: "贴图操作说明",
+                    items: [
+                        "拖动贴图可移动位置；滚轮或双指缩放可调整大小。",
+                        "按住 Option 滚动滚轮可调节贴图透明度。",
+                        "点击右上角关闭按钮、双击贴图或按 Esc 即可关闭。",
+                        "右键菜单支持复制、另存为或发送到暂存盘。",
+                        "更新后若截图再次弹出录屏授权，请在「隐私与安全性 → 录屏与系统录音」中先点「−」移除旧条目再重新添加。"
+                    ]
+                )
+            }
+        }
+    }
+
+    // MARK: - Pane 3: 剪贴板历史
+    @ViewBuilder var clipboardView: some View {
+        let showAccess = m.modules.contains(.clipboard) && needsPermission
+
+        Section {
+            Toggle(isOn: m.toggle(.clipboard)) {
+                Text("启用剪贴板历史")
+                if m.modules.contains(.clipboard) {
+                    Text("已记录 \(m.clipboard.items.count) 条")
+                }
+            }
+        }
+
+        Section {
+            LabeledContent("呼出快捷键") {
+                HotkeyRecorderButton(
+                    spec: Binding(get: { m.clipboard.hotkey }, set: { m.clipboard.hotkey = $0 }),
+                    defaultSpec: .defaultClipboard
+                )
+            }
+            Picker("弹出位置", selection: Binding(
+                get: { m.clipboard.popupPosition },
+                set: { m.clipboard.popupPosition = $0 }
+            )) {
+                ForEach(ClipboardPopupPosition.allCases) { pos in
+                    Text(pos.title).tag(pos)
+                }
+            }
+            Picker("最大保留条数", selection: Binding(
+                get: { m.clipboard.maxItems },
+                set: { m.clipboard.maxItems = $0 }
+            )) {
+                ForEach([50, 100, 200, 500], id: \.self) { count in
+                    Text("\(count) 条").tag(count)
+                }
+            }
+            LabeledContent {
+                HStack(spacing: 8) {
+                    Button("清空非置顶") {
+                        m.clipboard.clearUnpinned()
+                        Task {
+                            clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
+                        }
+                    }
+                    Button("清空全部") {
+                        m.clipboard.clearAll()
+                        Task {
+                            clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
+                        }
+                    }
+                }
+            } label: {
+                Text("历史存储")
+                Text("已记录 \(m.clipboard.items.count) 条 · \(clipboardSizeLabel)")
+            }
+        } footer: {
+            if !showAccess {
+                clipboardFooterBar
+            }
+        }
+        .task {
+            clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
+        }
+
+        if showAccess {
+            let listen = !m.needsPost
+            Section {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Button("刷新") { m.refresh() }
+                        Button("前往设置…") { m.authorize(input: listen) }
+                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                    }
+                } label: {
+                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
+                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Self.permissionUpdateHint)
+                    clipboardFooterBar
+                }
+            }
+        }
+    }
+
+    private var clipboardFooterBar: some View {
+        footerActionBar {
+            Button("打开剪贴板历史") { m.clipboard.showPopup() }
+            SettingsHelpButton(
+                title: "剪贴板历史说明",
+                items: [
+                    "超出保留上限时自动淘汰最早的未置顶记录，置顶项不受影响。",
+                    "自动忽略密码管理器（ConcealedType）及临时/自动生成内容。",
+                    "回车自动粘贴需要「\(m.accessName)」权限；未授权时仍会写回剪贴板。"
+                ]
+            )
+        }
+    }
+
+    // MARK: - Pane 4: 滚动方向
+    @ViewBuilder var scrolling: some View {
+        let showAccess = m.modules.contains(.scroll) && needsPermission
+
+        Section {
+            Toggle("启用滚动方向", isOn: m.toggle(.scroll))
+        }
+
+        Section {
+            Picker(selection: m.direction(mouse: true)) {
+                Text("传统滚动").tag(false)
+                Text("自然滚动").tag(true)
+            } label: {
+                Text("鼠标滚轮")
+                Text(m.mouseNatural ? "内容随滚轮移动" : "向上推滚轮向上滚动")
+            }
+            Picker(selection: m.direction(mouse: false)) {
+                Text("传统滚动").tag(false)
+                Text("自然滚动").tag(true)
+            } label: {
+                Text("触控板")
+                Text(m.padNatural ? "内容随手指移动" : "内容随手指反向移动")
+            }
+        } footer: {
+            if !showAccess {
+                Text("仅调整垂直滚动方向，横向滚动与手势沿用系统设置。")
+            }
+        }
+
+        if showAccess {
+            let listen = !m.needsPost
+            Section {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Button("刷新") { m.refresh() }
+                        Button("前往设置…") { m.authorize(input: listen) }
+                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                    }
+                } label: {
+                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
+                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Self.permissionUpdateHint)
+                    Text("仅调整垂直滚动方向，横向滚动与手势沿用系统设置。")
+                }
+            }
+        }
+    }
+
+    // MARK: - Pane 5: 按键映射
     @ViewBuilder var mapping: some View {
-        master(.keys)
-        KeyRulesView(engine:m.keys, edit:m.editRule)
-        if m.modules.contains(.keys) { access }
+        let showAccess = m.modules.contains(.keys) && needsPermission
+
+        Section {
+            Toggle("启用按键映射", isOn: m.toggle(.keys))
+        }
+
+        if showAccess {
+            KeyRulesView(engine: m.keys, edit: m.editRule, showFooterHelp: false)
+            let listen = !m.needsPost
+            Section {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Button("刷新") { m.refresh() }
+                        Button("前往设置…") { m.authorize(input: listen) }
+                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                    }
+                } label: {
+                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
+                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Self.permissionUpdateHint)
+                    keysFooterBar
+                }
+            }
+        } else {
+            KeyRulesView(engine: m.keys, edit: m.editRule, showFooterHelp: true)
+        }
+    }
+
+    private var keysFooterBar: some View {
+        footerActionBar {
+            SettingsHelpButton(
+                title: "按键映射说明",
+                items: [
+                    "实体键盘区分左右修饰键；外设未提供左右信息时按组合键匹配。",
+                    "若要触发不同动作，请给外设分配不同的快捷键。",
+                    "添加或编辑规则期间会暂时暂停转发，方便直接录入外设按键。"
+                ]
+            )
+        }
     }
 }

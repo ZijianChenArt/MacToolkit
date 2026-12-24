@@ -4,13 +4,13 @@ import Combine
 import ServiceManagement
 
 enum Pane: Int, CaseIterable, Identifiable {
-    case home, scroll, shelf, keys
+    case home, scroll, shelf, keys, pin, clipboard
     var id: Int { rawValue }
-    var title: String { ["通用", "滚动方向", "刘海暂存", "按键映射"][rawValue] }
-    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill"][rawValue] }
-    var hue: Color { [.blue, .blue, .teal, .indigo][rawValue] }
-    static var modules: [Pane] { [.shelf, .scroll, .keys] }
-    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled"][rawValue] }
+    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史"][rawValue] }
+    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill"][rawValue] }
+    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple][rawValue] }
+    static var modules: [Pane] { [.shelf, .pin, .clipboard, .scroll, .keys] }
+    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled"][rawValue] }
 }
 
 @MainActor
@@ -18,8 +18,12 @@ final class IsletModel: ObservableObject {
     let scroll = ScrollEngine()
     let keys = KeyEngine()
     let shelf = ShelfController()
+    let screenPin = ScreenPinManager()
+    let clipboard = ClipboardManager()
     let updates = ToolkitUpdates()
-    var busyForUpdate: Bool { shelf.count > 0 || keys.busyForUpdate }
+    var busyForUpdate: Bool {
+        shelf.count > 0 || shelf.processor.isBusy || screenPin.isCapturing || LANShareServer.shared.isActive || keys.busyForUpdate
+    }
     private let defaults = UserDefaults.standard
     private var watching: NSKeyValueObservation?
     @Published var pane: Pane = .home
@@ -58,15 +62,57 @@ final class IsletModel: ObservableObject {
     }
     init() {
         defaults.register(defaults: ["mouse.natural": false, "pad.natural": true,
-            Pane.scroll.pref: true, Pane.shelf.pref: true, Pane.keys.pref: true])
+            Pane.scroll.pref: true, Pane.shelf.pref: true, Pane.keys.pref: true,
+            Pane.pin.pref: true, Pane.clipboard.pref: true])
         mouseNatural = defaults.bool(forKey: "mouse.natural")
         padNatural = defaults.bool(forKey: "pad.natural")
         modules = Set(Pane.modules.filter { self.defaults.bool(forKey: $0.pref) })
-        for publisher in [scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange, updates.objectWillChange] {
+        for publisher in [scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
+                          screenPin.objectWillChange, clipboard.objectWillChange, updates.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
+        wireModules()
         checkAccess()
         readLogin()
+    }
+    private func wireModules() {
+        shelf.clipboardManager = clipboard
+        shelf.onRequestScreenshot = { [weak self] in
+            self?.screenPin.startInteractiveCapture()
+        }
+        shelf.processor.onPinImage = { [weak self] url in
+            self?.screenPin.pinFile(url)
+        }
+        clipboard.onPinImage = { [weak self] image, url in
+            self?.screenPin.pinImage(image, sourceURL: url)
+        }
+        clipboard.onSendToShelf = { [weak self] urls in
+            self?.shelf.addFiles(urls, showShelf: true)
+        }
+        clipboard.onToggleNotchClipboard = { [weak self] in
+            guard let self, self.modules.contains(.shelf) else { return false }
+            self.shelf.toggleClipboardTab()
+            return true
+        }
+        clipboard.onShowNotchClipboard = { [weak self] in
+            guard let self, self.modules.contains(.shelf) else { return false }
+            self.shelf.showClipboardTab()
+            return true
+        }
+        clipboard.onHideNotchClipboard = { [weak self] in
+            self?.shelf.hideClipboardTab()
+        }
+        screenPin.onSendToShelf = { [weak self] urls in
+            self?.shelf.addFiles(urls, showShelf: true)
+        }
+    }
+    private func syncShelfModuleFlags() {
+        shelf.setModuleFlags(
+            clipboardEnabled: modules.contains(.clipboard),
+            screenPinEnabled: modules.contains(.pin),
+            screenPinHotkey: screenPin.hotkey.displayString,
+            clipboardHotkey: clipboard.hotkey.displayString
+        )
     }
     func begin() {
         live = true
@@ -75,15 +121,22 @@ final class IsletModel: ObservableObject {
             if !login && !approval { changeLogin(true) }
         }
         watching = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.checkLegacy() }
+            Task { @MainActor [weak self] in
+                self?.checkLegacy()
+            }
         }
         legacy = legacyRunning()
+        syncShelfModuleFlags()
         for item in Pane.modules { apply(item) }
     }
     func stop() {
         live = false
         watching = nil
+        shelf.processor.stop()
         shelf.stop()
+        screenPin.stop()
+        clipboard.stop()
+        GlobalHotkeyCenter.shared.unregisterAll()
         keys.stop()
         scroll.stop()
     }
@@ -115,6 +168,12 @@ final class IsletModel: ObservableObject {
         case .scroll: scroll.configure(enabled: enabled, mouseNatural: mouseNatural, trackpadNatural: padNatural)
         case .keys: keys.setEnabled(enabled && !legacy)
         case .shelf: shelf.setEnabled(enabled)
+        case .pin:
+            screenPin.setEnabled(enabled)
+            syncShelfModuleFlags()
+        case .clipboard:
+            clipboard.setEnabled(enabled)
+            syncShelfModuleFlags()
         case .home: break
         }
     }
@@ -138,6 +197,8 @@ final class IsletModel: ObservableObject {
         case .scroll: return scroll.isRunning
         case .keys: return keys.isRunning && !legacy
         case .shelf: return true
+        case .pin: return screenPin.hotkeyRegistered
+        case .clipboard: return clipboard.hotkeyRegistered
         default: return false
         }
     }
@@ -154,10 +215,22 @@ final class IsletModel: ObservableObject {
             if !canPost && !keys.isRunning { return "等待系统授权" }
             return keys.status
         case .shelf: return shelf.count == 0 ? "已开启" : "已暂存 \(shelf.count) 项"
+        case .pin:
+            if !screenPin.hotkeyRegistered {
+                return short ? "快捷键冲突" : "快捷键 \(screenPin.hotkey.displayString) 注册失败，请更换其他组合"
+            }
+            if short { return screenPin.activeCount == 0 ? "已开启" : "\(screenPin.activeCount) 张贴图" }
+            return screenPin.activeCount == 0 ? "快捷键 \(screenPin.hotkey.displayString) 截图贴图" : "当前悬浮 \(screenPin.activeCount) 张贴图"
+        case .clipboard:
+            if !clipboard.hotkeyRegistered {
+                return short ? "快捷键冲突" : "快捷键 \(clipboard.hotkey.displayString) 注册失败，请更换其他组合"
+            }
+            if short { return clipboard.items.isEmpty ? "已开启" : "\(clipboard.items.count) 条记录" }
+            return "快捷键 \(clipboard.hotkey.displayString) 呼出，已记录 \(clipboard.items.count) 条"
         case .home: return ""
         }
     }
-    var needsPost: Bool { !canPost && (!modules.isDisjoint(with: [.scroll,.keys])) }
+    var needsPost: Bool { !canPost && (!modules.isDisjoint(with: [.scroll, .keys, .clipboard])) }
     var needsListen: Bool { modules.contains(.keys) && canPost && !legacy && !canListen && keys.status.contains("输入监控") }
 
     func authorize(input: Bool) {
@@ -249,48 +322,218 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         icon.isTemplate = true
         return icon
     }
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let sections = NSMenu()
-        for pane in Pane.modules {
-            let toggle = menu.addItem(withTitle: pane.title, action: #selector(toggleModule(_:)), keyEquivalent: "")
-            toggle.target = self
-            toggle.tag = pane.rawValue
-            toggle.state = model.modules.contains(pane) ? .on : .off
-            toggle.toolTip = model.status(pane)
-            if toggle.state == .on && !model.running(pane) {
-                toggle.subtitle = model.status(pane, short: true)
-            }
+    private static var menuBadgeCache: [String: NSImage] = [:]
 
-            let section = sections.addItem(withTitle: pane.title + "…", action: #selector(openSection(_:)), keyEquivalent: "")
-            section.target = self
-            section.tag = pane.rawValue
+    private static func renderCroppedSymbol(symbol: String, tint: NSColor) -> (cgImage: CGImage, normDX: CGFloat, normDY: CGFloat)? {
+        guard let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 64, weight: .semibold)) else {
+            return nil
         }
-        menu.addItem(.separator())
-        if model.modules.contains(.shelf) {
-            let count = model.shelf.count
-            let title = count == 0 ? "展开暂存区" : "展开暂存区（\(count) 项）"
-            menu.addItem(withTitle: title, action: #selector(showShelf), keyEquivalent: "").target = self
+        let sw = max(1, Int(ceil(sym.size.width * 2)))
+        let sh = max(1, Int(ceil(sym.size.height * 2)))
+        guard let symRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: sw, pixelsHigh: sh,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else {
+            return nil
         }
-        menu.addItem(withTitle: "功能设置", action: nil, keyEquivalent: "").submenu = sections
-        if model.updates.availableVersion != nil {
-            menu.addItem(withTitle: "有新版本…", action: #selector(openGeneral), keyEquivalent: "").target = self
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: symRep)
+        let symRect = NSRect(x: 0, y: 0, width: sw, height: sh)
+        sym.draw(in: symRect)
+        tint.set()
+        symRect.fill(using: .sourceAtop)
+        NSGraphicsContext.restoreGraphicsState()
+
+        var minX = sw, maxX = -1, minY = sh, maxY = -1
+        var sumA: Double = 0, sumX: Double = 0, sumY: Double = 0
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let a = Double(symRep.colorAt(x: x, y: y)?.alphaComponent ?? 0)
+                if a > 0.08 {
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                    sumA += a
+                    sumX += a * (Double(x) + 0.5)
+                    sumY += a * (Double(y) + 0.5)
+                }
+            }
         }
-        menu.addItem(withTitle: "设置…", action: #selector(openGeneral), keyEquivalent: ",").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Mac 工具集", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        guard let srcCG = symRep.cgImage, minX <= maxX, minY <= maxY, sumA > 0 else {
+            return nil
+        }
+        let inkW = maxX - minX + 1
+        let inkH = maxY - minY + 1
+        guard let croppedCG = srcCG.cropping(to: CGRect(x: minX, y: minY, width: inkW, height: inkH)) else {
+            return nil
+        }
+        let centroidX = CGFloat(sumX / sumA) - CGFloat(minX)
+        let centroidY = CGFloat(sumY / sumA) - CGFloat(minY)
+        let normDX = CGFloat(inkW) / 2.0 - centroidX
+        let normDY = centroidY - CGFloat(inkH) / 2.0
+        return (croppedCG, normDX, normDY)
     }
 
-    @objc private func toggleModule(_ sender: NSMenuItem) {
-        guard let pane = Pane(rawValue: sender.tag) else { return }
-        model.toggle(pane).wrappedValue.toggle()
+    static func menuTemplateIcon(symbol: String) -> NSImage {
+        let key = "tpl_\(symbol)"
+        if let cached = menuBadgeCache[key] { return cached }
+        let px = 44
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else {
+            return NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage()
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        if let rendered = renderCroppedSymbol(symbol: symbol, tint: .black) {
+            let inkW = CGFloat(rendered.cgImage.width)
+            let inkH = CGFloat(rendered.cgImage.height)
+            let maxDim: CGFloat = 29.0
+            let scale = min(maxDim / max(1, inkW), maxDim / max(1, inkH))
+            let drawW = inkW * scale
+            let drawH = inkH * scale
+            let optX = max(-1.2, min(1.2, rendered.normDX * scale * 0.25))
+            let optY = max(-1.2, min(1.2, rendered.normDY * scale * 0.25))
+            let drawRect = NSRect(
+                x: (CGFloat(px) - drawW) / 2.0 + optX,
+                y: (CGFloat(px) - drawH) / 2.0 + optY,
+                width: drawW,
+                height: drawH
+            )
+            NSGraphicsContext.current?.cgContext.interpolationQuality = .high
+            NSGraphicsContext.current?.cgContext.draw(rendered.cgImage, in: drawRect)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        rep.size = NSSize(width: 22, height: 22)
+        let image = NSImage(size: NSSize(width: 22, height: 22))
+        image.addRepresentation(rep)
+        image.isTemplate = true
+        menuBadgeCache[key] = image
+        return image
+    }
+
+    private static func menuSectionHeader(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 264, height: 22))
+        container.autoresizingMask = [.width]
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        label.textColor = NSColor.labelColor.withAlphaComponent(0.68)
+        label.frame = NSRect(x: 14, y: 3, width: 236, height: 15)
+        label.autoresizingMask = [.width]
+        container.addSubview(label)
+        item.view = container
+        return item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.minimumWidth = 264
+
+        func markIconVisible(_ item: NSMenuItem) {
+            if #available(macOS 27.0, *) {
+                item.preferredImageVisibility = .visible
+            }
+        }
+
+        // Section 1: Direct-launch tools (no toggle switches).
+        menu.addItem(Self.menuSectionHeader("常用工具"))
+
+        let shelfEnabled = model.modules.contains(.shelf)
+        let shelfCount = model.shelf.count
+        let shelfItem = menu.addItem(withTitle: "暂存盘", action: #selector(openShelfFeature), keyEquivalent: "")
+        shelfItem.target = self
+        shelfItem.image = ToolkitIcons.menuBadgeImage(for: .shelf)
+        markIconVisible(shelfItem)
+        shelfItem.subtitle = shelfEnabled
+            ? (shelfCount == 0 ? "展开文件暂存与批量处理" : "已暂存 \(shelfCount) 项 · 点击展开")
+            : "未启用 · 点击前往设置"
+
+        let pinEnabled = model.modules.contains(.pin)
+        let pinItem = menu.addItem(withTitle: "截图贴图", action: #selector(openScreenPinFeature), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.image = ToolkitIcons.menuBadgeImage(for: .pin)
+        markIconVisible(pinItem)
+        pinItem.subtitle = pinEnabled
+            ? "区域或窗口截图悬浮 · \(model.screenPin.hotkey.displayString)"
+            : "未启用 · 点击前往设置"
+
+        let clipEnabled = model.modules.contains(.clipboard)
+        let clipItem = menu.addItem(withTitle: "剪贴板历史", action: #selector(openClipboardFeature), keyEquivalent: "")
+        clipItem.target = self
+        clipItem.image = ToolkitIcons.menuBadgeImage(for: .clipboard)
+        markIconVisible(clipItem)
+        clipItem.subtitle = clipEnabled
+            ? "共 \(model.clipboard.items.count) 条记录 · \(model.clipboard.hotkey.displayString)"
+            : "未启用 · 点击前往设置"
+
+        // Section 2: Quick access to background helper panes.
+        menu.addItem(.separator())
+        menu.addItem(Self.menuSectionHeader("辅助增强"))
+
+        let scrollItem = menu.addItem(withTitle: "滚动方向", action: #selector(openSection(_:)), keyEquivalent: "")
+        scrollItem.target = self
+        scrollItem.tag = Pane.scroll.rawValue
+        scrollItem.image = ToolkitIcons.menuBadgeImage(for: .scroll)
+        markIconVisible(scrollItem)
+        scrollItem.subtitle = model.status(.scroll, short: true)
+
+        let keysItem = menu.addItem(withTitle: "按键映射", action: #selector(openSection(_:)), keyEquivalent: "")
+        keysItem.target = self
+        keysItem.tag = Pane.keys.rawValue
+        keysItem.image = ToolkitIcons.menuBadgeImage(for: .keys)
+        markIconVisible(keysItem)
+        keysItem.subtitle = model.status(.keys, short: true)
+
+        // Section 3: Updates, Settings, Quit.
+        menu.addItem(.separator())
+        if let ver = model.updates.availableVersion {
+            let updateItem = menu.addItem(withTitle: "有新版本可用…", action: #selector(openGeneral), keyEquivalent: "")
+            updateItem.target = self
+            updateItem.image = Self.menuTemplateIcon(symbol: "arrow.down.circle.fill")
+            markIconVisible(updateItem)
+            updateItem.subtitle = "版本 \(ver)"
+        }
+        let settingsItem = menu.addItem(withTitle: "设置…", action: #selector(openGeneral), keyEquivalent: ",")
+        settingsItem.target = self
+        settingsItem.image = Self.menuTemplateIcon(symbol: "gearshape")
+        markIconVisible(settingsItem)
+
+        menu.addItem(.separator())
+        let quitItem = menu.addItem(withTitle: "退出 Mac 工具集", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quitItem.target = NSApp
+        quitItem.image = Self.menuTemplateIcon(symbol: "power")
+        markIconVisible(quitItem)
+    }
+
+    @objc private func openShelfFeature() {
+        guard model.modules.contains(.shelf) else { open(.shelf); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.model.shelf.showFilesTab()
+        }
+    }
+
+    @objc private func openScreenPinFeature() {
+        guard model.modules.contains(.pin) else { open(.pin); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.model.screenPin.startInteractiveCapture()
+        }
+    }
+
+    @objc private func openClipboardFeature() {
+        guard model.modules.contains(.clipboard) else { open(.clipboard); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.model.clipboard.showPopup()
+        }
     }
 
     @objc private func openSection(_ sender: NSMenuItem) {
         if let pane = Pane(rawValue: sender.tag) { open(pane) }
     }
 
-    @objc private func showShelf() { model.shelf.preview() }
     @objc private func openGeneral() { open(.home) }
 
     func open(_ section: Pane) {
@@ -307,17 +550,12 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             let window = NSWindow(contentRect: NSRect(x:0, y:0, width:740, height:630),
                 styleMask:[.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
                 backing: .buffered, defer:false)
-            window.title = "Mac 工具集"
-            window.titleVisibility = .hidden
-            let toolbar = NSToolbar(identifier:"IsletToolbar")
-            toolbar.displayMode = .iconOnly
-            toolbar.delegate = self
+            window.title = ""
             window.toolbarStyle = .unified
-            window.toolbar = toolbar
             window.titlebarSeparatorStyle = .none
             window.titlebarAppearsTransparent = true
-            window.isOpaque = false
-            window.backgroundColor = .clear
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
             window.isMovableByWindowBackground = false
             window.isReleasedWhenClosed = false
             window.contentViewController = host
@@ -339,7 +577,6 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         }
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
-        settings?.makeFirstResponder(nil)
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if model != nil { open(model.pane) }
@@ -397,15 +634,15 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         }
         #endif
         for (i,pane) in Pane.allCases.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline:.now()+Double(i)*1.25+0.4) { [self] in
+            DispatchQueue.main.asyncAfter(deadline:.now()+Double(i)*1.5+0.4) { [self] in
                 model.navigate(pane)
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.67) {
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.55) {
                     print("VIEW",i,window.windowNumber)
                     fflush(stdout)
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+5.6) { NSApp.terminate(nil) }
+        DispatchQueue.main.asyncAfter(deadline:.now()+Double(Pane.allCases.count)*1.5+0.8) { NSApp.terminate(nil) }
     }
 }
 
@@ -414,7 +651,14 @@ struct IsletMain {
     @MainActor static func main() {
         let args = CommandLine.arguments
         if args.contains("--self-test") {
-            let checks = [("scroll", ScrollEngine.selfTest()), ("keys", KeyEngine.selfTest()), ("shelf", ShelfController.selfTest())]
+            let checks = [
+                ("scroll", ScrollEngine.selfTest()),
+                ("keys", KeyEngine.selfTest()),
+                ("shelf", ShelfController.selfTest()),
+                ("fileProcessor", FileProcessorCoordinator.selfTest()),
+                ("screenPin", ScreenPinManager.selfTest()),
+                ("clipboard", ClipboardManager.selfTest())
+            ]
             checks.forEach { print($0.0, $0.1 ? "PASS" : "FAILED") }
             exit(checks.allSatisfy { $0.1 } ? 0 : 1)
         }
@@ -434,29 +678,5 @@ struct IsletMain {
         let delegate = IsletApp()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
-    }
-}
-
-extension IsletApp: NSToolbarDelegate {
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("inset"), .init("history"), .flexibleSpace]
-    }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-    func toolbar(_ toolbar:NSToolbar, itemForItemIdentifier id:NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag:Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier:id)
-        item.isBordered = false
-        item.autovalidates = false
-        item.isNavigational = true
-        if id.rawValue == "inset" {
-            let spacer = NSView(frame:NSRect(x:0,y:0,width:148,height:20))
-            spacer.widthAnchor.constraint(equalToConstant:148).isActive = true
-            item.view = spacer
-        } else if id.rawValue == "history" {
-            let v = NSHostingView(rootView:ToolbarNavigation(m:model))
-            item.view = v
-        } else { return nil }
-        return item
     }
 }

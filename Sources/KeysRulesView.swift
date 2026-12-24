@@ -33,6 +33,7 @@ private struct KeyDraft: Identifiable {
 struct KeyRulesView: View {
     @ObservedObject var engine: KeyEngine
     let edit: (KeyRule?) -> Void
+    var showFooterHelp: Bool = true
     @State private var deleting: KeyRule?
 
     // A SwiftUI sheet on macOS always supplies an opaque background. Host
@@ -44,8 +45,8 @@ struct KeyRulesView: View {
         sheet.title = rule == nil ? "添加映射规则" : "编辑映射规则"
         sheet.titlebarAppearsTransparent = true
         sheet.titleVisibility = .hidden
-        sheet.isOpaque = false
-        sheet.backgroundColor = .clear
+        sheet.isOpaque = true
+        sheet.backgroundColor = .windowBackgroundColor
         sheet.isReleasedWhenClosed = false
         let recorder = KeyRecorder()
         recorder.sheet = sheet
@@ -65,31 +66,42 @@ struct KeyRulesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("映射规则").font(.headline)
-                Spacer()
-                Button("添加规则…") { edit(nil) }
-                    .controlSize(.regular).accessibilityIdentifier("add-key-rule")
-            }
-            VStack(spacing: 0) {
-                if engine.rules.isEmpty {
-                    Text("还没有映射规则。添加规则后，可用外设的快捷键触发应用的快捷键。")
-                        .foregroundStyle(Color.detailLabel)
-                        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-                        .padding(.horizontal, 10)
-                } else {
-                    ForEach(engine.rules) { rule in
-                        if rule.id != engine.rules.first?.id { Divider().padding(.horizontal, 10) }
-                        row(rule)
-                    }
+        Section {
+            if engine.rules.isEmpty {
+                Text("暂无映射规则")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(engine.rules) { rule in
+                    row(rule)
                 }
             }
-            .systemGroup()
-            Text("实体键盘区分左右修饰键。外设没有提供左右信息时，按组合键匹配。若要触发不同动作，请给外设分配不同的快捷键。")
-                .font(.callout).foregroundStyle(Color.detailLabel)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 2)
+        } header: {
+            HStack {
+                Text("映射规则")
+                Spacer()
+                Button("添加规则…") { edit(nil) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("add-key-rule")
+            }
+        } footer: {
+            if showFooterHelp {
+                HStack(spacing: 8) {
+                    Spacer()
+                    SettingsHelpButton(
+                        title: "按键映射说明",
+                        items: [
+                            "实体键盘区分左右修饰键；外设未提供左右信息时按组合键匹配。",
+                            "若要触发不同动作，请给外设分配不同的快捷键。",
+                            "添加或编辑规则期间会暂时暂停转发，方便直接录入外设按键。"
+                        ]
+                    )
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 6)
+            }
         }
         .alert("删除这条映射规则？", isPresented: Binding(
             get: { deleting != nil },
@@ -103,16 +115,17 @@ struct KeyRulesView: View {
     }
 
     private func row(_ rule: KeyRule) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button { edit(rule) } label: {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("\(rule.trigger.display)  →  \(rule.command.display)")
                         .font(.body)
-                        .foregroundStyle(rule.enabled ? Color.primary : Color.detailLabel)
+                        .foregroundStyle(rule.enabled ? Color.primary : Color.secondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(rule.mode == .click ? "单击，松开时发送一次" : "按住，松开时同步释放")
-                        .font(.callout).foregroundStyle(Color.detailLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -121,17 +134,15 @@ struct KeyRulesView: View {
             .help("编辑映射规则")
             Button("编辑…") { edit(rule) }
                 .accessibilityLabel("编辑 \(rule.trigger.display) 的映射")
-                .controlSize(.small).accessibilityIdentifier("edit-key-rule")
+                .controlSize(.small)
+                .accessibilityIdentifier("edit-key-rule")
             Toggle("启用 \(rule.trigger.display)", isOn: Binding(get: { rule.enabled }, set: { enabled in
                 var next = rule
                 next.enabled = enabled
                 engine.save(next)
             }))
-            .systemSwitch()
+            .labelsHidden()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
-        .frame(minHeight: 54)
         .contentShape(Rectangle())
         .contextMenu {
             Button("编辑规则…") { edit(rule) }
@@ -227,34 +238,32 @@ private struct KeyEditor: View {
     @State private var confirmDelete = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(draft.existing ? "编辑映射规则" : "添加映射规则").font(.title3.weight(.semibold))
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(draft.existing ? "编辑映射规则" : "添加映射规则")
+                .font(.title3.weight(.semibold))
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 6)
+            Form {
+                Section {
                     field(.trigger, value: draft.trigger)
-                    Divider().padding(.horizontal, 10)
                     field(.command, value: draft.command)
-                    Divider().padding(.horizontal, 10)
-                    HStack {
-                        Text("触发方式")
-                        Spacer()
-                        Picker("触发方式", selection: $draft.mode) {
-                            ForEach(KeyMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
-                        }
-                        .labelsHidden().pickerStyle(.segmented).fixedSize()
-                        .disabled(recorder.target != nil)
-                        .accessibilityIdentifier("key-mode")
+                    Picker("触发方式", selection: $draft.mode) {
+                        ForEach(KeyMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
                     }
-                    .frame(minHeight: 44).padding(.horizontal, 10)
+                    .pickerStyle(.segmented)
+                    .disabled(recorder.target != nil)
+                    .accessibilityIdentifier("key-mode")
+                } footer: {
+                    help
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                 }
-                .systemGroup()
-                help
-                    .font(.callout)
-                    .foregroundStyle(Color.detailLabel)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 51, alignment: .topLeading)
-                    .padding(.horizontal, 2)
             }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
             HStack(spacing: 8) {
                 if draft.existing {
                     Button("删除规则…", role: .destructive) { confirmDelete = true }
@@ -270,10 +279,11 @@ private struct KeyEditor: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(draft.rule == nil || issue != nil || recorder.target != nil)
             }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
         }
-        .padding(22)
         .frame(width: 452)
-        .toolkitGlass(radius: 24)
+        .background(Color(nsColor: .windowBackgroundColor))
         .alert("删除这条映射规则？", isPresented: $confirmDelete) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -352,7 +362,5 @@ private struct KeyEditor: View {
             .accessibilityLabel((active ? "取消录入" : "录入") + slot.rawValue)
             .controlSize(.small).accessibilityIdentifier(slot == .trigger ? "record-trigger" : "record-command")
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 10)
     }
 }
