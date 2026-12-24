@@ -16,6 +16,7 @@ __pycache__/
 !/work/qa/*.swift
 !/work/qa/*.sh
 /使用说明.md
+/archive/
 # Local signing credentials
 .env*
 *.key

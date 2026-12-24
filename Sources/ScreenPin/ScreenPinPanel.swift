@@ -611,7 +611,7 @@ private final class PinContentView: NSView {
 
         menu.addItem(.separator())
 
-        let resetItem = NSMenuItem(title: "重置大小与透明度", action: #selector(resetAction), keyEquivalent: "")
+        let resetItem = NSMenuItem(title: "重置大小与透明度", action: #selector(resetAction), keyEquivalent: "0")
         resetItem.target = self
         menu.addItem(resetItem)
 

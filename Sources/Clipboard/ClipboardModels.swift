@@ -7,19 +7,6 @@ enum ClipboardItemKind: String, Codable, CaseIterable {
     case file
 }
 
-enum ClipboardPopupPosition: String, CaseIterable, Identifiable {
-    case nearCursor
-    case screenCenter
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .nearCursor: return "光标附近"
-        case .screenCenter: return "屏幕居中"
-        }
-    }
-}
-
 struct ClipboardItem: Codable, Identifiable, Equatable {
     let id: UUID
     let kind: ClipboardItemKind

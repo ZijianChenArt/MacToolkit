@@ -391,7 +391,7 @@ final class ScreenPinManager: ObservableObject {
         let maxed = PinWindow.scaledSize(baseSize: fitted, scaleFactor: 9.0)
         guard maxed.clampedScale == 4.0,
               maxed.size == NSSize(width: 2000, height: 160),
-              CircularCloseButton.diameter == 18 else { return false }
+              CircularCloseButton.diameter == 20 else { return false }
 
         // Multiplicative zoom keeps lower bound clamped cleanly and preserves ratio
         let pinchedDown = PinWindow.scaledSize(baseSize: fitted, scaleFactor: 1.0 * 0.1)

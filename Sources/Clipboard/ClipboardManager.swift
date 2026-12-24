@@ -9,7 +9,6 @@ final class ClipboardManager: ObservableObject {
     static let hotkeyID: UInt32 = 1002
     static let hotkeyDefaultsKey = "clipboard.hotkey"
     static let maxItemsKey = "clipboard.maxItems"
-    static let popupPositionKey = "clipboard.popupPosition"
 
     @Published private(set) var items: [ClipboardItem] = []
     @Published private(set) var hotkeyRegistered = true
@@ -26,14 +25,10 @@ final class ClipboardManager: ObservableObject {
             store.saveIndexAsync(items)
         }
     }
-    @Published var popupPosition: ClipboardPopupPosition {
-        didSet { UserDefaults.standard.set(popupPosition.rawValue, forKey: Self.popupPositionKey) }
-    }
-
     var onPinImage: ((NSImage, URL?) -> Void)?
     var onSendToShelf: (([URL]) -> Void)?
-    var onToggleNotchClipboard: (() -> Bool)?
-    var onShowNotchClipboard: (() -> Bool)?
+    var onToggleNotchClipboard: (() -> Void)?
+    var onShowNotchClipboard: (() -> Void)?
     var onHideNotchClipboard: (() -> Void)?
 
     let store: ClipboardStore
@@ -41,19 +36,15 @@ final class ClipboardManager: ObservableObject {
     private var pollTimer: Timer?
     private var lastChangeCount: Int
     private var skipChangeCount: Int?
-    private var popupPanel: ClipboardPopupPanel?
 
     init(store: ClipboardStore = ClipboardStore()) {
         self.store = store
         let defaults = UserDefaults.standard
         defaults.register(defaults: [
-            Self.maxItemsKey: 100,
-            Self.popupPositionKey: ClipboardPopupPosition.nearCursor.rawValue
+            Self.maxItemsKey: 100
         ])
         self.hotkey = HotkeySpec.load(forKey: Self.hotkeyDefaultsKey, fallback: .defaultClipboard)
         self.maxItems = max(10, defaults.integer(forKey: Self.maxItemsKey))
-        let posRaw = defaults.string(forKey: Self.popupPositionKey) ?? ClipboardPopupPosition.nearCursor.rawValue
-        self.popupPosition = ClipboardPopupPosition(rawValue: posRaw) ?? .nearCursor
         self.lastChangeCount = NSPasteboard.general.changeCount
         self.items = store.loadIndex()
     }
@@ -298,24 +289,14 @@ final class ClipboardManager: ObservableObject {
     }
 
     func togglePopup() {
-        if onToggleNotchClipboard?() == true { return }
-        if let popupPanel, popupPanel.isVisible {
-            hidePopup()
-        } else {
-            showPopup()
-        }
+        onToggleNotchClipboard?()
     }
 
     func showPopup() {
-        if onShowNotchClipboard?() == true { return }
-        if popupPanel == nil {
-            popupPanel = ClipboardPopupPanel(manager: self)
-        }
-        popupPanel?.present(position: popupPosition)
+        onShowNotchClipboard?()
     }
 
     func hidePopup() {
-        popupPanel?.dismiss()
         onHideNotchClipboard?()
     }
 

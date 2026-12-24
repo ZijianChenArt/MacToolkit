@@ -134,7 +134,6 @@ struct KeyRulesView: View {
             .help("编辑映射规则")
             Button("编辑…") { edit(rule) }
                 .accessibilityLabel("编辑 \(rule.trigger.display) 的映射")
-                .controlSize(.small)
                 .accessibilityIdentifier("edit-key-rule")
             Toggle("启用 \(rule.trigger.display)", isOn: Binding(get: { rule.enabled }, set: { enabled in
                 var next = rule
@@ -267,6 +266,7 @@ private struct KeyEditor: View {
             HStack(spacing: 8) {
                 if draft.existing {
                     Button("删除规则…", role: .destructive) { confirmDelete = true }
+                        .foregroundStyle(.red)
                         .disabled(recorder.target != nil)
                 }
                 Spacer()
@@ -360,7 +360,7 @@ private struct KeyEditor: View {
             }
             .fixedSize()
             .accessibilityLabel((active ? "取消录入" : "录入") + slot.rawValue)
-            .controlSize(.small).accessibilityIdentifier(slot == .trigger ? "record-trigger" : "record-command")
+            .accessibilityIdentifier(slot == .trigger ? "record-trigger" : "record-command")
         }
     }
 }

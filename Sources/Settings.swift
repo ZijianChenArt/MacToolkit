@@ -15,10 +15,6 @@ extension View {
     func systemGroup() -> some View {
         modifier(SettingsGroupModifier())
     }
-
-    func toolkitGlass(radius: CGFloat, fillOpacity: Double = 0.76) -> some View {
-        modifier(ToolkitGlass(radius: radius, fillOpacity: fillOpacity))
-    }
 }
 
 private struct SettingsGroupModifier: ViewModifier {
@@ -38,45 +34,37 @@ private struct SettingsGroupModifier: ViewModifier {
     }
 }
 
-// Use one glass surface per window. The fill above it softens the backdrop
-// without reducing the opacity of text and controls.
-private struct ToolkitGlass: ViewModifier {
-    let radius: CGFloat
-    let fillOpacity: Double
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    private var opacity: Double {
-        if reduceTransparency { return 1 }
-        return contrast == .increased ? 0.92 : fillOpacity
-    }
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(opacity), in: shape)
-            .glassEffect(reduceTransparency ? .identity : .regular, in: shape)
-            .clipShape(shape)
-    }
-}
-
 struct SettingsHelpButton: View {
     let title: String
     let items: [String]
     @State private var showing = false
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Button {
             showing.toggle()
         } label: {
             Image(systemName: "questionmark")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.72))
-                .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.065), in: Circle())
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.primary.opacity(hovering ? 0.92 : 0.72))
+                .frame(width: 22, height: 22)
+                .background(
+                    scheme == .dark
+                        ? Color.white.opacity(hovering ? 0.15 : 0.09)
+                        : Color(nsColor: .controlBackgroundColor),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(hovering ? 0.24 : 0.14), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.08), radius: 0.5, y: 0.5)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.10), value: hovering)
         .accessibilityLabel("说明")
         .help("查看使用说明")
         .popover(isPresented: $showing, arrowEdge: .top) {
@@ -192,6 +180,7 @@ struct SettingsRoot: View {
     @State private var detectedFFmpegPath: String? = MediaProcessor.resolveFFmpegPath()
     @State private var cacheSizeLabel = "计算中…"
     @State private var clipboardSizeLabel = "计算中…"
+    @State private var confirmClearAllClipboard = false
     @AppStorage("shelf.dockPreviews") private var dockPreviews = false
     @AppStorage("shelf.mediaPreviews") private var mediaPreviews = true
 
@@ -201,12 +190,13 @@ struct SettingsRoot: View {
 
     var filtered: [Pane] {
         let terms = [
-            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏",
+            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 模糊 透明 外观 Liquid Glass",
             "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
-            "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 二维码 缓存 外接 屏幕 扩展 拖放 预览",
+            "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览",
             "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
             "截图 贴图 悬浮 置顶 Pin 缩放 透明度 快捷键",
-            "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存"
+            "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存",
+            "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度"
         ]
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ([.home] + Pane.modules).filter {
@@ -268,6 +258,7 @@ struct SettingsRoot: View {
                 case .keys: mapping
                 case .pin: screenPinView
                 case .clipboard: clipboardView
+                case .aiQuota: AIQuotaSettingsView(m: m)
                 }
             }
             .formStyle(.grouped)
@@ -327,7 +318,7 @@ struct SettingsRoot: View {
     @ViewBuilder var home: some View {
         Section {
             VStack(spacing: 6) {
-                ToolkitIconView(pane: .home, size: 50)
+                ToolkitIconView(pane: .home, size: 46)
                     .padding(.bottom, 2)
                 Text("通用")
                     .font(.system(size: 20, weight: .bold))
@@ -337,7 +328,7 @@ struct SettingsRoot: View {
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+            .padding(.vertical, 4)
         }
 
         Section {
@@ -365,6 +356,10 @@ struct SettingsRoot: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+
+        Section {
+            LiquidGlassSettingsRow()
         }
 
         Section {
@@ -400,7 +395,7 @@ struct SettingsRoot: View {
         }
 
         if needsPermission {
-            accessSection
+            accessSection(showHelpButton: true)
         }
     }
 
@@ -414,22 +409,31 @@ struct SettingsRoot: View {
         return "当前版本 \(appVersion)"
     }
 
-    @ViewBuilder private var accessSection: some View {
+    @ViewBuilder private func accessSection<Extra: View>(showHelpButton: Bool, @ViewBuilder extraFooter: () -> Extra) -> some View {
         let listen = !m.needsPost
         Section {
             LabeledContent {
                 HStack(spacing: 8) {
                     Button("刷新") { m.refresh() }
                     Button("前往设置…") { m.authorize(input: listen) }
-                    SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                    if showHelpButton {
+                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
+                    }
                 }
             } label: {
                 Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
                 Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
             }
         } footer: {
-            Text(Self.permissionUpdateHint)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Self.permissionUpdateHint)
+                extraFooter()
+            }
         }
+    }
+
+    @ViewBuilder private func accessSection(showHelpButton: Bool) -> some View {
+        accessSection(showHelpButton: showHelpButton) { EmptyView() }
     }
 
     private func footerActionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -512,6 +516,7 @@ struct SettingsRoot: View {
         } footer: {
             footerActionBar {
                 Button("打开暂存盘") { m.previewAction() }
+                    .disabled(!m.modules.contains(.shelf))
                 SettingsHelpButton(
                     title: "暂存盘使用说明",
                     items: [
@@ -568,6 +573,7 @@ struct SettingsRoot: View {
                     Button("关闭全部贴图（\(m.screenPin.activeCount)）") { m.screenPin.closeAllPins() }
                 }
                 Button("立即截图") { m.screenPin.startInteractiveCapture() }
+                    .disabled(!m.modules.contains(.pin))
                 SettingsHelpButton(
                     title: "贴图操作说明",
                     items: [
@@ -602,14 +608,6 @@ struct SettingsRoot: View {
                     defaultSpec: .defaultClipboard
                 )
             }
-            Picker("弹出位置", selection: Binding(
-                get: { m.clipboard.popupPosition },
-                set: { m.clipboard.popupPosition = $0 }
-            )) {
-                ForEach(ClipboardPopupPosition.allCases) { pos in
-                    Text(pos.title).tag(pos)
-                }
-            }
             Picker("最大保留条数", selection: Binding(
                 get: { m.clipboard.maxItems },
                 set: { m.clipboard.maxItems = $0 }
@@ -626,12 +624,11 @@ struct SettingsRoot: View {
                             clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
                         }
                     }
-                    Button("清空全部") {
-                        m.clipboard.clearAll()
-                        Task {
-                            clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
-                        }
+                    Button("清空全部", role: .destructive) {
+                        confirmClearAllClipboard = true
                     }
+                    .foregroundStyle(.red)
+                    .disabled(m.clipboard.items.isEmpty)
                 }
             } label: {
                 Text("历史存储")
@@ -642,28 +639,24 @@ struct SettingsRoot: View {
                 clipboardFooterBar
             }
         }
+        .alert("清空全部剪贴板历史？", isPresented: $confirmClearAllClipboard) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部", role: .destructive) {
+                m.clipboard.clearAll()
+                Task {
+                    clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
+                }
+            }
+        } message: {
+            Text("将删除全部 \(m.clipboard.items.count) 条记录（包含置顶项），此操作不可撤销。")
+        }
         .task {
             clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
         }
 
         if showAccess {
-            let listen = !m.needsPost
-            Section {
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        Button("刷新") { m.refresh() }
-                        Button("前往设置…") { m.authorize(input: listen) }
-                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
-                    }
-                } label: {
-                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
-                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Self.permissionUpdateHint)
-                    clipboardFooterBar
-                }
+            accessSection(showHelpButton: false) {
+                clipboardFooterBar
             }
         }
     }
@@ -671,6 +664,7 @@ struct SettingsRoot: View {
     private var clipboardFooterBar: some View {
         footerActionBar {
             Button("打开剪贴板历史") { m.clipboard.showPopup() }
+                .disabled(!m.modules.contains(.clipboard))
             SettingsHelpButton(
                 title: "剪贴板历史说明",
                 items: [
@@ -712,23 +706,8 @@ struct SettingsRoot: View {
         }
 
         if showAccess {
-            let listen = !m.needsPost
-            Section {
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        Button("刷新") { m.refresh() }
-                        Button("前往设置…") { m.authorize(input: listen) }
-                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
-                    }
-                } label: {
-                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
-                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Self.permissionUpdateHint)
-                    Text("仅调整垂直滚动方向，横向滚动与手势沿用系统设置。")
-                }
+            accessSection(showHelpButton: true) {
+                Text("仅调整垂直滚动方向，横向滚动与手势沿用系统设置。")
             }
         }
     }
@@ -743,23 +722,8 @@ struct SettingsRoot: View {
 
         if showAccess {
             KeyRulesView(engine: m.keys, edit: m.editRule, showFooterHelp: false)
-            let listen = !m.needsPost
-            Section {
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        Button("刷新") { m.refresh() }
-                        Button("前往设置…") { m.authorize(input: listen) }
-                        SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
-                    }
-                } label: {
-                    Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
-                    Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Self.permissionUpdateHint)
-                    keysFooterBar
-                }
+            accessSection(showHelpButton: false) {
+                keysFooterBar
             }
         } else {
             KeyRulesView(engine: m.keys, edit: m.editRule, showFooterHelp: true)
@@ -777,5 +741,233 @@ struct SettingsRoot: View {
                 ]
             )
         }
+    }
+}
+
+private struct LiquidGlassSettingsRow: View {
+    @ObservedObject private var glass = GlassAppearance.shared
+
+    private var frostLabel: String {
+        let pct = Int((glass.frost * 100).rounded())
+        let level: String
+        if glass.frost < 0.25 {
+            level = "通透"
+        } else if glass.frost < 0.72 {
+            level = "均衡"
+        } else {
+            level = "磨砂"
+        }
+        return "\(level) · \(pct)%"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Liquid Glass")
+                    .font(.system(size: 13))
+                Text("面板整体模糊度（内部组件自动略通透）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text(frostLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 12)
+            VStack(spacing: 10) {
+                previewCard
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { glass.frost = 0.0 }
+                    } label: {
+                        Image(systemName: "square.on.square")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("最通透")
+                    .accessibilityLabel("最通透")
+
+                    VStack(spacing: 3) {
+                        Slider(value: $glass.frost, in: 0...1)
+                            .labelsHidden()
+                            .controlSize(.regular)
+                        HStack {
+                            Circle().frame(width: 2.5, height: 2.5)
+                            Spacer()
+                            Circle().frame(width: 2.5, height: 2.5)
+                            Spacer()
+                            Circle().frame(width: 2.5, height: 2.5)
+                        }
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 8)
+                    }
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { glass.frost = 1.0 }
+                    } label: {
+                        Image(systemName: "square.fill.on.square.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("更磨砂")
+                    .accessibilityLabel("更磨砂")
+                }
+            }
+            .frame(width: 280)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var previewCard: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return ZStack {
+            // Vibrant high-contrast scene inspired by macOS System Settings Liquid Glass preview.
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottomLeading) {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.24, green: 0.56, blue: 0.90),
+                            Color(red: 0.54, green: 0.77, blue: 0.96),
+                            Color(red: 0.85, green: 0.92, blue: 0.98)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    // Warm architectural sweep on the right side
+                    Ellipse()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.96, green: 0.94, blue: 0.88), Color(red: 0.74, green: 0.80, blue: 0.84)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 210, height: 118)
+                        .offset(x: 138, y: 12)
+                    Ellipse()
+                        .fill(Color(red: 0.20, green: 0.36, blue: 0.56).opacity(0.62))
+                        .frame(width: 196, height: 102)
+                        .offset(x: 152, y: 20)
+                    Ellipse()
+                        .fill(Color(red: 0.93, green: 0.92, blue: 0.86))
+                        .frame(width: 178, height: 84)
+                        .offset(x: 162, y: 30)
+
+                    // Lush foliage hills on the left side
+                    Ellipse()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.22, green: 0.44, blue: 0.16), Color(red: 0.10, green: 0.24, blue: 0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 210, height: 76)
+                        .offset(x: -44, y: 32)
+                    Ellipse()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.36, green: 0.56, blue: 0.18), Color(red: 0.16, green: 0.32, blue: 0.10)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 168, height: 60)
+                        .offset(x: 34, y: 30)
+                }
+                .frame(height: 108)
+                .clipped()
+
+                ZStack(alignment: .leading) {
+                    Color(red: 0.92, green: 0.91, blue: 0.89)
+                    Text("欢迎使用 Mac 工具集")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.84))
+                        .padding(.horizontal, 12)
+                }
+                .frame(height: 28)
+            }
+
+            // Live Liquid Glass buttons & card mirroring the real Notch UI
+            VStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "tray.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("暂存盘")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75))
+                    .frostedControlGlass(in: Capsule(), interactive: false)
+
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 24, height: 24)
+                        .frostedControlGlass(in: Circle(), interactive: false)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.80))
+                        Text("搜索…")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.76))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .frostedControlGlass(in: Capsule(), interactive: false)
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+
+                Spacer(minLength: 0)
+
+                // Mini text card floating cleanly over the foliage/sky scene above the bottom title bar
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            Image(systemName: "photo")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                        )
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("图片 (1920 × 1080)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.98))
+                            .lineLimit(1)
+                        Text("Mac 工具集 · 刚刚")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.white.opacity(0.80))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+            .glassEffect(glass.outerPanelGlass(), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 34)
+            .environment(\.colorScheme, .dark)
+        }
+        .frame(width: 280, height: 136)
+        .clipShape(cardShape)
+        .overlay(cardShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
     }
 }

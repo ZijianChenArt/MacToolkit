@@ -18,6 +18,12 @@ private final class ShelfFlippedView: NSView {
 }
 
 @MainActor
+private final class ShelfPassthroughView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
 final class ShelfCanvas: ShelfDropView {
     override var isFlipped: Bool { true }
     weak var owner: ShelfController?
@@ -28,12 +34,27 @@ final class ShelfCanvas: ShelfDropView {
     var compactRight: CGFloat = 0
     weak var compactCaption: NSView?
 
+    private let shoulderClip = ShelfPassthroughView()
+    private let shoulderInner = ShelfFlippedView()
+    private let shoulderFadeWrap = ShelfFlippedView()
+    private let shoulderVerticalFade = CAGradientLayer()
+    private let shoulderFeather = CAGradientLayer()
+    private let shoulderMask = CAShapeLayer()
+    private let shoulderGlass = NSGlassEffectView()
+    private let shoulderLens = ShelfFlippedView()
+    private let shoulderShade = CAGradientLayer()
+    private let shoulderCameraCore = CAGradientLayer()
+    private let panelShadowLayer = CAShapeLayer()
     private let glassClip = ShelfFlippedView()
+    private let glassRimCutout = CAShapeLayer()
     private let glass = NSGlassEffectView()
     private let lens = ShelfFlippedView()
-    private let shoulders = CAShapeLayer()
     private let cameraCore = CAGradientLayer()
     private let shade = CAGradientLayer()
+    private let glassRimHighlight = CAGradientLayer()
+    private let glassRimHighlightMask = CAShapeLayer()
+    private let glassRimThickness = CAGradientLayer()
+    private let glassRimThicknessMask = CAShapeLayer()
     private let content = ShelfFlippedView()
 
     private var link: CADisplayLink?
@@ -69,6 +90,20 @@ final class ShelfCanvas: ShelfDropView {
     private var currentRenderedHeight: CGFloat = 0
     private var morphCompletion: (() -> Void)?
     private var currentGlassRect: NSRect = .zero
+    private struct ShoulderGeom: Equatable {
+        var bodyMinX: CGFloat
+        var width: CGFloat
+        var height: CGFloat
+        var reach: CGFloat
+        var sHeight: CGFloat
+    }
+    private struct RimKey: Equatable {
+        var width: CGFloat
+        var height: CGFloat
+        var r: CGFloat
+    }
+    private var lastShoulderGeom: ShoulderGeom?
+    private var lastRimKey: RimKey?
 
     private var files: [ShelfFile] = []
     private var page = 0
@@ -81,6 +116,8 @@ final class ShelfCanvas: ShelfDropView {
     private var filesBuiltDock = false
     private var filesBuiltCompact = false
     private var clipboardSub: AnyCancellable?
+    private var aiQuotaSub: AnyCancellable?
+    private var glassSub: AnyCancellable?
 
     let chromeModel = NotchChromeModel()
     private var headerHost: NSHostingView<AnyView>?
@@ -94,6 +131,7 @@ final class ShelfCanvas: ShelfDropView {
     private let pageSize = ShelfLayout.pageSize
 
     var activeTab: ShelfTab = .files
+    var activeDrawer: NotchDrawerMode? = nil
     var clipboardManager: ClipboardManager? {
         didSet {
             guard clipboardManager !== oldValue else { return }
@@ -106,30 +144,62 @@ final class ShelfCanvas: ShelfDropView {
                 }
         }
     }
+    var aiQuotaManager: AIQuotaManager? {
+        didSet {
+            guard aiQuotaManager !== oldValue else { return }
+            aiQuotaSub?.cancel()
+            aiQuotaSub = aiQuotaManager?.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    self.syncChromeModel(animated: true)
+                }
+        }
+    }
     let clipboardState = ClipboardPopupState()
+    var filesEnabled = true
     var clipboardEnabled = true
+    var aiQuotaEnabled = true
     var screenPinEnabled = true
     var screenPinHotkeyText = "⇧ ⌘ 2"
     var clipboardHotkeyText = "⇧ ⌘ V"
     var onTabChange: ((ShelfTab) -> Void)?
+    var onDrawerChange: ((NotchDrawerMode?) -> Void)?
     var onRequestScreenshot: (() -> Void)?
+    var onOpenAIQuotaSettings: (() -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        appearance = NSAppearance(named: .darkAqua)
+        // Follow system appearance on the outer clear Liquid Glass so pure-white backdrops
+        // stay luminous rather than muddy dark-aqua; inner cards/hosts enforce darkAqua.
         wantsLayer = true
         layer?.masksToBounds = true
 
-        // Wrap glass in a continuous rounded clip container so macOS 27's ambient
-        // key-window shadow never clips as a sharp gray rectangle against bright backdrops.
+        let coreColors = [1.0, 1.0, 0.95, 0.62, 0.28, 0.08, 0.0].map { NSColor.black.withAlphaComponent($0).cgColor }
+        let coreLocations: [NSNumber] = [0.0, 0.48, 0.60, 0.74, 0.86, 0.94, 1.0]
+
+        // Subtle soft drop shadow behind the clear Liquid Glass body so the sheet visibly
+        // floats over pure #FFFFFF white webpages instead of dissolving into the background.
+        panelShadowLayer.fillColor = NSColor.clear.cgColor
+        panelShadowLayer.shadowColor = NSColor.black.cgColor
+        panelShadowLayer.shadowOpacity = 0.15
+        panelShadowLayer.shadowRadius = 15.0
+        panelShadowLayer.shadowOffset = CGSize(width: 0, height: 5)
+        layer?.addSublayer(panelShadowLayer)
+
+        // Keep glassClip unmasked so macOS 27's native Liquid Glass renders its real
+        // optical lensing refraction, perimeter highlights, and soft shadows untouched.
         glassClip.wantsLayer = true
         glassClip.layer?.cornerCurve = .continuous
-        glassClip.layer?.masksToBounds = true
+        glassClip.layer?.masksToBounds = false
+        glassClip.layer?.mask = nil
         addSubview(glassClip)
 
-        // Pure native .regular Liquid Glass emerging seamlessly from the physical notch.
-        glass.style = .regular
-        glass.tintColor = nil
+        // Master Liquid Glass outer frame controlled by the Settings slider;
+        // inner controls and cards derive a lighter proportional frost (0.62×).
+        let glassAppearance = GlassAppearance.shared
+        glass.style = glassAppearance.outerNSGlassStyle
+        glass.tintColor = glassAppearance.outerNSGlassTint
         if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
         glassClip.addSubview(glass)
         lens.wantsLayer = true
@@ -140,20 +210,77 @@ final class ShelfCanvas: ShelfDropView {
         shade.endPoint = CGPoint(x: 0.5, y: 1)
         lens.layer?.addSublayer(shade)
 
-        // Extend the opaque sensor housing into the material. Only the two
-        // outer, concave corners need a separate solid fill.
+        // Extend the opaque sensor housing into the material radially.
         cameraCore.type = .radial
-        cameraCore.startPoint = CGPoint(x: 0.5, y: 0)
-        cameraCore.endPoint = CGPoint(x: 1, y: 1)
-        cameraCore.colors = [1.0, 0.95, 0.50, 0.0].map { NSColor.black.withAlphaComponent($0).cgColor }
-        cameraCore.locations = [0, 0.48, 0.72, 1.0]
+        cameraCore.startPoint = CGPoint(x: 0.5, y: 0.0)
+        cameraCore.endPoint = CGPoint(x: 1.0, y: 1.0)
+        cameraCore.colors = coreColors
+        cameraCore.locations = coreLocations
         lens.layer?.addSublayer(cameraCore)
-        shoulders.fillColor = NSColor.black.cgColor
-        shoulders.zPosition = 2
-        layer?.addSublayer(shoulders)
+
+        // Subtle Liquid Glass side/bottom highlight & thickness bevel fading smoothly
+        // to zero alpha across the dark top bezel region (y = 0..18%).
+        glassRimThickness.startPoint = CGPoint(x: 0.5, y: 0.0)
+        glassRimThickness.endPoint = CGPoint(x: 0.5, y: 1.0)
+        glassRimThickness.colors = [0.0, 0.0, 0.14, 0.16].map { NSColor.black.withAlphaComponent($0).cgColor }
+        glassRimThickness.locations = [0.0, 0.18, 0.42, 1.0]
+        glassRimThicknessMask.fillColor = nil
+        glassRimThicknessMask.strokeColor = NSColor.white.cgColor
+        glassRimThicknessMask.lineWidth = 0.75
+        glassRimThickness.mask = glassRimThicknessMask
+        lens.layer?.addSublayer(glassRimThickness)
+
+        glassRimHighlight.startPoint = CGPoint(x: 0.5, y: 0.0)
+        glassRimHighlight.endPoint = CGPoint(x: 0.5, y: 1.0)
+        glassRimHighlight.colors = [0.0, 0.0, 0.22, 0.26].map { NSColor.white.withAlphaComponent($0).cgColor }
+        glassRimHighlight.locations = [0.0, 0.35, 0.68, 1.0]
+        glassRimHighlightMask.fillColor = nil
+        glassRimHighlightMask.strokeColor = NSColor.white.cgColor
+        glassRimHighlightMask.lineWidth = 1.0
+        glassRimHighlight.mask = glassRimHighlightMask
+        lens.layer?.addSublayer(glassRimHighlight)
+
         content.wantsLayer = true
         content.layer?.masksToBounds = false
         lens.addSubview(content)
+
+        // Outward concave glass shoulders placed ABOVE glassClip inside y=0..reach with an
+        // oversized rim-free glass pane and horizontal inner feather so the vertical rim line
+        // disappears cleanly at the top-left and top-right corners while lower edges stay native.
+        shoulderClip.wantsLayer = true
+        shoulderClip.layer?.masksToBounds = true
+        shoulderClip.layer?.mask = shoulderMask
+        shoulderInner.wantsLayer = true
+        shoulderInner.layer?.masksToBounds = false
+        shoulderFeather.startPoint = CGPoint(x: 0.0, y: 0.5)
+        shoulderFeather.endPoint = CGPoint(x: 1.0, y: 0.5)
+        shoulderFeather.colors = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0].map { NSColor.white.withAlphaComponent($0).cgColor }
+        shoulderInner.layer?.mask = shoulderFeather
+        shoulderFadeWrap.wantsLayer = true
+        shoulderFadeWrap.layer?.masksToBounds = false
+        shoulderVerticalFade.startPoint = CGPoint(x: 0.5, y: 0.0)
+        shoulderVerticalFade.endPoint = CGPoint(x: 0.5, y: 1.0)
+        shoulderVerticalFade.colors = [1.0, 1.0, 0.72, 0.28, 0.0].map { NSColor.white.withAlphaComponent($0).cgColor }
+        shoulderFadeWrap.layer?.mask = shoulderVerticalFade
+        shoulderGlass.style = glassAppearance.outerNSGlassStyle
+        shoulderGlass.tintColor = glassAppearance.outerNSGlassTint
+        shoulderLens.wantsLayer = true
+        shoulderLens.layer?.masksToBounds = true
+        shoulderGlass.contentView = shoulderLens
+        shoulderShade.startPoint = CGPoint(x: 0.5, y: 0)
+        shoulderShade.endPoint = CGPoint(x: 0.5, y: 1)
+        shoulderLens.layer?.addSublayer(shoulderShade)
+        shoulderCameraCore.type = .radial
+        shoulderCameraCore.startPoint = CGPoint(x: 0.5, y: 0.0)
+        shoulderCameraCore.endPoint = CGPoint(x: 1.0, y: 1.0)
+        shoulderCameraCore.colors = coreColors
+        shoulderCameraCore.locations = coreLocations
+        shoulderLens.layer?.addSublayer(shoulderCameraCore)
+        shoulderFadeWrap.addSubview(shoulderGlass)
+        shoulderInner.addSubview(shoulderFadeWrap)
+        shoulderClip.addSubview(shoulderInner)
+        shoulderClip.isHidden = true
+        addSubview(shoulderClip)
 
         for body in [filesBodyView, emptyView, dropHintView] {
             body.wantsLayer = true
@@ -161,6 +288,13 @@ final class ShelfCanvas: ShelfDropView {
             body.isHidden = true
             content.addSubview(body)
         }
+
+        glassSub = GlassAppearance.shared.$frost
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyGlassAppearance()
+            }
 
         wireChromeCallbacks()
 
@@ -194,10 +328,68 @@ final class ShelfCanvas: ShelfDropView {
         }
         chromeModel.onPerformAction = { [weak self] action in
             guard let self else { return }
-            self.owner?.processor.perform(action: action, urls: self.targetURLsForProcessing())
+            let urls = self.targetURLsForProcessing()
+            if let mode = FileTypeDetector.drawerMode(for: action, urls: urls) {
+                let next: NotchDrawerMode? = (self.activeDrawer == mode) ? nil : mode
+                self.onDrawerChange?(next)
+                return
+            }
+            if self.activeDrawer != nil {
+                self.onDrawerChange?(nil)
+            }
+            self.owner?.processor.perform(action: action, urls: urls)
         }
         chromeModel.onCopyResult = { [weak self] in
             self?.owner?.processor.copyLastResult()
+        }
+        chromeModel.onConvertImageFormat = { [weak self] target in
+            guard let self else { return }
+            let urls = self.targetURLsForProcessing()
+            self.onDrawerChange?(nil)
+            self.owner?.processor.convertImages(urls: urls, to: target)
+        }
+        chromeModel.onCompressImages = { [weak self] preset, maxWidth, stripEXIF in
+            guard let self else { return }
+            let urls = self.targetURLsForProcessing()
+            self.onDrawerChange?(nil)
+            self.owner?.processor.compressImages(urls: urls, preset: preset, maxWidth: maxWidth, stripEXIF: stripEXIF)
+        }
+        chromeModel.onConvertVideoFormat = { [weak self] target in
+            guard let self, let first = self.targetURLsForProcessing().first else { return }
+            self.onDrawerChange?(nil)
+            self.owner?.processor.convertVideo(url: first, to: target)
+        }
+        chromeModel.onCompressVideo = { [weak self] preset, mute in
+            guard let self, let first = self.targetURLsForProcessing().first else { return }
+            self.onDrawerChange?(nil)
+            self.owner?.processor.compressVideo(url: first, preset: preset, mute: mute)
+        }
+        chromeModel.onConvertAudioFormat = { [weak self] format in
+            guard let self, let first = self.targetURLsForProcessing().first else { return }
+            self.onDrawerChange?(nil)
+            self.owner?.processor.convertAudio(url: first, to: format)
+        }
+        chromeModel.onCreateArchive = { [weak self] format in
+            guard let self else { return }
+            let urls = self.targetURLsForProcessing()
+            self.onDrawerChange?(nil)
+            self.owner?.processor.createArchive(urls: urls, format: format)
+        }
+        chromeModel.onCloseDrawer = { [weak self] in
+            self?.onDrawerChange?(nil)
+        }
+        chromeModel.onToggleAIQuotaDrawer = { [weak self] in
+            guard let self else { return }
+            let next: NotchDrawerMode? = (self.activeDrawer == .aiQuota) ? nil : .aiQuota
+            self.onDrawerChange?(next)
+        }
+        chromeModel.onRefreshAIQuota = { [weak self] in
+            self?.aiQuotaManager?.refreshNow()
+        }
+        chromeModel.onOpenAIQuotaSettings = { [weak self] in
+            guard let self else { return }
+            self.closeShelf()
+            self.onOpenAIQuotaSettings?()
         }
     }
 
@@ -237,7 +429,7 @@ final class ShelfCanvas: ShelfDropView {
         if morphing {
             morphing = false
             morphCompletion = nil
-            settledPanelHeight = currentRenderedHeight > 0 ? currentRenderedHeight + 7 : bounds.height
+            settledPanelHeight = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
         }
         animate(to: 0, completion: completion)
     }
@@ -364,23 +556,48 @@ final class ShelfCanvas: ShelfDropView {
         return NSRect(x: 0, y: cameraHeight, width: bounds.width, height: max(0, bounds.height - cameraHeight))
     }
 
-    // Each outer shoulder grows with the notch. The glass extends offscreen above both
-    // shoulders, so there is no top edge, second panel or horizontal stroke under the camera.
-    private func updateShoulders(_ rect: CGRect, reach: CGFloat) {
+    private func updateGlassRimCutout(width: CGFloat, height: CGFloat, extra: CGFloat, reach: CGFloat) {
+        let trim: CGFloat = 3.0
+        let joinY = extra + reach
+        let bevel: CGFloat = min(2.5, reach * 0.4)
         let path = CGMutablePath()
-        for direction: CGFloat in [-1, 1] {
-            let side = rect.midX + direction * rect.width / 2
-            let overlap = side - direction
-            path.move(to: CGPoint(x: side + direction * reach, y: 0))
-            path.addCurve(to: CGPoint(x: side, y: reach),
-                          control1: CGPoint(x: side + direction * reach * 0.38, y: 0),
-                          control2: CGPoint(x: side, y: reach * 0.38))
-            path.addLine(to: CGPoint(x: overlap, y: reach))
-            path.addLine(to: CGPoint(x: overlap, y: 0))
-            path.closeSubpath()
-        }
-        shoulders.frame = bounds
-        shoulders.path = path
+        path.move(to: CGPoint(x: trim, y: 0))
+        path.addLine(to: CGPoint(x: width - trim, y: 0))
+        path.addLine(to: CGPoint(x: width - trim, y: joinY - bevel))
+        path.addLine(to: CGPoint(x: width, y: joinY))
+        path.addLine(to: CGPoint(x: width, y: height + extra))
+        path.addLine(to: CGPoint(x: 0, y: height + extra))
+        path.addLine(to: CGPoint(x: 0, y: joinY))
+        path.addLine(to: CGPoint(x: trim, y: joinY - bevel))
+        path.closeSubpath()
+        glassRimCutout.frame = CGRect(x: 0, y: 0, width: width, height: height + extra)
+        glassRimCutout.path = path
+    }
+
+    private func updateShoulderMask(totalWidth: CGFloat, extra: CGFloat, reach: CGFloat, fadeSpan: CGFloat) {
+        let overlap: CGFloat = 5.5
+        let endY = extra + reach + fadeSpan
+        let path = CGMutablePath()
+        // Left outward concave fillet + vertical fade skirt over glassClip's top rim strip.
+        path.move(to: CGPoint(x: 0, y: extra))
+        path.addCurve(to: CGPoint(x: reach, y: extra + reach),
+                      control1: CGPoint(x: reach * 0.55, y: extra),
+                      control2: CGPoint(x: reach, y: extra + reach * 0.45))
+        path.addLine(to: CGPoint(x: reach, y: endY))
+        path.addLine(to: CGPoint(x: reach + overlap, y: endY))
+        path.addLine(to: CGPoint(x: reach + overlap, y: extra))
+        path.closeSubpath()
+        // Right outward concave fillet + vertical fade skirt over glassClip's top rim strip.
+        path.move(to: CGPoint(x: totalWidth - reach, y: endY))
+        path.addLine(to: CGPoint(x: totalWidth - reach, y: extra + reach))
+        path.addCurve(to: CGPoint(x: totalWidth, y: extra),
+                      control1: CGPoint(x: totalWidth - reach, y: extra + reach * 0.45),
+                      control2: CGPoint(x: totalWidth - reach * 0.55, y: extra))
+        path.addLine(to: CGPoint(x: totalWidth - reach - overlap, y: extra))
+        path.addLine(to: CGPoint(x: totalWidth - reach - overlap, y: endY))
+        path.closeSubpath()
+        shoulderMask.frame = CGRect(x: 0, y: 0, width: totalWidth, height: endY)
+        shoulderMask.path = path
     }
 
     private func render() {
@@ -393,54 +610,125 @@ final class ShelfCanvas: ShelfDropView {
         let breadth = morphing ? 1.0 : pose.breadth
         let depth = morphing ? 1.0 : pose.depth
         let spring = morphing ? 0.0 : pose.bounce
-        let finalWidth = bounds.width - (floating ? 10 : 20)
+        let finalWidth = bounds.width - (floating ? 38 : 56)
         let right = compactRight * (1 - breadth)
         let width = neck + (finalWidth - neck) * breadth + 3.2 * spring + right
         let initial: CGFloat = floating ? (compactExtension > 0 ? compactExtension : 32) : cameraHeight + compactExtension
         let height: CGFloat
         if morphing {
             let t = CGFloat((CACurrentMediaTime() - morphStart) / morphDuration)
-            let eased = springCurve(t)
+            let eased: CGFloat
+            if morphToHeight < morphFromHeight {
+                // Zero-overshoot ease-out on collapse to avoid downward bounce-back.
+                let u = min(1, max(0, t))
+                eased = 1 - pow(1 - u, 3)
+            } else {
+                eased = springCurve(t)
+            }
             let totalH = morphFromHeight + (morphToHeight - morphFromHeight) * eased
-            height = max(1, totalH - 7)
+            height = max(1, totalH - ShelfLayout.shadowPadBottom)
         } else {
             let targetTotal = settledPanelHeight ?? bounds.height
-            height = max(1, initial + (targetTotal - 7 - initial) * depth + 4.2 * spring)
+            height = max(1, initial + (targetTotal - ShelfLayout.shadowPadBottom - initial) * depth + 4.2 * spring)
         }
         currentRenderedHeight = height
         let r = floating ? min(26, height / 2) : min(14 + 12 * depth, height / 2)
         let extra: CGFloat = floating ? 0 : 60
-        let rect = NSRect(x: (bounds.width - width + right) / 2, y: -extra, width: width, height: height + extra)
-        currentGlassRect = NSRect(x: rect.minX, y: 0, width: width, height: height)
+        let bodyMinX = (bounds.width - width + right) / 2
+        let rect = NSRect(x: bodyMinX, y: -extra, width: width, height: height + extra)
+        currentGlassRect = NSRect(x: bodyMinX, y: 0, width: width, height: height)
         glassClip.frame = rect
         glassClip.layer?.cornerRadius = r
+        panelShadowLayer.frame = rect
+        let rimKey = RimKey(width: width, height: height + extra, r: r)
         glass.frame = glassClip.bounds
         glass.cornerRadius = r
         lens.frame = glass.bounds
         lens.layer?.cornerRadius = r
         shade.frame = CGRect(x: 0, y: extra, width: width, height: height)
+        if lastRimKey != rimKey {
+            lastRimKey = rimKey
+            panelShadowLayer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: rect.size),
+                                                 cornerWidth: r, cornerHeight: r, transform: nil)
+            // Span rim layers across full lens.bounds so top rounded corners remain offscreen (-60pt),
+            // preventing any faint inward top-corner arc above the header controls.
+            let rimBounds = lens.bounds
+            let totalH = max(1, height + extra)
+            let fadeStart = min(0.85, (extra + max(28, height * 0.30)) / totalH)
+            let fadeMid = min(0.96, (extra + max(72, height * 0.65)) / totalH)
+            glassRimThickness.frame = rimBounds
+            glassRimThickness.locations = [0.0, NSNumber(value: fadeStart), NSNumber(value: fadeMid), 1.0]
+            glassRimThicknessMask.frame = rimBounds
+            glassRimThicknessMask.path = CGPath(roundedRect: rimBounds.insetBy(dx: 0.375, dy: 0.375),
+                                                cornerWidth: max(0, r - 0.375), cornerHeight: max(0, r - 0.375), transform: nil)
+            glassRimHighlight.frame = rimBounds
+            glassRimHighlight.locations = [0.0, NSNumber(value: fadeStart), NSNumber(value: fadeMid), 1.0]
+            glassRimHighlightMask.frame = rimBounds
+            glassRimHighlightMask.path = CGPath(roundedRect: rimBounds.insetBy(dx: 1.0, dy: 1.0),
+                                                cornerWidth: max(0, r - 1.0), cornerHeight: max(0, r - 1.0), transform: nil)
+        }
         // Match the idle external capsule at both ends. Grow the material
         // and its gradient with the lens, independent of the file hit areas.
         let material = floating && !opaqueBackdrop ? smooth(depth) : 1
         let idle = ShelfLayout.compactGlassOpacity
         glassClip.alphaValue = idle + (1 - idle) * material
+        panelShadowLayer.opacity = Float(glassClip.alphaValue)
         shade.opacity = Float(material)
+        let rimAlpha: Float = opaqueBackdrop ? 0 : Float(glassClip.alphaValue)
+        glassRimThickness.opacity = rimAlpha
+        glassRimHighlight.opacity = rimAlpha
         if let caption = compactCaption {
             caption.setFrameOrigin(NSPoint(x: (bounds.width - caption.frame.width) / 2, y: 0))
             caption.alphaValue = compactExtension > 0 ? 1 - smooth(depth / 0.46) : 0
         }
-        shoulders.isHidden = floating
+        shoulderClip.isHidden = floating
         cameraCore.isHidden = floating
-        if !floating {
-            let reach = min(rect.minX, 6 + 4 * breadth)
-            updateShoulders(rect, reach: reach)
-            let radiusX = max(neck * 1.15, width * 0.55)
-            let radiusY = cameraHeight * 1.9 + compactExtension * (1 - breadth)
+        if floating {
+            glassClip.layer?.mask = nil
+        } else {
+            let radiusX = max(neck * 1.95, width * 0.74)
+            let radiusY = min(height * 0.94, max(cameraHeight * 3.85, height * 0.50)) + compactExtension * (1 - breadth)
             cameraCore.frame = CGRect(x: width / 2 - radiusX, y: extra, width: radiusX * 2, height: radiusY)
-            // Keep black above the camera and fade swiftly into clear .regular Liquid Glass.
-            let solid = min(0.95, (cameraHeight + 1) / height)
-            shade.locations = [0, NSNumber(value: solid), NSNumber(value: solid + 0.08 * (1 - solid)),
-                               NSNumber(value: solid + 0.22 * (1 - solid)), 1.0]
+            // Smooth black top bezel fading down into clear Liquid Glass, paired with radial dome.
+            let topBand = min(0.44, (cameraHeight * 1.02) / max(1, height))
+            shade.locations = [0, NSNumber(value: topBand * 0.45), NSNumber(value: topBand),
+                               NSNumber(value: topBand * 1.45), 1.0]
+
+            let reach = min(max(0, bodyMinX), 10 + 4 * breadth)
+            let rimFadeSpan = min(110, max(0, height - reach - r))
+            let sHeight = extra + reach + rimFadeSpan
+            let sGeom = ShoulderGeom(bodyMinX: bodyMinX, width: width, height: height, reach: reach, sHeight: sHeight)
+            shoulderClip.alphaValue = glassClip.alphaValue
+            if lastShoulderGeom != sGeom {
+                lastShoulderGeom = sGeom
+                updateGlassRimCutout(width: width, height: height, extra: extra, reach: reach)
+                glassClip.layer?.mask = glassRimCutout
+                let sRect = NSRect(x: bodyMinX - reach, y: -extra, width: width + reach * 2, height: sHeight)
+                shoulderClip.frame = sRect
+                shoulderInner.frame = shoulderClip.bounds
+                shoulderFeather.frame = shoulderInner.bounds
+                let w = max(1, sRect.width)
+                let l1 = min(0.45, (reach + 3.0) / w)
+                let l2 = min(0.49, (reach + 5.5) / w)
+                let r2 = max(0.51, (w - reach - 5.5) / w)
+                let r1 = max(0.55, (w - reach - 3.0) / w)
+                shoulderFeather.locations = [0.0, NSNumber(value: l1), NSNumber(value: l2),
+                                             NSNumber(value: r2), NSNumber(value: r1), 1.0]
+                shoulderFadeWrap.frame = shoulderInner.bounds
+                shoulderVerticalFade.frame = shoulderFadeWrap.bounds
+                let holdY = min(sHeight, extra + reach + min(18, rimFadeSpan * 0.28))
+                let t1 = holdY / max(1, sHeight)
+                let t2 = min(1.0, (holdY + (sHeight - holdY) * 0.35) / max(1, sHeight))
+                let t3 = min(1.0, (holdY + (sHeight - holdY) * 0.72) / max(1, sHeight))
+                shoulderVerticalFade.locations = [0.0, NSNumber(value: t1), NSNumber(value: t2), NSNumber(value: t3), 1.0]
+                shoulderGlass.frame = shoulderFadeWrap.bounds.insetBy(dx: -24, dy: -24)
+                shoulderLens.frame = shoulderGlass.bounds
+                shoulderShade.frame = CGRect(x: 24, y: extra + 24, width: sRect.width, height: height)
+                shoulderShade.locations = shade.locations
+                shoulderShade.opacity = shade.opacity
+                shoulderCameraCore.frame = CGRect(x: 24 + sRect.width / 2 - radiusX, y: extra + 24, width: radiusX * 2, height: radiusY)
+                updateShoulderMask(totalWidth: sRect.width, extra: extra, reach: reach, fadeSpan: rimFadeSpan)
+            }
         }
         let showingHeader = !dropActive
         let reveal = morphing ? 1.0 : pose.reveal
@@ -492,10 +780,44 @@ final class ShelfCanvas: ShelfDropView {
 
     private func applyShadePalette() {
         if floating { shade.locations = [0, 1] }
-        let alpha: [CGFloat] = floating ? [0.0, 0.0] : [1.0, 0.96, 0.36, 0.0, 0.0]
+        let alpha: [CGFloat]
+        if floating {
+            alpha = [0.0, 0.0]
+        } else if opaqueBackdrop {
+            alpha = [1.0, 0.96, 0.24, 0.0, 0.0]
+        } else {
+            alpha = [0.76, 0.36, 0.08, 0.0, 0.0]
+        }
         shade.colors = alpha.map { value in
             opaqueBackdrop ? NSColor(white: 0.17 * (1 - value), alpha: 1).cgColor
                            : NSColor.black.withAlphaComponent(value).cgColor
+        }
+        let appearance = GlassAppearance.shared
+        glass.style = opaqueBackdrop ? .regular : appearance.outerNSGlassStyle
+        glass.tintColor = opaqueBackdrop ? NSColor(white: 0.17, alpha: 1) : appearance.outerNSGlassTint
+        shoulderShade.colors = shade.colors
+        shoulderGlass.style = opaqueBackdrop ? .regular : appearance.outerNSGlassStyle
+        shoulderGlass.tintColor = opaqueBackdrop ? NSColor(white: 0.17, alpha: 1) : appearance.outerNSGlassTint
+    }
+
+    private func applyGlassAppearance() {
+        let appearance = GlassAppearance.shared
+        if !opaqueBackdrop {
+            glass.style = appearance.outerNSGlassStyle
+            glass.tintColor = appearance.outerNSGlassTint
+            shoulderGlass.style = appearance.outerNSGlassStyle
+            shoulderGlass.tintColor = appearance.outerNSGlassTint
+        }
+        let style = appearance.nsGlassStyle
+        let tint = appearance.nsCardTint()
+        for view in [dropHintView, emptyView] {
+            if let pill = view.subviews.first as? NSGlassEffectView {
+                pill.style = style
+                pill.tintColor = tint
+            }
+        }
+        for tile in tiles {
+            tile.refreshGlassAppearance()
         }
     }
 
@@ -506,7 +828,7 @@ final class ShelfCanvas: ShelfDropView {
         }
     }
 
-    private var edgeInset: CGFloat { (floating ? 5 : 10) + 14 }
+    private var edgeInset: CGFloat { (floating ? 19 : 24) + 14 }
 
     private func ensureHeader(compact: Bool) {
         let headerH: CGFloat = compact ? cameraHeight : 36
@@ -519,6 +841,7 @@ final class ShelfCanvas: ShelfDropView {
         let host = FirstMouseHostingView(rootView: AnyView(
             NotchHeaderGlassView(model: chromeModel, cameraHeight: cameraHeight, compact: compact, horizontalPadding: edgeInset)
         ))
+        host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true
         host.layer?.masksToBounds = false
         host.frame = NSRect(x: 0, y: 0, width: bounds.width, height: headerH)
@@ -528,62 +851,119 @@ final class ShelfCanvas: ShelfDropView {
     }
 
     private func ensureDropHint() {
+        let appearance = GlassAppearance.shared
         if dropHintView.subviews.isEmpty {
+            let pill = NSGlassEffectView()
+            pill.appearance = NSAppearance(named: .darkAqua)
+            pill.style = appearance.nsGlassStyle
+            pill.cornerRadius = 18
+            pill.tintColor = appearance.nsCardTint()
+
+            let inner = ShelfFlippedView()
+            inner.wantsLayer = true
+            inner.layer?.cornerRadius = 18
+            inner.layer?.cornerCurve = .continuous
+            inner.layer?.masksToBounds = true
             let symbol = NSImageView()
             symbol.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 27, weight: .medium))
+                .withSymbolConfiguration(.init(pointSize: 22, weight: .medium))
             symbol.imageScaling = .scaleProportionallyDown
             symbol.contentTintColor = .white
-            symbol.tag = 1
-            dropHintView.addSubview(symbol)
+            symbol.frame = NSRect(x: 84, y: 10, width: 32, height: 24)
+            inner.addSubview(symbol)
 
             let prompt = NSTextField(labelWithString: "松开即可暂存")
             prompt.alignment = .center
-            prompt.font = .systemFont(ofSize: 15, weight: .semibold)
+            prompt.font = .systemFont(ofSize: 14, weight: .semibold)
             prompt.textColor = .white
-            prompt.tag = 2
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.70)
-            shadow.shadowBlurRadius = 2.5
-            shadow.shadowOffset = NSSize(width: 0, height: -0.5)
-            prompt.shadow = shadow
-            symbol.shadow = shadow
-            dropHintView.addSubview(prompt)
+            prompt.frame = NSRect(x: 10, y: 38, width: 180, height: 20)
+            inner.addSubview(prompt)
+
+            pill.contentView = inner
+            dropHintView.addSubview(pill)
         }
-        dropHintView.frame = contentArea
-        let mid = (contentArea.height - 7) / 2
-        dropHintView.viewWithTag(1)?.frame = NSRect(x: bounds.midX - 21, y: mid - 32, width: 42, height: 33)
-        dropHintView.viewWithTag(2)?.frame = NSRect(x: 16, y: mid + 9, width: bounds.width - 32, height: 22)
+        dropHintView.frame = NSRect(origin: .zero, size: contentArea.size)
+        let pillW: CGFloat = 200
+        let pillH: CGFloat = 68
+        let pill = dropHintView.subviews.first as? NSGlassEffectView
+        pill?.style = appearance.nsGlassStyle
+        pill?.tintColor = appearance.nsCardTint()
+        pill?.frame = NSRect(x: ((contentArea.width - pillW) / 2).rounded(), y: ((contentArea.height - ShelfLayout.shadowPadBottom - pillH) / 2).rounded(), width: pillW, height: pillH)
+        pill?.contentView?.frame = NSRect(x: 0, y: 0, width: pillW, height: pillH)
     }
 
     private func ensureEmptyView(compact: Bool, windowHeight: CGFloat) {
+        let appearance = GlassAppearance.shared
         if emptyView.subviews.isEmpty {
+            let pill = NSGlassEffectView()
+            pill.appearance = NSAppearance(named: .darkAqua)
+            pill.style = appearance.nsGlassStyle
+            pill.cornerRadius = 16
+            pill.tintColor = appearance.nsCardTint()
+
+            let inner = ShelfFlippedView()
+            inner.wantsLayer = true
+            inner.layer?.cornerRadius = 16
+            inner.layer?.cornerCurve = .continuous
+            inner.layer?.masksToBounds = true
             let symbol = NSImageView()
             symbol.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 21, weight: .medium))
+                .withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
             symbol.imageScaling = .scaleProportionallyDown
-            symbol.contentTintColor = NSColor.white.withAlphaComponent(0.92)
-            symbol.tag = 1
-            emptyView.addSubview(symbol)
+            symbol.contentTintColor = NSColor.white.withAlphaComponent(0.95)
+            symbol.frame = NSRect(x: 99, y: 10, width: 26, height: 22)
+            inner.addSubview(symbol)
 
             let prompt = NSTextField(labelWithString: "将文件拖到这里暂存与处理")
             prompt.alignment = .center
-            prompt.font = .systemFont(ofSize: 13, weight: .medium)
-            prompt.textColor = NSColor.white.withAlphaComponent(0.92)
-            prompt.tag = 2
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.75)
-            shadow.shadowBlurRadius = 2.5
-            shadow.shadowOffset = NSSize(width: 0, height: -0.5)
-            prompt.shadow = shadow
-            symbol.shadow = shadow
-            emptyView.addSubview(prompt)
+            prompt.font = .systemFont(ofSize: 12.5, weight: .medium)
+            prompt.textColor = NSColor.white.withAlphaComponent(0.95)
+            prompt.frame = NSRect(x: 10, y: 34, width: 204, height: 18)
+            inner.addSubview(prompt)
+
+            pill.contentView = inner
+            emptyView.addSubview(pill)
         }
         let headerBottom: CGFloat = compact ? cameraHeight + 4 : 38
-        emptyView.frame = NSRect(x: 0, y: headerBottom, width: bounds.width, height: max(60, windowHeight - headerBottom))
-        let mid = (emptyView.bounds.height - 10) / 2
-        emptyView.viewWithTag(1)?.frame = NSRect(x: bounds.midX - 16, y: mid - 24, width: 32, height: 26)
-        emptyView.viewWithTag(2)?.frame = NSRect(x: 16, y: mid + 7, width: bounds.width - 32, height: 20)
+        let hasQuota = aiQuotaEnabled && !(aiQuotaManager?.visibleSnapshots.isEmpty ?? true)
+        let baseEmptyWindowH: CGFloat = (compact ? (ShelfLayout.notchEmptyHeight + cameraHeight) : ShelfLayout.emptyHeight) + (hasQuota ? 24 : 0)
+        let baseEmptyBodyH: CGFloat = max(60, baseEmptyWindowH - headerBottom)
+        let drawerExtra: CGFloat = activeDrawer == .aiQuota ? (NotchDrawerMode.aiQuota.height + 6) : 0
+        emptyView.frame = NSRect(x: 0, y: headerBottom, width: bounds.width, height: max(baseEmptyBodyH, windowHeight - ShelfLayout.shadowExtraBottom - headerBottom))
+        let bottomReserved: CGFloat = hasQuota ? 44 : 0
+        let pillW: CGFloat = 224
+        let pillH: CGFloat = 56
+        let pill = emptyView.subviews.first as? NSGlassEffectView
+        pill?.style = appearance.nsGlassStyle
+        pill?.tintColor = appearance.nsCardTint()
+        pill?.frame = NSRect(
+            x: ((bounds.width - pillW) / 2).rounded(),
+            y: max(4, ((baseEmptyBodyH - bottomReserved - 4 - pillH) / 2).rounded()),
+            width: pillW,
+            height: pillH
+        )
+        pill?.contentView?.frame = NSRect(x: 0, y: 0, width: pillW, height: pillH)
+        if hasQuota {
+            let barH: CGFloat = 38 + drawerExtra
+            let barFrame = NSRect(x: edgeInset, y: baseEmptyBodyH - 46, width: bounds.width - edgeInset * 2, height: barH)
+            if let existingBar = actionBarHost {
+                existingBar.frame = barFrame
+                if existingBar.superview !== emptyView {
+                    emptyView.addSubview(existingBar)
+                }
+                existingBar.isHidden = false
+            } else {
+                let host = FirstMouseHostingView(rootView: AnyView(NotchActionBarGlassView(model: chromeModel)))
+                host.appearance = NSAppearance(named: .darkAqua)
+                host.wantsLayer = true
+                host.layer?.masksToBounds = false
+                host.frame = barFrame
+                emptyView.addSubview(host)
+                actionBarHost = host
+            }
+        } else if actionBarHost?.superview === emptyView {
+            actionBarHost?.isHidden = true
+        }
     }
 
     private func ensureClipboardHost(compact: Bool, windowHeight: CGFloat) {
@@ -591,7 +971,10 @@ final class ShelfCanvas: ShelfDropView {
         let topY: CGFloat = compact ? cameraHeight + 12 : 44
         let bottomPad: CGFloat = 14
         let sidePad: CGFloat = edgeInset
-        let targetSize = NSSize(width: bounds.width - sidePad * 2, height: max(120, windowHeight - topY - bottomPad))
+        let baseWinH = compact ? (ShelfLayout.notchClipboardHeight + cameraHeight) : ShelfLayout.clipboardHeight
+        let baseHostH = baseWinH - topY - bottomPad
+        let listHeight = max(120, baseHostH - 80)
+        let targetSize = NSSize(width: bounds.width - sidePad * 2, height: max(baseHostH, windowHeight - ShelfLayout.shadowExtraBottom - topY - bottomPad))
         if let existing = clipboardHost {
             existing.frame = NSRect(x: sidePad, y: topY, width: targetSize.width, height: targetSize.height)
             clipboardHostSize = targetSize
@@ -600,9 +983,12 @@ final class ShelfCanvas: ShelfDropView {
         let view = NotchClipboardView(
             manager: clipboardManager,
             state: clipboardState,
+            chromeModel: chromeModel,
+            listHeight: listHeight,
             onDismiss: { [weak self] in self?.closeShelf() }
         )
         let host = FirstMouseHostingView(rootView: AnyView(view))
+        host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true
         host.layer?.masksToBounds = false
         host.frame = NSRect(x: sidePad, y: topY, width: targetSize.width, height: targetSize.height)
@@ -631,39 +1017,50 @@ final class ShelfCanvas: ShelfDropView {
             let paged = files.count > pageSize
             let totalPages = (files.count + pageSize - 1) / pageSize
             let visible = files.dropFirst(page * pageSize).prefix(pageSize)
-            let sideMargin: CGFloat = paged ? 40 : 23
+            let sideMargin: CGFloat = paged ? 58 : 37
             let pitch: CGFloat = (bounds.width - sideMargin * 2) / CGFloat(pageSize)
             let left = (bounds.width - CGFloat(visible.count) * pitch) / 2
-            let tileY: CGFloat = compact ? 10 : 8
+            let tileY: CGFloat = compact ? 8 : 6
 
             if paged {
-                let prevBtn = ShelfPillButton(
-                    symbol: "chevron.left",
-                    style: .headerGhost,
-                    hint: "上一页（\(page + 1)/\(totalPages)）",
-                    tooltipAbove: true
-                ) { [weak self] in
-                    guard let self, self.page > 0 else { return }
-                    self.page -= 1
-                    self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
-                }
-                prevBtn.isEnabled = page > 0
-                prevBtn.frame = NSRect(x: 12, y: tileY + 22, width: 24, height: 32)
-                filesBodyView.addSubview(prevBtn)
+                let currentPage = page
+                let prevHost = FirstMouseHostingView(rootView: AnyView(
+                    NotchPageCircleButton(
+                        symbol: "chevron.left",
+                        enabled: currentPage > 0,
+                        helpText: "上一页（\(currentPage + 1)/\(totalPages)）",
+                        opticalOffsetX: -0.5
+                    ) { [weak self] in
+                        guard let self, self.page > 0 else { return }
+                        self.page -= 1
+                        self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
+                    }
+                    .environment(\.colorScheme, .dark)
+                ))
+                prevHost.appearance = NSAppearance(named: .darkAqua)
+                prevHost.wantsLayer = true
+                prevHost.layer?.masksToBounds = false
+                prevHost.frame = NSRect(x: 26, y: tileY + 20, width: 28, height: 28)
+                filesBodyView.addSubview(prevHost)
 
-                let nextBtn = ShelfPillButton(
-                    symbol: "chevron.right",
-                    style: .headerGhost,
-                    hint: "下一页（\(page + 1)/\(totalPages)）",
-                    tooltipAbove: true
-                ) { [weak self] in
-                    guard let self, (self.page + 1) * self.pageSize < self.files.count else { return }
-                    self.page += 1
-                    self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
-                }
-                nextBtn.isEnabled = (page + 1) * pageSize < files.count
-                nextBtn.frame = NSRect(x: bounds.width - 36, y: tileY + 22, width: 24, height: 32)
-                filesBodyView.addSubview(nextBtn)
+                let nextHost = FirstMouseHostingView(rootView: AnyView(
+                    NotchPageCircleButton(
+                        symbol: "chevron.right",
+                        enabled: (currentPage + 1) * pageSize < files.count,
+                        helpText: "下一页（\(currentPage + 1)/\(totalPages)）",
+                        opticalOffsetX: 0.5
+                    ) { [weak self] in
+                        guard let self, (self.page + 1) * self.pageSize < self.files.count else { return }
+                        self.page += 1
+                        self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
+                    }
+                    .environment(\.colorScheme, .dark)
+                ))
+                nextHost.appearance = NSAppearance(named: .darkAqua)
+                nextHost.wantsLayer = true
+                nextHost.layer?.masksToBounds = false
+                nextHost.frame = NSRect(x: bounds.width - 54, y: tileY + 20, width: 28, height: 28)
+                filesBodyView.addSubview(nextHost)
             }
 
             for (index, file) in visible.enumerated() {
@@ -681,7 +1078,8 @@ final class ShelfCanvas: ShelfDropView {
         }
 
         let barY: CGFloat = (compact ? 10 : 8) + 84
-        let barFrame = NSRect(x: edgeInset, y: barY, width: bounds.width - edgeInset * 2, height: 38)
+        let drawerExtra: CGFloat = activeDrawer.map { $0.height + 6 } ?? 0
+        let barFrame = NSRect(x: edgeInset, y: barY, width: bounds.width - edgeInset * 2, height: 38 + drawerExtra)
         if let existingBar = actionBarHost {
             existingBar.frame = barFrame
             if existingBar.superview !== filesBodyView {
@@ -689,6 +1087,7 @@ final class ShelfCanvas: ShelfDropView {
             }
         } else {
             let host = FirstMouseHostingView(rootView: AnyView(NotchActionBarGlassView(model: chromeModel)))
+            host.appearance = NSAppearance(named: .darkAqua)
             host.wantsLayer = true
             host.layer?.masksToBounds = false
             host.frame = barFrame
@@ -706,6 +1105,9 @@ final class ShelfCanvas: ShelfDropView {
 
         dropActive = incoming
         files = incomingFiles
+        if dropped || incoming {
+            activeDrawer = nil
+        }
         if dropped {
             page = 0
             selected.removeAll()
@@ -714,6 +1116,8 @@ final class ShelfCanvas: ShelfDropView {
         }
         if activeTab == .clipboard && !clipboardEnabled {
             activeTab = .files
+        } else if activeTab == .files && !filesEnabled && clipboardEnabled {
+            activeTab = .clipboard
         }
         selected.formIntersection(Set(files.map(\.id)))
         page = min(page, max(0, (files.count - 1) / pageSize))
@@ -775,6 +1179,7 @@ final class ShelfCanvas: ShelfDropView {
         let compact = !floating && !dropActive
         dropActive = false
         activeTab = tab
+        activeDrawer = nil
         files = incomingFiles
         selected.formIntersection(Set(files.map(\.id)))
         page = min(page, max(0, (files.count - 1) / pageSize))
@@ -798,7 +1203,7 @@ final class ShelfCanvas: ShelfDropView {
         syncChromeModel(animated: true)
 
         // Start 120Hz spring morph from current visible glass height to targetWindowHeight.
-        let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + 7 : bounds.height
+        let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
         morphFromHeight = startTotal
         morphToHeight = targetWindowHeight
         morphStart = CACurrentMediaTime()
@@ -856,6 +1261,33 @@ final class ShelfCanvas: ShelfDropView {
         render()
     }
 
+    func morphDrawerAnimated(to drawer: NotchDrawerMode?, targetWindowHeight: CGFloat, completion: @escaping () -> Void) {
+        ShelfTooltipPanel.shared.hide()
+        let compact = !floating && !dropActive
+        let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
+        let collapsing = targetWindowHeight < startTotal
+        activeDrawer = drawer
+        reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let hostH = max(startTotal, targetWindowHeight)
+        if activeTab == .clipboard {
+            ensureClipboardHost(compact: compact, windowHeight: hostH)
+        } else if files.isEmpty {
+            ensureEmptyView(compact: compact, windowHeight: hostH)
+        } else {
+            ensureFilesBody(compact: compact, windowHeight: hostH)
+        }
+        syncChromeModel(animated: true)
+
+        morphFromHeight = startTotal
+        morphToHeight = targetWindowHeight
+        morphStart = CACurrentMediaTime()
+        morphDuration = reduceMotion ? 0.11 : (collapsing ? 0.24 : 0.34)
+        morphing = true
+        morphCompletion = completion
+        ensureDisplayLink()
+        render()
+    }
+
     func handleClipboardKeyEvent(_ event: NSEvent) -> Bool {
         guard activeTab == .clipboard, let clipboardManager else { return false }
         let list = clipboardState.filtered(from: clipboardManager.items)
@@ -885,7 +1317,7 @@ final class ShelfCanvas: ShelfDropView {
     func syncChromeModel(animated: Bool) {
         let showClear: Bool
         let clearHint: String
-        if activeTab == .files && !files.isEmpty {
+        if activeTab == .files && filesEnabled && !files.isEmpty {
             showClear = true
             clearHint = "清空暂存区列表（不会删除磁盘原文件）"
         } else if activeTab == .clipboard, let cm = clipboardManager, cm.items.contains(where: { !$0.isPinned }) {
@@ -898,7 +1330,8 @@ final class ShelfCanvas: ShelfDropView {
 
         let urls = targetURLsForProcessing()
         let actions = FileTypeDetector.actions(for: urls)
-        let maxPrimary = 3
+        let quotaSnaps = aiQuotaEnabled ? (aiQuotaManager?.visibleSnapshots ?? []) : []
+        let maxPrimary = quotaSnaps.isEmpty ? 4 : 3
         let primary: [FileProcessAction]
         let overflow: [FileProcessAction]
         if actions.count <= maxPrimary {
@@ -914,19 +1347,31 @@ final class ShelfCanvas: ShelfDropView {
         let prog = processor?.progress
         let isErr = processor?.isError ?? false
         let canCopy = (processor != nil && !processor!.isBusy && !processor!.isError && !processor!.lastProcessedURLs.isEmpty)
+        let singleExt = urls.count == 1 ? urls[0].pathExtension.lowercased() : ""
+        let hasFFmpeg = MediaProcessor.resolveFFmpegPath() != nil
 
         let apply = { [self] in
             chromeModel.activeTab = activeTab
             chromeModel.fileCount = files.count
             chromeModel.selectedCount = selected.count
+            chromeModel.filesEnabled = filesEnabled
             chromeModel.clipboardEnabled = clipboardEnabled
+            chromeModel.aiQuotaEnabled = aiQuotaEnabled
+            chromeModel.aiQuotaSnapshots = quotaSnaps
+            chromeModel.aiQuotaLowThreshold = aiQuotaManager?.lowThresholdPercent ?? 15
+            chromeModel.aiQuotaLastUpdated = aiQuotaManager?.lastUpdatedLabel ?? ""
+            chromeModel.aiQuotaRefreshing = aiQuotaManager?.isRefreshing ?? false
             chromeModel.screenPinEnabled = screenPinEnabled
             chromeModel.screenPinHotkey = screenPinHotkeyText
             chromeModel.clipboardHotkey = clipboardHotkeyText
+            clipboardState.shelfEnabled = filesEnabled
             chromeModel.showClear = showClear
             chromeModel.clearHint = clearHint
             chromeModel.primaryActions = primary
             chromeModel.overflowActions = overflow
+            chromeModel.activeDrawer = activeDrawer
+            chromeModel.currentFileExtension = singleExt
+            chromeModel.ffmpegAvailable = hasFFmpeg
             chromeModel.statusMessage = msg
             chromeModel.statusProgress = prog
             chromeModel.statusIsError = isErr
@@ -934,7 +1379,8 @@ final class ShelfCanvas: ShelfDropView {
         }
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            withAnimation(.spring(duration: 0.36, bounce: 0.18)) {
+            let anim: Animation = activeDrawer == nil ? .easeOut(duration: 0.24) : .spring(duration: 0.36, bounce: 0.18)
+            withAnimation(anim) {
                 apply()
             }
         } else {
@@ -954,6 +1400,11 @@ final class ShelfCanvas: ShelfDropView {
         } else if mouseUp || !selected.contains(id) {
             selected = [id]
             lastClicked = id
+        }
+        if let drawer = activeDrawer,
+           let drawerAction = drawer.action,
+           FileTypeDetector.drawerMode(for: drawerAction, urls: targetURLsForProcessing()) != drawer {
+            onDrawerChange?(nil)
         }
         refreshSelection()
     }
@@ -991,11 +1442,12 @@ final class ShelfCanvas: ShelfDropView {
 private final class ShelfTile: NSView, NSDraggingSource {
     let file: ShelfFile
     let displayedURL: URL
+    private let tileGlass = NSGlassEffectView()
     private let selection = CALayer()
     weak var shelf: ShelfCanvas?
     private weak var controller: ShelfController?
-    private let image = NSImageView(frame: NSRect(x: 19, y: 5, width: 48, height: 48))
-    private let closeButton = CircularCloseButton(hint: "移出暂存区，保留原文件", tooltipAbove: false, idleAlpha: 0.40)
+    private let image = NSImageView(frame: NSRect(x: 20, y: 10, width: 48, height: 48))
+    private let closeButton = CircularCloseButton(hint: "移出暂存区，保留原文件", tooltipAbove: false, idleAlpha: 0.55)
     private var tileHovering = false
     private var tileSelected = false
     private var down: NSEvent?
@@ -1041,35 +1493,49 @@ private final class ShelfTile: NSView, NSDraggingSource {
         displayedURL = file.displayURL
         self.shelf = shelf
         controller = shelf.owner
-        super.init(frame: NSRect(x: 0, y: 0, width: 86, height: 80))
+        super.init(frame: NSRect(x: 0, y: 0, width: 88, height: 82))
         wantsLayer = true
-        selection.frame = CGRect(x: 12, y: 0, width: 62, height: 58)
-        selection.cornerRadius = 11
+        layer?.masksToBounds = false
+        let cardRect = NSRect(x: 4, y: 5, width: 80, height: 76)
+        let appearance = GlassAppearance.shared
+        tileGlass.frame = cardRect
+        tileGlass.appearance = NSAppearance(named: .darkAqua)
+        tileGlass.style = appearance.nsGlassStyle
+        tileGlass.cornerRadius = 14
+        tileGlass.tintColor = appearance.nsCardTint()
+        tileGlass.isHidden = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        addSubview(tileGlass)
+
+        selection.frame = cardRect
+        selection.cornerRadius = 14
         selection.cornerCurve = .continuous
         selection.borderWidth = 0.75
-        selection.isHidden = true
+        selection.isHidden = false
         layer?.addSublayer(selection)
         let url = displayedURL
         setAccessibilityLabel(url.lastPathComponent)
         image.imageScaling = .scaleProportionallyUpOrDown
         image.image = Self.icon(for: url)
+        image.frame = NSRect(x: 22, y: 12, width: 44, height: 44)
         addSubview(image)
         let label = NSTextField(labelWithString: url.lastPathComponent)
         label.alignment = .center
         label.font = .systemFont(ofSize: 11, weight: .medium)
         label.textColor = .white
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.85)
-        shadow.shadowBlurRadius = 2.5
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        shadow.shadowBlurRadius = 2.0
         shadow.shadowOffset = NSSize(width: 0, height: -0.5)
         label.shadow = shadow
-        label.frame = NSRect(x: 2, y: 60, width: 82, height: 16)
+        label.frame = NSRect(x: 8, y: 60, width: 72, height: 16)
         label.lineBreakMode = .byTruncatingMiddle
         addSubview(label)
         closeButton.frame = NSRect(x: 68, y: 0, width: CircularCloseButton.diameter, height: CircularCloseButton.diameter)
+        closeButton.layer?.zPosition = 4
         closeButton.actionHandler = { [weak self] in self?.removeFile() }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self))
         addSubview(closeButton)
+        updateTileHighlight(animated: false)
         // A cloud provider may prompt even for a thumbnail or file reference.
         if ShelfFile.isCloudLocation(url) {
             if shelf.mediaPreviews, let frame = file.preview.frame { image.image = NSImage(cgImage: frame, size: .zero) }
@@ -1109,7 +1575,14 @@ private final class ShelfTile: NSView, NSDraggingSource {
         if let thumbnail { QLThumbnailGenerator.shared.cancel(thumbnail) }
         thumbnail = nil
     }
+    func refreshGlassAppearance() {
+        updateTileHighlight(animated: false)
+    }
     private func updateTileHighlight(animated: Bool) {
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let appearance = GlassAppearance.shared
+        tileGlass.isHidden = opaque
+        tileGlass.style = appearance.nsGlassStyle
         CATransaction.begin()
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             CATransaction.setAnimationDuration(0.12)
@@ -1117,16 +1590,22 @@ private final class ShelfTile: NSView, NSDraggingSource {
         } else {
             CATransaction.setDisableActions(true)
         }
+        selection.isHidden = false
         if tileSelected {
-            selection.isHidden = false
-            selection.backgroundColor = NSColor.white.withAlphaComponent(0.26).cgColor
-            selection.borderColor = NSColor.white.withAlphaComponent(0.46).cgColor
+            selection.backgroundColor = (opaque ? NSColor(white: 0.28, alpha: 1) : NSColor.white.withAlphaComponent(0.16)).cgColor
+            selection.borderColor = NSColor.white.withAlphaComponent(0.58).cgColor
+            selection.borderWidth = 1.0
+            tileGlass.tintColor = appearance.nsCardTint(selected: true)
         } else if tileHovering {
-            selection.isHidden = false
-            selection.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-            selection.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+            selection.backgroundColor = (opaque ? NSColor(white: 0.22, alpha: 1) : NSColor.white.withAlphaComponent(0.08)).cgColor
+            selection.borderColor = NSColor.white.withAlphaComponent(0.34).cgColor
+            selection.borderWidth = 0.75
+            tileGlass.tintColor = appearance.nsCardTint(hovering: true)
         } else {
-            selection.isHidden = true
+            selection.backgroundColor = (opaque ? NSColor(white: 0.16, alpha: 1) : NSColor.clear).cgColor
+            selection.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            selection.borderWidth = 0.75
+            tileGlass.tintColor = appearance.nsCardTint()
         }
         CATransaction.commit()
     }
@@ -1142,6 +1621,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
     }
     func highlight(_ selected: Bool) {
         tileSelected = selected
+        closeButton.setParentSelected(selected)
         updateTileHighlight(animated: false)
     }
     @objc private func removeFile() { controller?.remove([file.id]) }
@@ -1189,6 +1669,9 @@ private final class ShelfTile: NSView, NSDraggingSource {
             let pinItem = NSMenuItem(title: "悬浮贴图", action: #selector(pinTileImage), keyEquivalent: "")
             pinItem.target = self
             menu.addItem(pinItem)
+            let cutoutItem = NSMenuItem(title: "一键抠图", action: #selector(removeTileBackground), keyEquivalent: "")
+            cutoutItem.target = self
+            menu.addItem(cutoutItem)
             menu.addItem(.separator())
         }
         let copyItem = NSMenuItem(title: "复制文件", action: #selector(copyTileFile), keyEquivalent: "")
@@ -1204,6 +1687,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
         return menu
     }
     @objc private func pinTileImage() { controller?.processor.perform(action: .pinImage, urls: [displayedURL]) }
+    @objc private func removeTileBackground() { controller?.processor.perform(action: .removeBackground, urls: [displayedURL]) }
     @objc private func copyTileFile() { FileProcessorCache.copyToPasteboard([displayedURL]) }
     @objc private func revealTileInFinder() { NSWorkspace.shared.activateFileViewerSelecting([displayedURL]) }
 }

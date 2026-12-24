@@ -51,149 +51,129 @@ final class FileProcessorCoordinator: ObservableObject {
             }
             return
         }
-        if action == .lanQRShare {
-            startLANShare(urls: urls)
-            return
-        }
         if isBusy {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
 
         switch action {
-        case .convertCompress:
-            ShelfDialogPresenter.shared.present(title: "转换与压缩", size: NSSize(width: 340, height: 260)) {
-                ImageConvertDialogView(count: urls.count) { [weak self] options in
-                    ShelfDialogPresenter.shared.dismiss()
-                    self?.runTask(label: "正在转换图片…") {
-                        try await ImageProcessor.convertAndCompress(urls: urls, options: options)
-                    }
-                } onCancel: {
-                    ShelfDialogPresenter.shared.dismiss()
-                }
-            }
-
-        case .stripEXIF:
-            runTask(label: "正在抹除 EXIF 元数据…") {
-                try await ImageProcessor.stripEXIF(urls: urls)
-            }
-
         case .removeBackground:
             guard let first = urls.first else { return }
-            runTask(label: "正在本地抠图…") {
+            runTask(label: "正在本地抠图…", inputs: [first]) {
                 [try await ImageProcessor.removeBackground(url: first)]
             }
 
-        case .imagesToPDF:
-            runTask(label: "正在合并图片为 PDF…") {
-                [try await ImageProcessor.mergeImagesToPDF(urls: urls)]
-            }
-
-        case .stitchVertical:
-            runTask(label: "正在纵向拼接长图…") {
-                [try await ImageProcessor.stitchVertically(urls: urls)]
-            }
-
         case .mergePDF:
-            runTask(label: "正在合并 PDF…") {
+            runTask(label: "正在合并 PDF…", inputs: urls) {
                 [try await PDFProcessor.mergePDFs(urls: urls)]
             }
 
         case .splitPDFToImages:
             guard let first = urls.first else { return }
-            runTask(label: "正在拆分 PDF 页面…") {
+            runTask(label: "正在转为图片…", inputs: [first]) {
                 try await PDFProcessor.splitPDFToImages(url: first)
             }
 
-        case .compressVideo:
-            guard let first = urls.first else { return }
-            runMediaTask(label: "正在硬件压缩视频…") { report in
-                try await MediaProcessor.compressVideo(url: first, progress: report)
-            }
-
-        case .videoToGIF:
-            guard let first = urls.first else { return }
-            runMediaTask(label: "正在转换 GIF…") { report in
-                try await MediaProcessor.videoToGIF(url: first, progress: report)
-            }
-
-        case .extractAudio:
-            guard let first = urls.first else { return }
-            ShelfDialogPresenter.shared.present(title: "提取音频", size: NSSize(width: 280, height: 150)) {
-                AudioExtractDialogView { [weak self] format in
-                    ShelfDialogPresenter.shared.dismiss()
-                    self?.runMediaTask(label: "正在提取 \(format.displayName) 音频…") { report in
-                        try await MediaProcessor.extractAudio(url: first, format: format, progress: report)
-                    }
-                } onCancel: {
-                    ShelfDialogPresenter.shared.dismiss()
-                }
-            }
-
-        case .muteVideo:
-            guard let first = urls.first else { return }
-            runMediaTask(label: "正在去除视频声音…") { report in
-                try await MediaProcessor.muteVideo(url: first, progress: report)
-            }
-
         case .cleanZip:
-            runTask(label: "正在干净打包 ZIP…") {
+            runTask(label: "正在打包 ZIP…", inputs: urls, showSizeDelta: true) {
                 [try await GeneralFileProcessor.cleanZip(urls: urls)]
             }
 
-        case .batchRename:
-            ShelfDialogPresenter.shared.present(title: "批量重命名", size: NSSize(width: 350, height: 290)) {
-                BatchRenameDialogView(count: urls.count) { [weak self] options in
-                    ShelfDialogPresenter.shared.dismiss()
-                    self?.runTask(label: "正在生成重命名副本…") {
-                        try await GeneralFileProcessor.batchRename(urls: urls, options: options)
-                    }
-                } onCancel: {
-                    ShelfDialogPresenter.shared.dismiss()
-                }
-            }
-
-        case .pinImage, .lanQRShare:
+        case .convertFormat, .compressSize, .pinImage:
             break
         }
     }
 
-    private func startLANShare(urls: [URL]) {
-        if urls.count == 1, let first = urls.first, !first.hasDirectoryPath {
-            presentLANShareWindow(serving: first)
-            return
-        }
+    func convertImages(urls: [URL], to target: ImageFormatTarget) {
+        guard !urls.isEmpty else { return }
         if isBusy {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
-        runTask(label: "正在打包以供扫码传输…") {
-            let zip = try await GeneralFileProcessor.cleanZip(urls: urls)
-            return [zip]
-        } onSuccess: { [weak self] outputs in
-            if let zip = outputs.first {
-                self?.presentLANShareWindow(serving: zip)
+        if target == .pdf {
+            runTask(label: "正在转为 PDF…", inputs: urls) {
+                [try await ImageProcessor.mergeImagesToPDF(urls: urls)]
+            }
+            return
+        }
+        guard let outputFormat = target.imageOutputFormat else { return }
+        let options = ImageConvertOptions(format: outputFormat, quality: 0.90, maxWidth: nil, stripMetadata: false)
+        runTask(label: "正在转为 \(target.displayName)…", inputs: urls, showSizeDelta: true) {
+            try await ImageProcessor.convertAndCompress(urls: urls, options: options)
+        }
+    }
+
+    func compressImages(urls: [URL], preset: ImageCompressPreset, maxWidth: ImageMaxWidthPreset, stripEXIF: Bool) {
+        guard !urls.isEmpty else { return }
+        if isBusy {
+            showTransientStatus("正在处理上一个任务，请稍候", error: true)
+            return
+        }
+        runTask(label: "正在压缩图片…", inputs: urls, showSizeDelta: true) {
+            try await ImageProcessor.compressImages(urls: urls, preset: preset, maxWidth: maxWidth, stripEXIF: stripEXIF)
+        }
+    }
+
+    func convertVideo(url: URL, to target: VideoFormatTarget) {
+        if isBusy {
+            showTransientStatus("正在处理上一个任务，请稍候", error: true)
+            return
+        }
+        switch target {
+        case .mp4:
+            runMediaTask(label: "正在转为 MP4…", input: url, showSizeDelta: true) { report in
+                try await MediaProcessor.convertToMP4(url: url, progress: report)
+            }
+        case .gif:
+            runMediaTask(label: "正在转为 GIF…", input: url, showSizeDelta: true) { report in
+                try await MediaProcessor.videoToGIF(url: url, progress: report)
+            }
+        case .mp3:
+            runMediaTask(label: "正在提取 MP3…", input: url, showSizeDelta: false) { report in
+                try await MediaProcessor.extractAudio(url: url, format: .mp3, progress: report)
+            }
+        case .wav:
+            runMediaTask(label: "正在提取 WAV…", input: url, showSizeDelta: false) { report in
+                try await MediaProcessor.extractAudio(url: url, format: .wav, progress: report)
             }
         }
     }
 
-    private func presentLANShareWindow(serving fileURL: URL) {
-        LANShareServer.shared.start(serving: fileURL)
-        ShelfDialogPresenter.shared.present(
-            title: "局域网扫码传手机",
-            size: NSSize(width: 310, height: 390),
-            onClose: {
-                LANShareServer.shared.stop()
-            }
-        ) {
-            LANShareDialogView(server: LANShareServer.shared) {
-                ShelfDialogPresenter.shared.dismiss()
-            }
+    func compressVideo(url: URL, preset: VideoCompressPreset, mute: Bool) {
+        if isBusy {
+            showTransientStatus("正在处理上一个任务，请稍候", error: true)
+            return
+        }
+        runMediaTask(label: "正在压缩视频…", input: url, showSizeDelta: true) { report in
+            try await MediaProcessor.compressVideo(url: url, preset: preset, mute: mute, progress: report)
+        }
+    }
+
+    func convertAudio(url: URL, to format: AudioOutputFormat) {
+        if isBusy {
+            showTransientStatus("正在处理上一个任务，请稍候", error: true)
+            return
+        }
+        runMediaTask(label: "正在转为 \(format.displayName)…", input: url, showSizeDelta: false) { report in
+            try await MediaProcessor.extractAudio(url: url, format: format, progress: report)
+        }
+    }
+
+    func createArchive(urls: [URL], format: ArchiveFormat) {
+        guard !urls.isEmpty else { return }
+        if isBusy {
+            showTransientStatus("正在处理上一个任务，请稍候", error: true)
+            return
+        }
+        runTask(label: "正在打包 \(format.displayName)…", inputs: urls, showSizeDelta: true) {
+            [try await GeneralFileProcessor.createArchive(urls: urls, format: format)]
         }
     }
 
     private func runTask(
         label: String,
+        inputs: [URL],
+        showSizeDelta: Bool = false,
         work: @escaping @Sendable () async throws -> [URL],
         onSuccess: (([URL]) -> Void)? = nil
     ) {
@@ -211,7 +191,13 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.progress = nil
                 self.lastProcessedURLs = outputs
                 self.onOutputsReady?(outputs)
-                self.showTransientStatus("处理完成（\(outputs.count) 项）", error: false)
+                let summary: String
+                if showSizeDelta, let delta = Self.formatByteDelta(inputs: inputs, outputs: outputs) {
+                    summary = "完成 · \(delta)"
+                } else {
+                    summary = "处理完成（\(outputs.count) 项）"
+                }
+                self.showTransientStatus(summary, error: false)
                 onSuccess?(outputs)
             } catch is CancellationError {
                 guard let self else { return }
@@ -232,6 +218,8 @@ final class FileProcessorCoordinator: ObservableObject {
 
     private func runMediaTask(
         label: String,
+        input: URL,
+        showSizeDelta: Bool = false,
         work: @escaping @Sendable (@escaping @Sendable (Double) -> Void) async throws -> URL
     ) {
         clearStatusWork?.cancel()
@@ -256,7 +244,13 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.progress = nil
                 self.lastProcessedURLs = [output]
                 self.onOutputsReady?([output])
-                self.showTransientStatus("处理完成：\(output.lastPathComponent)", error: false)
+                let summary: String
+                if showSizeDelta, let delta = Self.formatByteDelta(inputs: [input], outputs: [output]) {
+                    summary = "完成 · \(delta)"
+                } else {
+                    summary = "完成：\(output.lastPathComponent)"
+                }
+                self.showTransientStatus(summary, error: false)
             } catch is CancellationError {
                 guard let self else { return }
                 self.activeTask = nil
@@ -272,6 +266,26 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.showTransientStatus(error.localizedDescription, error: true, duration: 6.0)
             }
         }
+    }
+
+    private static func totalFileBytes(_ urls: [URL]) -> Int64 {
+        var total: Int64 = 0
+        for url in urls {
+            guard !url.hasDirectoryPath,
+                  let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = vals.fileSize, size > 0 else { continue }
+            total += Int64(size)
+        }
+        return total
+    }
+
+    private static func formatByteDelta(inputs: [URL], outputs: [URL]) -> String? {
+        let before = totalFileBytes(inputs)
+        let after = totalFileBytes(outputs)
+        guard before > 0, after > 0 else { return nil }
+        let bStr = ByteCountFormatter.string(fromByteCount: before, countStyle: .file)
+        let aStr = ByteCountFormatter.string(fromByteCount: after, countStyle: .file)
+        return "\(bStr) → \(aStr)"
     }
 
     private func showTransientStatus(_ message: String, error: Bool, duration: TimeInterval = 3.5) {
@@ -303,6 +317,7 @@ final class FileProcessorCoordinator: ObservableObject {
         let pdf1 = URL(fileURLWithPath: "/tmp/a.pdf")
         let pdf2 = URL(fileURLWithPath: "/tmp/b.pdf")
         let mp4 = URL(fileURLWithPath: "/tmp/clip.mp4")
+        let mp3 = URL(fileURLWithPath: "/tmp/song.mp3")
         let txt = URL(fileURLWithPath: "/tmp/note.txt")
         let cloudImg = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/test.png")
 
@@ -312,15 +327,27 @@ final class FileProcessorCoordinator: ObservableObject {
               FileTypeDetector.category(for: [pdf1]) == .singlePDF,
               FileTypeDetector.category(for: [pdf1, pdf2]) == .multiPDF,
               FileTypeDetector.category(for: [mp4]) == .video,
+              FileTypeDetector.category(for: [mp3]) == .audio,
               FileTypeDetector.category(for: [txt]) == .general else {
             return false
         }
-        guard FileTypeDetector.actions(for: [png]).contains(.removeBackground),
-              FileTypeDetector.actions(for: [png]).contains(.pinImage),
-              FileTypeDetector.actions(for: [png, jpg]).contains(.stitchVertical),
-              FileTypeDetector.actions(for: [png, jpg]).contains(.lanQRShare),
-              FileTypeDetector.actions(for: [pdf1, pdf2]).contains(.mergePDF),
-              FileTypeDetector.actions(for: [mp4]).contains(.compressVideo) else {
+        let allSamples: [[URL]] = [[png], [png, jpg], [pdf1], [pdf1, pdf2], [mp4], [mp3], [txt]]
+        guard allSamples.allSatisfy({ FileTypeDetector.actions(for: $0).contains(.cleanZip) }),
+              FileTypeDetector.actions(for: [png]) == [.convertFormat, .compressSize, .pinImage, .cleanZip],
+              FileTypeDetector.actions(for: [png, jpg]) == [.convertFormat, .compressSize, .cleanZip],
+              FileTypeDetector.actions(for: [pdf1]) == [.splitPDFToImages, .cleanZip],
+              FileTypeDetector.actions(for: [pdf1, pdf2]) == [.mergePDF, .cleanZip],
+              FileTypeDetector.actions(for: [mp4]) == [.convertFormat, .compressSize, .cleanZip],
+              FileTypeDetector.actions(for: [mp3]) == [.convertFormat, .cleanZip],
+              FileTypeDetector.actions(for: [txt]) == [.cleanZip],
+              FileTypeDetector.drawerMode(for: .convertFormat, urls: [png]) == .imageFormat,
+              FileTypeDetector.drawerMode(for: .compressSize, urls: [png]) == .imageCompress,
+              FileTypeDetector.drawerMode(for: .convertFormat, urls: [mp4]) == .videoFormat,
+              FileTypeDetector.drawerMode(for: .compressSize, urls: [mp4]) == .videoCompress,
+              FileTypeDetector.drawerMode(for: .convertFormat, urls: [mp3]) == .audioFormat,
+              FileTypeDetector.drawerMode(for: .cleanZip, urls: [png]) == .archiveFormat,
+              FileTypeDetector.drawerMode(for: .cleanZip, urls: [txt]) == .archiveFormat,
+              FileTypeDetector.drawerMode(for: .pinImage, urls: [png]) == nil else {
             return false
         }
 

@@ -37,10 +37,96 @@ enum ImageOutputFormat: String, CaseIterable, Identifiable {
     }
 }
 
+enum ImageFormatTarget: String, CaseIterable, Identifiable {
+    case jpeg = "jpg"
+    case png = "png"
+    case webp = "webp"
+    case heic = "heic"
+    case pdf = "pdf"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .jpeg: return "JPG"
+        case .png: return "PNG"
+        case .webp: return "WebP"
+        case .heic: return "HEIC"
+        case .pdf: return "PDF"
+        }
+    }
+
+    var imageOutputFormat: ImageOutputFormat? {
+        switch self {
+        case .jpeg: return .jpeg
+        case .png: return .png
+        case .webp: return .webp
+        case .heic: return .heic
+        case .pdf: return nil
+        }
+    }
+
+    func matchesExtension(_ ext: String) -> Bool {
+        let lower = ext.lowercased()
+        switch self {
+        case .jpeg: return lower == "jpg" || lower == "jpeg"
+        case .png: return lower == "png"
+        case .webp: return lower == "webp"
+        case .heic: return lower == "heic" || lower == "heif"
+        case .pdf: return false
+        }
+    }
+}
+
+enum ImageCompressPreset: String, CaseIterable, Identifiable {
+    case light
+    case balanced
+    case extreme
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .light: return "轻度 85%"
+        case .balanced: return "均衡 70%"
+        case .extreme: return "极限 50%"
+        }
+    }
+
+    var quality: Double {
+        switch self {
+        case .light: return 0.85
+        case .balanced: return 0.70
+        case .extreme: return 0.50
+        }
+    }
+}
+
+enum ImageMaxWidthPreset: Int, CaseIterable, Identifiable {
+    case original = 0
+    case w1920 = 1920
+    case w1280 = 1280
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "原尺寸"
+        case .w1920: return "1920px"
+        case .w1280: return "1280px"
+        }
+    }
+
+    var pixels: Int? {
+        self == .original ? nil : rawValue
+    }
+}
+
 struct ImageConvertOptions {
     var format: ImageOutputFormat = .jpeg
     var quality: Double = 0.82
     var maxWidth: Int? = nil
+    var stripMetadata: Bool = false
 }
 
 enum ImageProcessor {
@@ -62,6 +148,53 @@ enum ImageProcessor {
         return outputs
     }
 
+    nonisolated static func compressImages(
+        urls: [URL],
+        preset: ImageCompressPreset,
+        maxWidth: ImageMaxWidthPreset,
+        stripEXIF: Bool
+    ) async throws -> [URL] {
+        var outputs: [URL] = []
+        for url in urls {
+            try Task.checkCancellation()
+            let ext = url.pathExtension.lowercased()
+            let targetFormat: ImageOutputFormat
+            switch ext {
+            case "heic", "heif":
+                targetFormat = .heic
+            case "webp":
+                targetFormat = (supportsNativeWebPEncode || MediaProcessor.resolveFFmpegPath() != nil) ? .webp : .jpeg
+            case "png":
+                // Lossless PNG ignores quality compression; use JPEG when opaque so size actually drops.
+                let hasAlpha = imageHasAlpha(at: url)
+                if hasAlpha {
+                    targetFormat = (supportsNativeWebPEncode || MediaProcessor.resolveFFmpegPath() != nil) ? .webp : .png
+                } else {
+                    targetFormat = .jpeg
+                }
+            default:
+                targetFormat = .jpeg
+            }
+            let opts = ImageConvertOptions(
+                format: targetFormat,
+                quality: preset.quality,
+                maxWidth: maxWidth.pixels,
+                stripMetadata: stripEXIF
+            )
+            let out = try await convertSingle(url: url, options: opts, suffixOverride: "_compressed")
+            outputs.append(out)
+        }
+        return outputs
+    }
+
+    nonisolated private static func imageHasAlpha(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return false
+        }
+        return (props[kCGImagePropertyHasAlpha] as? Bool) == true
+    }
+
     nonisolated static func convertSingleSync(url: URL, options: ImageConvertOptions, outputURL: URL? = nil) throws -> URL {
         guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
             throw FileProcessError.imageLoadFailed(url.lastPathComponent)
@@ -74,13 +207,17 @@ enum ImageProcessor {
             let suffix = options.maxWidth.map { "_w\($0)" } ?? "_converted"
             outURL = FileProcessorCache.uniqueURL(baseName: stem + suffix, ext: options.format.rawValue)
         }
-        try writeCGImage(cgImage, to: outURL, format: options.format, quality: options.quality)
+        try writeCGImage(cgImage, to: outURL, format: options.format, quality: options.quality, stripMetadata: options.stripMetadata)
         return outURL
     }
 
-    nonisolated private static func convertSingle(url: URL, options: ImageConvertOptions) async throws -> URL {
+    nonisolated private static func convertSingle(
+        url: URL,
+        options: ImageConvertOptions,
+        suffixOverride: String? = nil
+    ) async throws -> URL {
         let stem = url.deletingPathExtension().lastPathComponent
-        let suffix = options.maxWidth.map { "_w\($0)" } ?? "_converted"
+        let suffix = suffixOverride ?? options.maxWidth.map { "_w\($0)" } ?? "_converted"
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + suffix, ext: options.format.rawValue)
 
         if options.format == .webp && !supportsNativeWebPEncode {
@@ -93,7 +230,7 @@ enum ImageProcessor {
                 guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
                     throw FileProcessError.imageLoadFailed(url.lastPathComponent)
                 }
-                try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0)
+                try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0, stripMetadata: options.stripMetadata)
             }
             try await MediaProcessor.encodeWebP(from: tempPNG, to: outURL, quality: options.quality)
             return outURL

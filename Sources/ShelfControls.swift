@@ -7,10 +7,142 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-final class ActiveAlwaysHoverNSView: NSView {
-    var onHoverChange: ((Bool) -> Void)?
+@MainActor
+private protocol PointerHoverTarget: AnyObject {
+    var hoverTrackingView: NSView { get }
+    var isTrackedHovering: Bool { get }
+    func setTrackedHovering(_ hovering: Bool)
+}
+
+@MainActor
+private final class AlwaysHoverTracker {
+    static let shared = AlwaysHoverTracker()
+
+    private struct WeakTarget {
+        weak var value: (any PointerHoverTarget)?
+    }
+
+    private var targets: [WeakTarget] = []
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var isSyncing = false
+    private var syncScheduled = false
+
+    func register(_ target: any PointerHoverTarget) {
+        prune()
+        if !targets.contains(where: { $0.value === target }) {
+            targets.append(WeakTarget(value: target))
+        }
+        ensureMonitors()
+    }
+
+    func unregister(_ target: any PointerHoverTarget) {
+        targets.removeAll { $0.value == nil || $0.value === target }
+        if targets.isEmpty {
+            stopMonitors()
+        }
+    }
+
+    func scheduleSync() {
+        guard !syncScheduled else { return }
+        syncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.syncScheduled = false
+            self.syncNow()
+        }
+    }
+
+    func syncNow(at screenPoint: NSPoint = NSEvent.mouseLocation) {
+        if isSyncing {
+            scheduleSync()
+            return
+        }
+        prune()
+        guard !targets.isEmpty else {
+            stopMonitors()
+            return
+        }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        var toExit: [any PointerHoverTarget] = []
+        var toEnter: [any PointerHoverTarget] = []
+
+        for box in targets {
+            guard let target = box.value else { continue }
+            let inside = Self.isPointer(screenPoint, inside: target.hoverTrackingView)
+            if !inside && target.isTrackedHovering {
+                toExit.append(target)
+            } else if inside && !target.isTrackedHovering {
+                toEnter.append(target)
+            }
+        }
+
+        // Process exits before enters so adjacent button highlights & tooltips never race.
+        for target in toExit {
+            target.setTrackedHovering(false)
+        }
+        for target in toEnter {
+            target.setTrackedHovering(true)
+        }
+    }
+
+    static func isPointer(_ screenPoint: NSPoint, inside view: NSView) -> Bool {
+        guard let window = view.window,
+              window.isVisible,
+              window.alphaValue > 0.01,
+              !window.ignoresMouseEvents,
+              window.frame.contains(screenPoint),
+              !view.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        let winPoint = window.convertPoint(fromScreen: screenPoint)
+        let local = view.convert(winPoint, from: nil)
+        let visible = view.visibleRect
+        return !visible.isEmpty && view.bounds.contains(local) && visible.contains(local)
+    }
+
+    private func prune() {
+        targets.removeAll { $0.value == nil }
+    }
+
+    private func ensureMonitors() {
+        guard globalMonitor == nil && localMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncNow()
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.syncNow()
+            }
+            return event
+        }
+    }
+
+    private func stopMonitors() {
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            self.globalMonitor = nil
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+}
+
+@MainActor
+final class ActiveAlwaysHoverNSView: NSView, PointerHoverTarget {
+    var onHoverChange: ((NSView, Bool) -> Void)?
     private var trackingAreaRef: NSTrackingArea?
     private var isHovering = false
+
+    fileprivate var hoverTrackingView: NSView { self }
+    fileprivate var isTrackedHovering: Bool { isHovering }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -27,47 +159,53 @@ final class ActiveAlwaysHoverNSView: NSView {
         )
         addTrackingArea(area)
         trackingAreaRef = area
-
-        if let window {
-            let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            let inside = window.isVisible && bounds.contains(local)
-            if inside != isHovering {
-                setHovering(inside)
-            }
-        }
+        AlwaysHoverTracker.shared.scheduleSync()
     }
 
     override func mouseEntered(with event: NSEvent) {
-        setHovering(true)
+        AlwaysHoverTracker.shared.syncNow()
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if !isHovering {
-            setHovering(true)
-        }
+        AlwaysHoverTracker.shared.syncNow()
     }
 
     override func mouseExited(with event: NSEvent) {
-        setHovering(false)
+        AlwaysHoverTracker.shared.syncNow()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil && isHovering {
-            setHovering(false)
+        if newWindow == nil {
+            AlwaysHoverTracker.shared.unregister(self)
+            if isHovering {
+                isHovering = false
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isHovering else { return }
+                    self.onHoverChange?(self, false)
+                }
+            }
         }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    private func setHovering(_ next: Bool) {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            AlwaysHoverTracker.shared.register(self)
+            AlwaysHoverTracker.shared.scheduleSync()
+        }
+    }
+
+    fileprivate func setTrackedHovering(_ next: Bool) {
         guard isHovering != next else { return }
         isHovering = next
-        onHoverChange?(next)
+        onHoverChange?(self, next)
     }
 }
 
 private struct ActiveAlwaysHoverRepresentable: NSViewRepresentable {
     let onView: ((NSView) -> Void)?
-    let onHover: (Bool) -> Void
+    let onHover: (NSView, Bool) -> Void
 
     func makeNSView(context: Context) -> ActiveAlwaysHoverNSView {
         let view = ActiveAlwaysHoverNSView()
@@ -96,7 +234,9 @@ private struct AlwaysHoverModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                ActiveAlwaysHoverRepresentable(onView: nil, onHover: onHover)
+                ActiveAlwaysHoverRepresentable(onView: nil, onHover: { _, hovering in
+                    onHover(hovering)
+                })
             }
     }
 }
@@ -115,12 +255,11 @@ private struct NotchTooltipModifier: ViewModifier {
                             anchorView = view
                         }
                     },
-                    onHover: { hovering in
-                        guard let anchorView else { return }
+                    onHover: { view, hovering in
                         if hovering {
-                            ShelfTooltipPanel.shared.scheduleShow(text, anchorView: anchorView, preferAbove: preferAbove, delay: 0.16)
+                            ShelfTooltipPanel.shared.scheduleShow(text, anchorView: view, preferAbove: preferAbove, delay: 0.16)
                         } else {
-                            ShelfTooltipPanel.shared.hide(for: anchorView)
+                            ShelfTooltipPanel.shared.hide(for: view)
                         }
                     }
                 )
@@ -153,6 +292,7 @@ final class ShelfTooltipPanel {
     private let label: NSTextField
     private var showWork: DispatchWorkItem?
     private weak var currentAnchor: NSView?
+    private var lastVisibleUptime: TimeInterval = 0
 
     private init() {
         label = NSTextField(labelWithString: "")
@@ -215,14 +355,24 @@ final class ShelfTooltipPanel {
             return
         }
         showWork?.cancel()
+        let recentlyVisible = panel.isVisible || (ProcessInfo.processInfo.systemUptime - lastVisibleUptime) < 0.30
+        if panel.isVisible, currentAnchor !== anchorView {
+            lastVisibleUptime = ProcessInfo.processInfo.systemUptime
+            panel.orderOut(nil)
+        }
         currentAnchor = anchorView
+        let effectiveDelay = recentlyVisible ? min(delay, 0.08) : delay
         let work = DispatchWorkItem { [weak self, weak anchorView] in
             guard let self, let anchorView, let win = anchorView.window, win.isVisible,
-                  self.currentAnchor === anchorView else { return }
+                  self.currentAnchor === anchorView,
+                  AlwaysHoverTracker.isPointer(NSEvent.mouseLocation, inside: anchorView) else {
+                self?.hide(for: anchorView)
+                return
+            }
             self.present(trimmed, relativeTo: anchorView, preferAbove: preferAbove)
         }
         showWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: work)
     }
 
     func hide(for anchorView: NSView? = nil) {
@@ -233,12 +383,17 @@ final class ShelfTooltipPanel {
         showWork = nil
         currentAnchor = nil
         if panel.isVisible {
+            lastVisibleUptime = ProcessInfo.processInfo.systemUptime
             panel.orderOut(nil)
         }
     }
 
     private func present(_ text: String, relativeTo view: NSView, preferAbove: Bool) {
-        guard let window = view.window else { return }
+        guard let window = view.window,
+              AlwaysHoverTracker.isPointer(NSEvent.mouseLocation, inside: view) else {
+            hide(for: view)
+            return
+        }
         label.stringValue = text
         label.sizeToFit()
         let padX: CGFloat = 10
@@ -285,441 +440,11 @@ final class ShelfTooltipPanel {
     }
 }
 
-enum ShelfButtonStyle: Equatable {
-    case frostedAction
-    case headerTab(selected: Bool)
-    case headerGhost
-    case headerDestructive
-}
-
 @MainActor
-final class ShelfPillButton: NSView {
-    override var isFlipped: Bool { true }
-
-    var style: ShelfButtonStyle {
-        didSet { updateAppearance() }
-    }
-    var title: String {
-        didSet {
-            label.stringValue = title
-            setAccessibilityLabel(title.isEmpty ? hint : title)
-            needsLayout = true
-        }
-    }
-    var symbol: String? {
-        didSet {
-            updateIcon()
-            needsLayout = true
-        }
-    }
-    var hint: String {
-        didSet {
-            toolTip = nil
-            if title.isEmpty { setAccessibilityLabel(hint) }
-        }
-    }
-    var tooltipAbove = false
-    var isEnabled = true {
-        didSet {
-            updateAppearance()
-            window?.invalidateCursorRects(for: self)
-        }
-    }
-    var actionHandler: (() -> Void)?
-    var buttonTag = 0
-
-    private let bgLayer = CALayer()
-    private let iconView = NSImageView()
-    private let label = NSTextField(labelWithString: "")
-    private var hovering = false
-    private var pressed = false
-
-    init(
-        title: String = "",
-        symbol: String? = nil,
-        style: ShelfButtonStyle,
-        hint: String = "",
-        tooltipAbove: Bool = false,
-        tag: Int = 0,
-        action: (() -> Void)? = nil
-    ) {
-        self.title = title
-        self.symbol = symbol
-        self.style = style
-        self.hint = hint
-        self.tooltipAbove = tooltipAbove
-        self.buttonTag = tag
-        self.actionHandler = action
-
-        super.init(frame: .zero)
-        appearance = NSAppearance(named: .darkAqua)
-        wantsLayer = true
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = false
-
-        bgLayer.cornerCurve = .continuous
-        layer?.addSublayer(bgLayer)
-        addSubview(iconView)
-        addSubview(label)
-
-        iconView.imageScaling = .scaleProportionallyDown
-
-        label.stringValue = title
-        label.alignment = .center
-        label.usesSingleLineMode = true
-        label.maximumNumberOfLines = 1
-        label.lineBreakMode = .byClipping
-
-        if case .frostedAction = style {
-            let glyphShadow = NSShadow()
-            glyphShadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
-            glyphShadow.shadowBlurRadius = 1.5
-            glyphShadow.shadowOffset = NSSize(width: 0, height: -0.5)
-            label.shadow = glyphShadow
-            iconView.shadow = glyphShadow
-        }
-
-        updateIcon()
-        updateAppearance()
-
-        addTrackingArea(NSTrackingArea(
-            rect: .zero,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited],
-            owner: self,
-            userInfo: nil
-        ))
-
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(title.isEmpty ? hint : title)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    private func updateIcon() {
-        guard let symbol, !symbol.isEmpty else {
-            iconView.image = nil
-            iconView.isHidden = true
-            return
-        }
-        let pointSize: CGFloat
-        let weight: NSFont.Weight
-        switch style {
-        case .frostedAction:
-            pointSize = 10.5
-            weight = .medium
-        case .headerTab:
-            pointSize = 10.5
-            weight = .semibold
-        case .headerGhost, .headerDestructive:
-            pointSize = 11.5
-            weight = .medium
-        }
-        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title.isEmpty ? hint : title)?
-            .withSymbolConfiguration(.init(pointSize: pointSize, weight: weight))
-        iconView.isHidden = iconView.image == nil
-    }
-
-    private func measuredLabelSize(font: NSFont) -> NSSize {
-        label.font = font
-        label.stringValue = title
-        if let cell = label.cell {
-            return cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100))
-        }
-        return label.intrinsicContentSize
-    }
-
-    func fittingWidth(maxWidth: CGFloat = 180) -> CGFloat {
-        let hasIcon = iconView.image != nil
-        let hasTitle = !title.isEmpty
-        let padX: CGFloat
-        let iconW: CGFloat
-        let gap: CGFloat
-        switch style {
-        case .frostedAction:
-            padX = hasTitle ? 12 : 9
-            iconW = hasIcon ? 14 : 0
-            gap = (hasIcon && hasTitle) ? 5 : 0
-        case .headerTab:
-            padX = 10
-            iconW = hasIcon ? 13 : 0
-            gap = (hasIcon && hasTitle) ? 4.5 : 0
-        case .headerGhost, .headerDestructive:
-            padX = hasTitle ? 9 : 7
-            iconW = hasIcon ? 14 : 0
-            gap = (hasIcon && hasTitle) ? 4 : 0
-        }
-        var textW: CGFloat = 0
-        if hasTitle {
-            let font: NSFont
-            switch style {
-            case .frostedAction: font = .systemFont(ofSize: 12, weight: .semibold)
-            case .headerTab(let selected): font = .systemFont(ofSize: 12, weight: selected ? .semibold : .medium)
-            case .headerGhost, .headerDestructive: font = .systemFont(ofSize: 12, weight: .medium)
-            }
-            textW = ceil(measuredLabelSize(font: font).width) + 2
-        }
-        return min(maxWidth, max(28, ceil(padX * 2 + iconW + gap + textW)))
-    }
-
-    override func layout() {
-        super.layout()
-        let radius = bounds.height / 2
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        bgLayer.frame = bounds
-        bgLayer.cornerRadius = radius
-        CATransaction.commit()
-
-        let hasIcon = iconView.image != nil
-        let hasTitle = !title.isEmpty
-        let iconW: CGFloat = hasIcon ? (style == .frostedAction ? 14 : 13) : 0
-        let iconH: CGFloat = hasIcon ? 14 : 0
-        let gap: CGFloat = (hasIcon && hasTitle) ? (style == .frostedAction ? 5 : 4.5) : 0
-
-        if hasTitle {
-            let font = label.font ?? .systemFont(ofSize: 12, weight: .medium)
-            let natural = measuredLabelSize(font: font)
-            let textW = min(max(0, bounds.width - 4 - iconW - gap), ceil(natural.width) + 2)
-            let textH = ceil(natural.height)
-            let contentW = iconW + gap + textW
-            let startX = ((bounds.width - contentW) / 2).rounded()
-            if hasIcon {
-                iconView.frame = NSRect(x: startX, y: ((bounds.height - iconH) / 2).rounded(), width: iconW, height: iconH)
-            }
-            label.isHidden = false
-            label.frame = NSRect(
-                x: startX + iconW + gap,
-                y: ((bounds.height - textH) / 2).rounded() - 0.5,
-                width: textW,
-                height: textH
-            )
-        } else {
-            label.isHidden = true
-            if hasIcon {
-                iconView.frame = NSRect(
-                    x: ((bounds.width - iconW) / 2).rounded(),
-                    y: ((bounds.height - iconH) / 2).rounded(),
-                    width: iconW,
-                    height: iconH
-                )
-            }
-        }
-    }
-
-    private func updateAppearance(animated: Bool = false) {
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let bg: NSColor
-        let border: NSColor
-        let borderWidth: CGFloat
-        let fg: NSColor
-        let font: NSFont
-
-        switch style {
-        case .frostedAction:
-            font = .systemFont(ofSize: 12, weight: .semibold)
-            if opaque {
-                borderWidth = hovering || pressed ? 0.9 : 0.75
-                if !isEnabled {
-                    bg = NSColor(calibratedWhite: 0.16, alpha: 1)
-                    border = NSColor.white.withAlphaComponent(0.14)
-                    fg = NSColor.white.withAlphaComponent(0.42)
-                } else if pressed {
-                    bg = NSColor(calibratedWhite: 0.34, alpha: 1)
-                    border = NSColor.white.withAlphaComponent(0.60)
-                    fg = .white
-                } else if hovering {
-                    bg = NSColor(calibratedWhite: 0.27, alpha: 1)
-                    border = NSColor.white.withAlphaComponent(0.50)
-                    fg = .white
-                } else {
-                    bg = NSColor(calibratedWhite: 0.20, alpha: 1)
-                    border = NSColor.white.withAlphaComponent(0.30)
-                    fg = NSColor.white.withAlphaComponent(0.98)
-                }
-            } else if !isEnabled {
-                bg = NSColor.white.withAlphaComponent(0.06)
-                border = NSColor.white.withAlphaComponent(0.12)
-                borderWidth = 0.75
-                fg = NSColor.white.withAlphaComponent(0.42)
-            } else if pressed {
-                bg = NSColor.white.withAlphaComponent(0.34)
-                border = NSColor.white.withAlphaComponent(0.60)
-                borderWidth = 0.9
-                fg = .white
-            } else if hovering {
-                bg = NSColor.white.withAlphaComponent(0.26)
-                border = NSColor.white.withAlphaComponent(0.50)
-                borderWidth = 0.9
-                fg = .white
-            } else {
-                bg = NSColor.white.withAlphaComponent(0.14)
-                border = NSColor.white.withAlphaComponent(0.28)
-                borderWidth = 0.75
-                fg = NSColor.white.withAlphaComponent(0.98)
-            }
-
-        case .headerTab(let selected):
-            font = .systemFont(ofSize: 12, weight: selected ? .semibold : .medium)
-            if selected {
-                if opaque {
-                    bg = NSColor(calibratedWhite: pressed ? 0.34 : (hovering ? 0.29 : 0.24), alpha: 1)
-                } else {
-                    bg = NSColor.white.withAlphaComponent(pressed ? 0.36 : (hovering ? 0.30 : 0.24))
-                }
-                border = NSColor.white.withAlphaComponent(pressed ? 0.62 : (hovering ? 0.56 : 0.42))
-                borderWidth = (pressed || hovering) ? 0.9 : 0.75
-                fg = .white
-            } else {
-                if opaque {
-                    bg = NSColor(calibratedWhite: pressed ? 0.26 : (hovering ? 0.21 : 0.13), alpha: 1)
-                } else {
-                    bg = NSColor.white.withAlphaComponent(pressed ? 0.26 : (hovering ? 0.20 : 0.09))
-                }
-                border = NSColor.white.withAlphaComponent(pressed ? 0.46 : (hovering ? 0.38 : 0.18))
-                borderWidth = (pressed || hovering) ? 0.85 : 0.75
-                fg = NSColor.white.withAlphaComponent((pressed || hovering) ? 1.0 : 0.86)
-            }
-
-        case .headerGhost:
-            font = .systemFont(ofSize: 12, weight: .medium)
-            if !isEnabled {
-                bg = NSColor.white.withAlphaComponent(0.04)
-                border = NSColor.white.withAlphaComponent(0.08)
-                borderWidth = 0.5
-                fg = NSColor.white.withAlphaComponent(0.32)
-            } else if pressed {
-                bg = opaque ? NSColor(calibratedWhite: 0.32, alpha: 1) : NSColor.white.withAlphaComponent(0.32)
-                border = NSColor.white.withAlphaComponent(0.52)
-                borderWidth = 0.9
-                fg = .white
-            } else if hovering {
-                bg = opaque ? NSColor(calibratedWhite: 0.24, alpha: 1) : NSColor.white.withAlphaComponent(0.23)
-                border = NSColor.white.withAlphaComponent(0.42)
-                borderWidth = 0.85
-                fg = .white
-            } else {
-                bg = opaque ? NSColor(calibratedWhite: 0.14, alpha: 1) : NSColor.white.withAlphaComponent(0.10)
-                border = NSColor.white.withAlphaComponent(0.20)
-                borderWidth = 0.75
-                fg = NSColor.white.withAlphaComponent(0.90)
-            }
-
-        case .headerDestructive:
-            font = .systemFont(ofSize: 12, weight: .medium)
-            if !isEnabled {
-                bg = NSColor.white.withAlphaComponent(0.04)
-                border = NSColor.white.withAlphaComponent(0.08)
-                borderWidth = 0.5
-                fg = NSColor.white.withAlphaComponent(0.32)
-            } else if pressed {
-                bg = NSColor.systemRed.withAlphaComponent(0.52)
-                border = NSColor.systemRed.withAlphaComponent(0.85)
-                borderWidth = 0.9
-                fg = .white
-            } else if hovering {
-                bg = NSColor.systemRed.withAlphaComponent(0.36)
-                border = NSColor.systemRed.withAlphaComponent(0.78)
-                borderWidth = 0.85
-                fg = .white
-            } else {
-                bg = opaque ? NSColor(calibratedWhite: 0.14, alpha: 1) : NSColor.white.withAlphaComponent(0.10)
-                border = NSColor.white.withAlphaComponent(0.20)
-                borderWidth = 0.75
-                fg = NSColor.white.withAlphaComponent(0.92)
-            }
-        }
-
-        CATransaction.begin()
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            CATransaction.setAnimationDuration(0.12)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        } else {
-            CATransaction.setDisableActions(true)
-        }
-        bgLayer.backgroundColor = bg.cgColor
-        bgLayer.borderColor = border.cgColor
-        bgLayer.borderWidth = borderWidth
-        CATransaction.commit()
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let scale: CGFloat = (pressed && isEnabled) ? 0.97 : 1.0
-        if let layer {
-            layer.sublayerTransform = scale == 1.0
-                ? CATransform3DIdentity
-                : CATransform3DMakeTranslation(bounds.midX * (1 - scale), bounds.midY * (1 - scale), 0)
-            if scale != 1.0 {
-                layer.sublayerTransform = CATransform3DScale(layer.sublayerTransform, scale, scale, 1)
-            }
-        }
-        CATransaction.commit()
-
-        label.font = font
-        label.textColor = fg
-        iconView.contentTintColor = fg
-    }
-
-    override func resetCursorRects() {
-        if isEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        hovering = true
-        updateAppearance(animated: true)
-        if !hint.isEmpty {
-            ShelfTooltipPanel.shared.scheduleShow(hint, anchorView: self, preferAbove: tooltipAbove)
-        }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovering = false
-        pressed = false
-        updateAppearance(animated: true)
-        ShelfTooltipPanel.shared.hide()
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        pressed = true
-        updateAppearance()
-        ShelfTooltipPanel.shared.hide()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = pressed
-        pressed = false
-        updateAppearance()
-        guard wasPressed, isEnabled else { return }
-        let loc = convert(event.locationInWindow, from: nil)
-        if bounds.contains(loc) {
-            actionHandler?()
-        }
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            hovering = false
-            pressed = false
-            ShelfTooltipPanel.shared.hide()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard isEnabled else { return false }
-        actionHandler?()
-        return true
-    }
-}
-
-@MainActor
-final class CircularCloseButton: NSView {
-    static let diameter: CGFloat = 18
+final class CircularCloseButton: NSView, PointerHoverTarget {
+    static let diameter: CGFloat = 20
+    fileprivate var hoverTrackingView: NSView { self }
+    fileprivate var isTrackedHovering: Bool { hovering }
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -736,32 +461,49 @@ final class CircularCloseButton: NSView {
     }
     var actionHandler: (() -> Void)?
 
+    private let glassView: NSGlassEffectView?
     private let bgLayer = CALayer()
     private let iconView = NSImageView()
     private var hovering = false
     private var parentHovering = false
+    private var parentSelected = false
     private var pressed = false
 
-    init(hint: String = "", tooltipAbove: Bool = false, idleAlpha: CGFloat = 0.72, action: (() -> Void)? = nil) {
+    init(hint: String = "", tooltipAbove: Bool = false, idleAlpha: CGFloat = 0.55, action: (() -> Void)? = nil) {
         self.hint = hint
         self.tooltipAbove = tooltipAbove
         self.idleAlpha = idleAlpha
         self.actionHandler = action
 
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = Self.diameter / 2
+            self.glassView = glass
+        } else {
+            self.glassView = nil
+        }
+
         super.init(frame: NSRect(x: 0, y: 0, width: Self.diameter, height: Self.diameter))
+        appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.42
-        layer?.shadowRadius = 2.0
-        layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+        layer?.shadowOpacity = 0.38
+        layer?.shadowRadius = 3.5
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
 
-        bgLayer.borderWidth = 1
+        if let glassView {
+            glassView.frame = bounds
+            addSubview(glassView)
+        }
+
+        bgLayer.borderWidth = 0.75
         layer?.addSublayer(bgLayer)
 
         iconView.imageScaling = .scaleProportionallyDown
         iconView.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: hint.isEmpty ? "关闭" : hint)?
-            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .bold))
+            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
         addSubview(iconView)
 
         addTrackingArea(NSTrackingArea(
@@ -781,18 +523,28 @@ final class CircularCloseButton: NSView {
 
     func setParentHovering(_ hovering: Bool) {
         parentHovering = hovering
-        updateAppearance()
+        updateAppearance(animated: true)
+    }
+
+    func setParentSelected(_ selected: Bool) {
+        parentSelected = selected
+        updateAppearance(animated: true)
     }
 
     override func layout() {
         super.layout()
+        let radius = min(bounds.width, bounds.height) / 2
+        if let glassView {
+            glassView.frame = bounds
+            glassView.cornerRadius = radius
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         bgLayer.frame = bounds
-        bgLayer.cornerRadius = min(bounds.width, bounds.height) / 2
+        bgLayer.cornerRadius = radius
         CATransaction.commit()
 
-        let size = max(8, min(bounds.width, bounds.height) * 0.56)
+        let size: CGFloat = 10
         iconView.frame = NSRect(
             x: ((bounds.width - size) / 2).rounded(),
             y: ((bounds.height - size) / 2).rounded(),
@@ -801,21 +553,28 @@ final class CircularCloseButton: NSView {
         )
     }
 
-    private func updateAppearance() {
+    private func updateAppearance(animated: Bool = false) {
         let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let bg: NSColor
         if pressed {
-            bg = NSColor(calibratedWhite: 0.02, alpha: 1.0)
+            bg = NSColor.systemRed
         } else if hovering {
-            bg = NSColor(calibratedWhite: 0.06, alpha: opaque ? 1.0 : 0.94)
+            bg = NSColor.systemRed.withAlphaComponent(0.86)
         } else {
-            bg = NSColor(calibratedWhite: 0.10, alpha: opaque ? 1.0 : 0.78)
+            bg = NSColor(calibratedWhite: 0.12, alpha: opaque ? 1.0 : 0.88)
         }
-        let border = NSColor.white.withAlphaComponent((hovering || pressed) ? 0.78 : 0.38)
+        let border = NSColor.white.withAlphaComponent((hovering || pressed) ? 0.65 : 0.36)
         let fg = (hovering || pressed) ? NSColor.white : NSColor.white.withAlphaComponent(0.94)
+        let targetAlpha: CGFloat = (hovering || parentHovering || parentSelected || pressed) ? 1.0 : idleAlpha
 
+        let applyAnimations = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        if applyAnimations {
+            CATransaction.setAnimationDuration(0.12)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
         bgLayer.backgroundColor = bg.cgColor
         bgLayer.borderColor = border.cgColor
         let scale: CGFloat = pressed ? 0.92 : 1.0
@@ -831,7 +590,15 @@ final class CircularCloseButton: NSView {
         CATransaction.commit()
 
         iconView.contentTintColor = fg
-        alphaValue = (hovering || parentHovering || pressed) ? 1.0 : idleAlpha
+        if applyAnimations {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                animator().alphaValue = targetAlpha
+            }
+        } else {
+            alphaValue = targetAlpha
+        }
     }
 
     override func resetCursorRects() {
@@ -840,25 +607,32 @@ final class CircularCloseButton: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func mouseEntered(with event: NSEvent) {
-        hovering = true
-        updateAppearance()
-        if !hint.isEmpty {
-            ShelfTooltipPanel.shared.scheduleShow(hint, anchorView: self, preferAbove: tooltipAbove)
+    fileprivate func setTrackedHovering(_ next: Bool) {
+        guard hovering != next else { return }
+        hovering = next
+        if !next { pressed = false }
+        updateAppearance(animated: true)
+        if next {
+            if !hint.isEmpty {
+                ShelfTooltipPanel.shared.scheduleShow(hint, anchorView: self, preferAbove: tooltipAbove)
+            }
+        } else {
+            ShelfTooltipPanel.shared.hide(for: self)
         }
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        AlwaysHoverTracker.shared.syncNow()
+    }
+
     override func mouseExited(with event: NSEvent) {
-        hovering = false
-        pressed = false
-        updateAppearance()
-        ShelfTooltipPanel.shared.hide()
+        AlwaysHoverTracker.shared.syncNow()
     }
 
     override func mouseDown(with event: NSEvent) {
         pressed = true
         updateAppearance()
-        ShelfTooltipPanel.shared.hide()
+        ShelfTooltipPanel.shared.hide(for: self)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -874,11 +648,19 @@ final class CircularCloseButton: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
+            AlwaysHoverTracker.shared.unregister(self)
             hovering = false
             pressed = false
-            ShelfTooltipPanel.shared.hide()
+            ShelfTooltipPanel.shared.hide(for: self)
         }
         super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            AlwaysHoverTracker.shared.register(self)
+        }
     }
 
     override func accessibilityPerformPress() -> Bool {

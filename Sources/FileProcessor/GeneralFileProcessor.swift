@@ -14,20 +14,59 @@ struct BatchRenameOptions {
     var zeroPadDigits: Int = 2
 }
 
+enum ArchiveFormat: String, CaseIterable, Identifiable {
+    case zip
+    case sevenZip
+    case tarGz
+    case tarXz
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .zip: return "ZIP"
+        case .sevenZip: return "7Z"
+        case .tarGz: return "TAR.GZ"
+        case .tarXz: return "TAR.XZ"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .zip: return "zip"
+        case .sevenZip: return "7z"
+        case .tarGz: return "tar.gz"
+        case .tarXz: return "tar.xz"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .zip: return "打包为干净的 ZIP（通用兼容）"
+        case .sevenZip: return "打包为 7Z（高压缩率）"
+        case .tarGz: return "打包为 TAR.GZ（macOS / Linux 常用）"
+        case .tarXz: return "打包为 TAR.XZ（极高压缩率）"
+        }
+    }
+}
+
 enum GeneralFileProcessor {
     nonisolated static func cleanZip(urls: [URL]) async throws -> URL {
+        try await createArchive(urls: urls, format: .zip)
+    }
+
+    nonisolated static func createArchive(urls: [URL], format: ArchiveFormat) async throws -> URL {
         guard !urls.isEmpty else {
             throw FileProcessError.unsupportedInput("没有可打包的文件。")
         }
         let archiveName = urls.count == 1
             ? urls[0].deletingPathExtension().lastPathComponent
             : "打包文件_\(urls.count)项"
-        let outURL = FileProcessorCache.uniqueURL(baseName: archiveName, ext: "zip")
+        let outURL = FileProcessorCache.uniqueURL(baseName: archiveName, ext: format.fileExtension)
 
-        // Stage symlinks/copies in a clean temp folder if files come from different directories
         let fm = FileManager.default
         let stagingDir = FileProcessorCache.processedDirectory
-            .appendingPathComponent(".zip_stage_\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(".archive_stage_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
@@ -50,7 +89,50 @@ enum GeneralFileProcessor {
             entryNames.append(name)
         }
 
-        final class ZipProcessBox: @unchecked Sendable {
+        let executablePath: String
+        let arguments: [String]
+        let extraEnv: [String: String]
+
+        switch format {
+        case .zip:
+            executablePath = "/usr/bin/zip"
+            let safeEntries = entryNames.map { "./\($0)" }
+            arguments = ["-r", "-X", "-q", outURL.path] + safeEntries + [
+                "-x", "*.DS_Store", "*/.DS_Store", "__MACOSX/*", "*/__MACOSX/*"
+            ]
+            extraEnv = [:]
+        case .sevenZip:
+            if let sevenZipBin = ["/opt/homebrew/bin/7zz", "/opt/homebrew/bin/7z", "/usr/local/bin/7zz", "/usr/local/bin/7z"]
+                .first(where: { fm.isExecutableFile(atPath: $0) }) {
+                executablePath = sevenZipBin
+                arguments = ["a", "-t7z", "-xr!.DS_Store", "-xr!__MACOSX", outURL.path] + entryNames
+                extraEnv = [:]
+            } else {
+                executablePath = "/usr/bin/tar"
+                arguments = [
+                    "--format", "7zip",
+                    "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
+                    "-cf", outURL.path
+                ] + entryNames
+                extraEnv = ["COPYFILE_DISABLE": "1"]
+            }
+        case .tarGz:
+            executablePath = "/usr/bin/tar"
+            arguments = [
+                "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
+                "-czf", outURL.path
+            ] + entryNames
+            extraEnv = ["COPYFILE_DISABLE": "1"]
+        case .tarXz:
+            executablePath = "/usr/bin/tar"
+            arguments = [
+                "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
+                "-cJf", outURL.path
+            ] + entryNames
+            extraEnv = ["COPYFILE_DISABLE": "1"]
+        }
+
+        final class ArchiveProcessBox: @unchecked Sendable {
             let lock = NSLock()
             var process: Process?
             var cancelled = false
@@ -81,8 +163,8 @@ enum GeneralFileProcessor {
             }
         }
 
-        let box = ZipProcessBox()
-        let safeEntries = entryNames.map { "./\($0)" }
+        let box = ArchiveProcessBox()
+        let formatLabel = format.displayName
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if box.isCancelled() || Task.isCancelled {
@@ -92,11 +174,14 @@ enum GeneralFileProcessor {
                     return
                 }
                 let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                process.executableURL = URL(fileURLWithPath: executablePath)
                 process.currentDirectoryURL = stagingDir
-                process.arguments = ["-r", "-X", "-q", outURL.path] + safeEntries + [
-                    "-x", "*.DS_Store", "*/.DS_Store", "__MACOSX/*", "*/__MACOSX/*"
-                ]
+                process.arguments = arguments
+                if !extraEnv.isEmpty {
+                    var env = ProcessInfo.processInfo.environment
+                    for (k, v) in extraEnv { env[k] = v }
+                    process.environment = env
+                }
                 let errPipe = Pipe()
                 process.standardError = errPipe
                 process.standardOutput = FileHandle.nullDevice
@@ -116,7 +201,7 @@ enum GeneralFileProcessor {
                         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                         let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         continuation.resume(throwing: FileProcessError.processFailed(
-                            msg.isEmpty ? "ZIP 打包失败（退出码 \(proc.terminationStatus)）" : "ZIP 打包失败：\(msg)"
+                            msg.isEmpty ? "\(formatLabel) 打包失败（退出码 \(proc.terminationStatus)）" : "\(formatLabel) 打包失败：\(msg)"
                         ))
                     }
                 }
@@ -127,7 +212,7 @@ enum GeneralFileProcessor {
                     }
                 } catch {
                     if box.tryResume() {
-                        continuation.resume(throwing: FileProcessError.processFailed("无法启动 zip：\(error.localizedDescription)"))
+                        continuation.resume(throwing: FileProcessError.processFailed("无法启动压缩工具：\(error.localizedDescription)"))
                     }
                 }
             }

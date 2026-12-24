@@ -215,18 +215,21 @@ struct HotkeyRecorderButton: View {
             } label: {
                 Text(recording ? "请按下快捷键…" : spec.displayString)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .frame(minWidth: 96)
+                    .frame(minWidth: 84)
             }
             .buttonStyle(.bordered)
             .tint(recording ? .accentColor : nil)
             if spec != defaultSpec {
-                Button("恢复默认") {
+                Button {
                     stopRecording()
                     spec = defaultSpec
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11))
-                .foregroundStyle(Color.detailLabel)
+                .buttonStyle(.bordered)
+                .help("恢复默认快捷键（\(defaultSpec.displayString)）")
+                .accessibilityLabel("恢复默认快捷键")
             }
         }
         .onDisappear { stopRecording() }

@@ -4,13 +4,13 @@ import Combine
 import ServiceManagement
 
 enum Pane: Int, CaseIterable, Identifiable {
-    case home, scroll, shelf, keys, pin, clipboard
+    case home, scroll, shelf, keys, pin, clipboard, aiQuota
     var id: Int { rawValue }
-    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史"][rawValue] }
-    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill"][rawValue] }
-    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple][rawValue] }
-    static var modules: [Pane] { [.shelf, .pin, .clipboard, .scroll, .keys] }
-    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled"][rawValue] }
+    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度"][rawValue] }
+    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent"][rawValue] }
+    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint][rawValue] }
+    static var modules: [Pane] { [.shelf, .pin, .clipboard, .aiQuota, .scroll, .keys] }
+    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled"][rawValue] }
 }
 
 @MainActor
@@ -20,6 +20,7 @@ final class IsletModel: ObservableObject {
     let shelf = ShelfController()
     let screenPin = ScreenPinManager()
     let clipboard = ClipboardManager()
+    let aiQuota = AIQuotaManager()
     let updates = ToolkitUpdates()
     var busyForUpdate: Bool {
         shelf.count > 0 || shelf.processor.isBusy || screenPin.isCapturing || LANShareServer.shared.isActive || keys.busyForUpdate
@@ -63,12 +64,12 @@ final class IsletModel: ObservableObject {
     init() {
         defaults.register(defaults: ["mouse.natural": false, "pad.natural": true,
             Pane.scroll.pref: true, Pane.shelf.pref: true, Pane.keys.pref: true,
-            Pane.pin.pref: true, Pane.clipboard.pref: true])
+            Pane.pin.pref: true, Pane.clipboard.pref: true, Pane.aiQuota.pref: true])
         mouseNatural = defaults.bool(forKey: "mouse.natural")
         padNatural = defaults.bool(forKey: "pad.natural")
         modules = Set(Pane.modules.filter { self.defaults.bool(forKey: $0.pref) })
         for publisher in [scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
-                          screenPin.objectWillChange, clipboard.objectWillChange, updates.objectWillChange] {
+                          screenPin.objectWillChange, clipboard.objectWillChange, aiQuota.objectWillChange, updates.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
         wireModules()
@@ -77,6 +78,10 @@ final class IsletModel: ObservableObject {
     }
     private func wireModules() {
         shelf.clipboardManager = clipboard
+        shelf.aiQuotaManager = aiQuota
+        shelf.onOpenAIQuotaSettings = { [weak self] in
+            self?.aiQuota.onOpenSettings?()
+        }
         shelf.onRequestScreenshot = { [weak self] in
             self?.screenPin.startInteractiveCapture()
         }
@@ -90,14 +95,10 @@ final class IsletModel: ObservableObject {
             self?.shelf.addFiles(urls, showShelf: true)
         }
         clipboard.onToggleNotchClipboard = { [weak self] in
-            guard let self, self.modules.contains(.shelf) else { return false }
-            self.shelf.toggleClipboardTab()
-            return true
+            self?.shelf.toggleClipboardTab()
         }
         clipboard.onShowNotchClipboard = { [weak self] in
-            guard let self, self.modules.contains(.shelf) else { return false }
-            self.shelf.showClipboardTab()
-            return true
+            self?.shelf.showClipboardTab()
         }
         clipboard.onHideNotchClipboard = { [weak self] in
             self?.shelf.hideClipboardTab()
@@ -108,7 +109,9 @@ final class IsletModel: ObservableObject {
     }
     private func syncShelfModuleFlags() {
         shelf.setModuleFlags(
+            filesEnabled: modules.contains(.shelf),
             clipboardEnabled: modules.contains(.clipboard),
+            aiQuotaEnabled: modules.contains(.aiQuota),
             screenPinEnabled: modules.contains(.pin),
             screenPinHotkey: screenPin.hotkey.displayString,
             clipboardHotkey: clipboard.hotkey.displayString
@@ -136,6 +139,7 @@ final class IsletModel: ObservableObject {
         shelf.stop()
         screenPin.stop()
         clipboard.stop()
+        aiQuota.stop()
         GlobalHotkeyCenter.shared.unregisterAll()
         keys.stop()
         scroll.stop()
@@ -167,13 +171,20 @@ final class IsletModel: ObservableObject {
         switch item {
         case .scroll: scroll.configure(enabled: enabled, mouseNatural: mouseNatural, trackpadNatural: padNatural)
         case .keys: keys.setEnabled(enabled && !legacy)
-        case .shelf: shelf.setEnabled(enabled)
+        case .shelf:
+            syncShelfModuleFlags()
+            shelf.setEnabled(modules.contains(.shelf) || modules.contains(.clipboard) || modules.contains(.aiQuota))
         case .pin:
             screenPin.setEnabled(enabled)
             syncShelfModuleFlags()
         case .clipboard:
             clipboard.setEnabled(enabled)
             syncShelfModuleFlags()
+            shelf.setEnabled(modules.contains(.shelf) || modules.contains(.clipboard) || modules.contains(.aiQuota))
+        case .aiQuota:
+            aiQuota.setEnabled(enabled)
+            syncShelfModuleFlags()
+            shelf.setEnabled(modules.contains(.shelf) || modules.contains(.clipboard) || modules.contains(.aiQuota))
         case .home: break
         }
     }
@@ -199,6 +210,7 @@ final class IsletModel: ObservableObject {
         case .shelf: return true
         case .pin: return screenPin.hotkeyRegistered
         case .clipboard: return clipboard.hotkeyRegistered
+        case .aiQuota: return true
         default: return false
         }
     }
@@ -227,6 +239,8 @@ final class IsletModel: ObservableObject {
             }
             if short { return clipboard.items.isEmpty ? "已开启" : "\(clipboard.items.count) 条记录" }
             return "快捷键 \(clipboard.hotkey.displayString) 呼出，已记录 \(clipboard.items.count) 条"
+        case .aiQuota:
+            return aiQuota.statusSummary
         case .home: return ""
         }
     }
@@ -273,6 +287,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         if !testing { migratePreferences() }
         model = IsletModel()
         model.previewAction = { [weak self] in self?.model.shelf.preview() }
+        model.aiQuota.onOpenSettings = { [weak self] in self?.open(.aiQuota) }
         model.editRule = { [weak self] rule in
             guard let self, let window = self.settings else { return }
             KeyRulesView.presentEditor(for: rule, engine: self.model.keys, in: window)
@@ -313,14 +328,23 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         item.menu = menu
     }
     private static func toolboxTemplate() -> NSImage {
-        // The menu bar and app use the same single, monochrome silhouette.
+        // Case.svg glyph occupies ~66%x60% of its 1024x1024 viewBox, so zoom/crop to fill ~16.5x15pt cleanly.
         guard let url = Bundle.main.url(forResource: "Case", withExtension: "svg"),
-              let icon = NSImage(contentsOf: url) else {
-            return NSImage(systemSymbolName:"briefcase.fill", accessibilityDescription:"Mac 工具集") ?? NSImage()
+              let source = NSImage(contentsOf: url) else {
+            return NSImage(systemSymbolName: "briefcase.fill", accessibilityDescription: "Mac 工具集") ?? NSImage()
         }
-        icon.size = NSSize(width:24, height:24)
-        icon.isTemplate = true
-        return icon
+        let targetSize = NSSize(width: 19, height: 18)
+        let cropped = NSImage(size: targetSize, flipped: false) { _ in
+            source.draw(
+                in: NSRect(x: -3.0, y: -3.2, width: 25.0, height: 25.0),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+            return true
+        }
+        cropped.isTemplate = true
+        return cropped
     }
     private static var menuBadgeCache: [String: NSImage] = [:]
 
@@ -416,17 +440,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
     }
 
     private static func menuSectionHeader(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem()
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 264, height: 22))
-        container.autoresizingMask = [.width]
-        let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        label.textColor = NSColor.labelColor.withAlphaComponent(0.68)
-        label.frame = NSRect(x: 14, y: 3, width: 236, height: 15)
-        label.autoresizingMask = [.width]
-        container.addSubview(label)
-        item.view = container
-        return item
+        NSMenuItem.sectionHeader(title: title)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -469,6 +483,14 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         clipItem.subtitle = clipEnabled
             ? "共 \(model.clipboard.items.count) 条记录 · \(model.clipboard.hotkey.displayString)"
             : "未启用 · 点击前往设置"
+
+        let quotaEnabled = model.modules.contains(.aiQuota)
+        let quotaItem = menu.addItem(withTitle: "AI 额度", action: #selector(openSection(_:)), keyEquivalent: "")
+        quotaItem.target = self
+        quotaItem.tag = Pane.aiQuota.rawValue
+        quotaItem.image = ToolkitIcons.menuBadgeImage(for: .aiQuota)
+        markIconVisible(quotaItem)
+        quotaItem.subtitle = quotaEnabled ? model.aiQuota.statusSummary : "未启用 · 点击前往设置"
 
         // Section 2: Quick access to background helper panes.
         menu.addItem(.separator())
@@ -547,7 +569,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             let host = NSHostingController(rootView: SettingsRoot(m: model))
             host.sizingOptions = []
             host.safeAreaRegions = []
-            let window = NSWindow(contentRect: NSRect(x:0, y:0, width:740, height:630),
+            let window = NSWindow(contentRect: NSRect(x:0, y:0, width:740, height:670),
                 styleMask:[.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
                 backing: .buffered, defer:false)
             window.title = ""
@@ -559,15 +581,15 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             window.isMovableByWindowBackground = false
             window.isReleasedWhenClosed = false
             window.contentViewController = host
-            window.setContentSize(NSSize(width:740, height:630))
+            window.setContentSize(NSSize(width:740, height:670))
             window.minSize = NSSize(width:724,height:495)
             window.center()
             if !testing {
                 window.setFrameAutosaveName("IsletSettings")
                 if window.frame.size == NSSize(width:740,height:625) {
                     var frame = window.frame
-                    frame.origin.y -= 5
-                    frame.size.height = 630
+                    frame.origin.y -= 45
+                    frame.size.height = 670
                     window.setFrame(frame,display:false)
                 }
             }
@@ -657,7 +679,8 @@ struct IsletMain {
                 ("shelf", ShelfController.selfTest()),
                 ("fileProcessor", FileProcessorCoordinator.selfTest()),
                 ("screenPin", ScreenPinManager.selfTest()),
-                ("clipboard", ClipboardManager.selfTest())
+                ("clipboard", ClipboardManager.selfTest()),
+                ("aiQuota", AIQuotaManager.selfTest())
             ]
             checks.forEach { print($0.0, $0.1 ? "PASS" : "FAILED") }
             exit(checks.allSatisfy { $0.1 } ? 0 : 1)

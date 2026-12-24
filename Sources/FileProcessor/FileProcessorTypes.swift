@@ -21,7 +21,7 @@ enum FileProcessError: LocalizedError {
         case .requiresMacOS14: return "一键抠图需要 macOS 14.0 或更高版本。"
         case .visionFailed(let msg): return "抠图失败：\(msg)"
         case .pdfFailed(let msg): return "PDF 处理失败：\(msg)"
-        case .ffmpegNotFound: return "未检测到 ffmpeg。可在「设置 → 刘海暂存」中指定路径，或通过 Homebrew 安装：brew install ffmpeg"
+        case .ffmpegNotFound: return "未检测到 ffmpeg。可在「设置 → 暂存盘」中指定路径，或通过 Homebrew 安装：brew install ffmpeg"
         case .processFailed(let msg): return msg
         case .networkUnavailable(let msg): return msg
         }
@@ -38,82 +38,78 @@ enum FileProcessCategory: Equatable {
     case general
 }
 
+enum NotchDrawerMode: Equatable {
+    case imageFormat
+    case imageCompress
+    case videoFormat
+    case videoCompress
+    case audioFormat
+    case archiveFormat
+    case aiQuota
+
+    var height: CGFloat {
+        switch self {
+        case .imageFormat, .videoFormat, .audioFormat, .archiveFormat: return 48
+        case .imageCompress: return 82
+        case .videoCompress: return 50
+        case .aiQuota: return 94
+        }
+    }
+
+    var action: FileProcessAction? {
+        switch self {
+        case .imageFormat, .videoFormat, .audioFormat: return .convertFormat
+        case .imageCompress, .videoCompress: return .compressSize
+        case .archiveFormat: return .cleanZip
+        case .aiQuota: return nil
+        }
+    }
+}
+
 enum FileProcessAction: String, CaseIterable, Identifiable {
-    case convertCompress
-    case stripEXIF
-    case removeBackground
-    case pinImage
-    case imagesToPDF
-    case stitchVertical
-    case mergePDF
-    case splitPDFToImages
-    case compressVideo
-    case videoToGIF
-    case extractAudio
-    case muteVideo
+    case convertFormat
+    case compressSize
     case cleanZip
-    case batchRename
-    case lanQRShare
+    case pinImage
+    case splitPDFToImages
+    case mergePDF
+    case removeBackground
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .convertCompress: return "转换压缩"
-        case .stripEXIF: return "抹除EXIF"
-        case .removeBackground: return "一键抠图"
+        case .convertFormat: return "转换格式"
+        case .compressSize: return "压缩大小"
+        case .cleanZip: return "打包压缩"
         case .pinImage: return "悬浮贴图"
-        case .imagesToPDF: return "合并PDF"
-        case .stitchVertical: return "拼长图"
-        case .mergePDF: return "合并PDF"
-        case .splitPDFToImages: return "拆分为图"
-        case .compressVideo: return "压缩视频"
-        case .videoToGIF: return "转 GIF"
-        case .extractAudio: return "提取音频"
-        case .muteVideo: return "去除声音"
-        case .cleanZip: return "干净ZIP"
-        case .batchRename: return "批量重命名"
-        case .lanQRShare: return "扫码传手机"
+        case .splitPDFToImages: return "转为图片"
+        case .mergePDF: return "合并 PDF"
+        case .removeBackground: return "一键抠图"
         }
     }
 
     var symbol: String {
         switch self {
-        case .convertCompress: return "slider.horizontal.3"
-        case .stripEXIF: return "eye.slash"
-        case .removeBackground: return "person.crop.rectangle"
-        case .pinImage: return "pin.fill"
-        case .imagesToPDF: return "doc.richtext"
-        case .stitchVertical: return "rectangle.split.1x2"
-        case .mergePDF: return "doc.on.doc"
-        case .splitPDFToImages: return "photo.stack"
-        case .compressVideo: return "film"
-        case .videoToGIF: return "sparkles.rectangle.stack"
-        case .extractAudio: return "waveform"
-        case .muteVideo: return "speaker.slash"
+        case .convertFormat: return "arrow.triangle.2.circlepath"
+        case .compressSize: return "arrow.down.right.and.arrow.up.left"
         case .cleanZip: return "archivebox"
-        case .batchRename: return "pencil.line"
-        case .lanQRShare: return "qrcode"
+        case .pinImage: return "pip.enter"
+        case .splitPDFToImages: return "photo.stack"
+        case .mergePDF: return "doc.on.doc"
+        case .removeBackground: return "person.crop.rectangle"
         }
     }
 
     var hint: String {
         switch self {
-        case .convertCompress: return "转换图片格式、调节质量或限制最大宽度"
-        case .stripEXIF: return "清除拍摄位置、设备等隐私元数据"
-        case .removeBackground: return "本地 AI 自动抠出主体并导出透明 PNG"
+        case .convertFormat: return "展开格式选项，一键转换目标格式"
+        case .compressSize: return "展开压缩选项，减小文件体积"
+        case .cleanZip: return "展开压缩包格式，支持 ZIP / 7Z / TAR.GZ / TAR.XZ"
         case .pinImage: return "将图片置顶悬浮在所有桌面与全屏上方"
-        case .imagesToPDF: return "按顺序将所选图片合并为一份 PDF"
-        case .stitchVertical: return "将多张图片纵向拼接成长图"
-        case .mergePDF: return "按顺序合并多份 PDF 文档"
         case .splitPDFToImages: return "将 PDF 每一页导出为高清 PNG 图片"
-        case .compressVideo: return "使用硬件加速压缩视频体积"
-        case .videoToGIF: return "将视频转换为高清循环 GIF 动图"
-        case .extractAudio: return "提取视频或音频轨道为 MP3 / WAV"
-        case .muteVideo: return "无损移除视频音轨"
-        case .cleanZip: return "打包为不含 .DS_Store 与 __MACOSX 的干净 ZIP"
-        case .batchRename: return "批量添加前缀、后缀、替换文字或序号重排"
-        case .lanQRShare: return "生成局域网二维码，手机扫码直接下载"
+        case .mergePDF: return "按顺序合并多份 PDF 文档"
+        case .removeBackground: return "本地 AI 自动抠出主体并导出透明 PNG"
         }
     }
 }
@@ -207,22 +203,40 @@ enum FileTypeDetector {
         guard !urls.isEmpty else { return [] }
         switch category(for: urls) {
         case .singleImage:
-            return [.convertCompress, .removeBackground, .pinImage, .stripEXIF, .lanQRShare]
+            return [.convertFormat, .compressSize, .pinImage, .cleanZip]
         case .multiImage:
-            return [.imagesToPDF, .stitchVertical, .convertCompress, .stripEXIF, .cleanZip, .batchRename, .lanQRShare]
+            return [.convertFormat, .compressSize, .cleanZip]
         case .singlePDF:
-            return [.splitPDFToImages, .cleanZip, .lanQRShare]
+            return [.splitPDFToImages, .cleanZip]
         case .multiPDF:
-            return [.mergePDF, .cleanZip, .batchRename, .lanQRShare]
+            return [.mergePDF, .cleanZip]
         case .video:
-            return [.compressVideo, .videoToGIF, .extractAudio, .muteVideo, .lanQRShare]
+            return [.convertFormat, .compressSize, .cleanZip]
         case .audio:
-            return [.extractAudio, .cleanZip, .lanQRShare]
+            return [.convertFormat, .cleanZip]
         case .general:
-            if urls.count > 1 {
-                return [.cleanZip, .batchRename, .lanQRShare]
-            }
-            return [.cleanZip, .lanQRShare]
+            return [.cleanZip]
+        }
+    }
+
+    static func drawerMode(for action: FileProcessAction, urls: [URL]) -> NotchDrawerMode? {
+        guard !urls.isEmpty else { return nil }
+        if action == .cleanZip {
+            return .archiveFormat
+        }
+        switch (action, category(for: urls)) {
+        case (.convertFormat, .singleImage), (.convertFormat, .multiImage):
+            return .imageFormat
+        case (.compressSize, .singleImage), (.compressSize, .multiImage):
+            return .imageCompress
+        case (.convertFormat, .video):
+            return .videoFormat
+        case (.compressSize, .video):
+            return .videoCompress
+        case (.convertFormat, .audio):
+            return .audioFormat
+        default:
+            return nil
         }
     }
 }

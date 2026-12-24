@@ -122,6 +122,7 @@ enum ToolkitIcons {
         case .clipboard: return (0xBE58F8, 0x8C2EDB)
         case .scroll:    return (0x2C8FFF, 0x0066E6)
         case .keys:      return (0x6D6AF8, 0x4942DC)
+        case .aiQuota:   return (0x22C58B, 0x0D9468)
         }
     }
 
@@ -143,6 +144,7 @@ enum ToolkitIcons {
         case .clipboard: drawClipboard(in: cg)
         case .scroll:    drawAppleMouse(in: cg)
         case .keys:      drawKeyboard(in: cg)
+        case .aiQuota:   drawQuotaGauge(in: cg)
         }
     }
 
@@ -432,6 +434,40 @@ enum ToolkitIcons {
         }
 
         cg.restoreGState()
+    }
+
+    // Minimalist rounded progress gauge matching macOS 27 squircle glyph weight.
+    private static func drawQuotaGauge(in cg: CGContext) {
+        let cx: CGFloat = 50, cy: CGFloat = 54
+        let radius: CGFloat = 24.5
+        let startA = CGFloat.pi * 0.80
+        let endA = CGFloat.pi * 0.20
+
+        cg.saveGState()
+        cg.setLineWidth(7.2)
+        cg.setLineCap(.round)
+        cg.setAlpha(0.36)
+        cg.addArc(center: CGPoint(x: cx, y: cy), radius: radius, startAngle: startA, endAngle: endA, clockwise: false)
+        cg.strokePath()
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.setLineWidth(7.2)
+        cg.setLineCap(.round)
+        let valueEnd = CGFloat.pi * 1.62
+        cg.addArc(center: CGPoint(x: cx, y: cy), radius: radius, startAngle: startA, endAngle: valueEnd, clockwise: false)
+        cg.strokePath()
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.setLineWidth(5.4)
+        cg.setLineCap(.round)
+        cg.move(to: CGPoint(x: cx, y: cy))
+        cg.addLine(to: CGPoint(x: cx + 10.5, y: cy - 11.5))
+        cg.strokePath()
+        cg.restoreGState()
+
+        cg.fillEllipse(in: CGRect(x: cx - 5.2, y: cy - 5.2, width: 10.4, height: 10.4))
     }
 }
 

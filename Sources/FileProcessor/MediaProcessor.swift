@@ -7,6 +7,48 @@ enum AudioOutputFormat: String, CaseIterable, Identifiable {
     var displayName: String { rawValue.uppercased() }
 }
 
+enum VideoFormatTarget: String, CaseIterable, Identifiable {
+    case mp4
+    case gif
+    case mp3
+    case wav
+
+    var id: String { rawValue }
+    var displayName: String { rawValue.uppercased() }
+}
+
+enum VideoCompressPreset: String, CaseIterable, Identifiable {
+    case standard
+    case compact720p
+    case tiny
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "标准"
+        case .compact720p: return "紧凑 720p"
+        case .tiny: return "极小"
+        }
+    }
+
+    var videoBitrate: String {
+        switch self {
+        case .standard: return "2500k"
+        case .compact720p: return "1400k"
+        case .tiny: return "800k"
+        }
+    }
+
+    var maxHeight: Int? {
+        switch self {
+        case .standard: return nil
+        case .compact720p: return 720
+        case .tiny: return 480
+        }
+    }
+}
+
 enum MediaProcessor {
     static let customFFmpegKey = "fileProcessor.ffmpegPath"
 
@@ -41,17 +83,45 @@ enum MediaProcessor {
 
     nonisolated static func compressVideo(
         url: URL,
+        preset: VideoCompressPreset = .standard,
+        mute: Bool = false,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_compressed", ext: "mp4")
+        var args = [
+            "-y", "-i", url.path,
+            "-c:v", "h264_videotoolbox",
+            "-b:v", preset.videoBitrate,
+            "-pix_fmt", "yuv420p"
+        ]
+        if let maxH = preset.maxHeight {
+            args += ["-vf", "scale=-2:'min(\(maxH),ih)'"]
+        }
+        if mute {
+            args += ["-an"]
+        } else {
+            args += ["-c:a", "aac", "-b:a", "128k"]
+        }
+        args += ["-movflags", "+faststart", outURL.path]
+        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+        return outURL
+    }
+
+    nonisolated static func convertToMP4(
+        url: URL,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        let ffmpeg = try requireFFmpeg()
+        let stem = url.deletingPathExtension().lastPathComponent
+        let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_converted", ext: "mp4")
         let args = [
             "-y", "-i", url.path,
             "-c:v", "h264_videotoolbox",
-            "-b:v", "2500k",
+            "-b:v", "4000k",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
+            "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart",
             outURL.path
         ]

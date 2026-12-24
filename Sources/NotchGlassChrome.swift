@@ -6,7 +6,13 @@ final class NotchChromeModel: ObservableObject {
     @Published var activeTab: ShelfTab = .files
     @Published var fileCount: Int = 0
     @Published var selectedCount: Int = 0
+    @Published var filesEnabled: Bool = true
     @Published var clipboardEnabled: Bool = true
+    @Published var aiQuotaEnabled: Bool = true
+    @Published var aiQuotaSnapshots: [AIQuotaSnapshot] = []
+    @Published var aiQuotaLowThreshold: Int = 15
+    @Published var aiQuotaLastUpdated: String = ""
+    @Published var aiQuotaRefreshing: Bool = false
     @Published var screenPinEnabled: Bool = true
     @Published var showClear: Bool = false
     @Published var clearHint: String = ""
@@ -14,6 +20,14 @@ final class NotchChromeModel: ObservableObject {
     @Published var clipboardHotkey: String = "⇧ ⌘ V"
     @Published var primaryActions: [FileProcessAction] = []
     @Published var overflowActions: [FileProcessAction] = []
+    @Published var activeDrawer: NotchDrawerMode? = nil
+    @Published var currentFileExtension: String = ""
+    @Published var ffmpegAvailable: Bool = true
+    @Published var imgCompressPreset: ImageCompressPreset = .balanced
+    @Published var imgCompressMaxWidth: ImageMaxWidthPreset = .original
+    @Published var imgCompressStripEXIF: Bool = true
+    @Published var videoCompressPreset: VideoCompressPreset = .standard
+    @Published var videoCompressMute: Bool = false
     @Published var statusMessage: String? = nil
     @Published var statusProgress: Double? = nil
     @Published var statusIsError: Bool = false
@@ -25,6 +39,16 @@ final class NotchChromeModel: ObservableObject {
     var onScreenshot: (() -> Void)?
     var onPerformAction: ((FileProcessAction) -> Void)?
     var onCopyResult: (() -> Void)?
+    var onConvertImageFormat: ((ImageFormatTarget) -> Void)?
+    var onCompressImages: ((ImageCompressPreset, ImageMaxWidthPreset, Bool) -> Void)?
+    var onConvertVideoFormat: ((VideoFormatTarget) -> Void)?
+    var onCompressVideo: ((VideoCompressPreset, Bool) -> Void)?
+    var onConvertAudioFormat: ((AudioOutputFormat) -> Void)?
+    var onCreateArchive: ((ArchiveFormat) -> Void)?
+    var onCloseDrawer: (() -> Void)?
+    var onToggleAIQuotaDrawer: (() -> Void)?
+    var onRefreshAIQuota: (() -> Void)?
+    var onOpenAIQuotaSettings: (() -> Void)?
 
     var filesTabTitle: String {
         if fileCount == 0 { return "暂存盘" }
@@ -48,7 +72,7 @@ struct NotchHeaderGlassView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
-            if model.clipboardEnabled {
+            if model.filesEnabled && model.clipboardEnabled {
                 GlassEffectContainer(spacing: 0) {
                     HStack(spacing: 8) {
                         NotchHeaderTabPill(
@@ -74,7 +98,7 @@ struct NotchHeaderGlassView: View {
                         .glassEffectID("tabClip", in: leftNS)
                     }
                 }
-            } else {
+            } else if model.filesEnabled {
                 HStack(spacing: 6) {
                     Text("文件暂存")
                         .font(.system(size: 13.5, weight: .semibold))
@@ -85,6 +109,17 @@ struct NotchHeaderGlassView: View {
                             .foregroundStyle(.white.opacity(0.86))
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Text("剪贴板历史")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(height: 26)
                 .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -114,7 +149,8 @@ struct NotchHeaderGlassView: View {
 
                     NotchHeaderIconPill(
                         symbol: "chevron.up",
-                        helpText: "收起面板（Esc）"
+                        helpText: "收起面板（Esc）",
+                        opticalOffset: CGSize(width: 0, height: -0.5)
                     ) {
                         model.onClose?()
                     }
@@ -135,6 +171,7 @@ private struct NotchHeaderTabPill: View {
     let selected: Bool
     let helpText: String
     let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -147,19 +184,45 @@ private struct NotchHeaderTabPill: View {
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(.white.opacity((selected || hovering) ? 1.0 : 0.84))
+            .foregroundStyle(.white.opacity(selected ? 1.0 : (hovering ? 0.98 : 0.76)))
             .padding(.horizontal, 10)
             .frame(height: 26)
-            .background(Color.white.opacity(hovering ? (selected ? 0.14 : 0.22) : 0), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? (selected ? 0.34 : 0.36) : 0), lineWidth: 0.75))
+            .background(Color.white.opacity(selected ? (hovering ? 0.28 : 0.20) : (hovering ? 0.18 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(selected ? (hovering ? 0.48 : 0.36) : (hovering ? 0.32 : 0)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glassEffect(
-            selected ? .regular.tint(.white.opacity(0.22)).interactive() : .regular.interactive(),
-            in: Capsule()
-        )
+        .frostedControlGlass(in: Capsule(), tint: selected ? .white.opacity(0.28) : nil)
         .notchTooltip(helpText, preferAbove: false)
+        .alwaysHover { hovering = $0 }
+        .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
+    }
+}
+
+struct NotchPageCircleButton: View {
+    let symbol: String
+    let enabled: Bool
+    let helpText: String
+    var opticalOffsetX: CGFloat = 0
+    let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(enabled ? (hovering ? 1.0 : 0.90) : 0.32))
+                .offset(x: opticalOffsetX)
+                .frame(width: 28, height: 28)
+                .background(Color.white.opacity(enabled && hovering ? 0.22 : 0), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(enabled && hovering ? 0.36 : 0), lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .frostedControlGlass(in: Circle())
+        .notchTooltip(helpText, preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
     }
@@ -168,7 +231,9 @@ private struct NotchHeaderTabPill: View {
 private struct NotchHeaderIconPill: View {
     let symbol: String
     let helpText: String
+    var opticalOffset: CGSize = .zero
     let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -176,13 +241,14 @@ private struct NotchHeaderIconPill: View {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.white.opacity(hovering ? 1.0 : 0.90))
-                .frame(width: 28, height: 26)
-                .background(Color.white.opacity(hovering ? 0.22 : 0), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
-                .contentShape(Capsule())
+                .offset(opticalOffset)
+                .frame(width: 26, height: 26)
+                .background(Color.white.opacity(hovering ? 0.22 : 0), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .frostedControlGlass(in: Circle())
         .notchTooltip(helpText, preferAbove: false)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -192,6 +258,7 @@ private struct NotchHeaderIconPill: View {
 private struct NotchHeaderClearPill: View {
     let helpText: String
     let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -200,15 +267,15 @@ private struct NotchHeaderClearPill: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(.white.opacity(hovering ? 1.0 : 0.94))
+                .foregroundStyle(hovering ? .white : Color(red: 1.0, green: 0.68, blue: 0.66))
                 .padding(.horizontal, 10)
                 .frame(height: 26)
-                .background(Color.red.opacity(hovering ? 0.38 : 0), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.red.opacity(hovering ? 0.50 : 0), lineWidth: 0.75))
+                .background(Color.red.opacity(hovering ? 0.48 : 0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.red.opacity(hovering ? 0.64 : 0.28), lineWidth: 0.75))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .frostedControlGlass(in: Capsule())
         .notchTooltip(helpText, preferAbove: false)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -219,47 +286,563 @@ struct NotchActionBarGlassView: View {
     @ObservedObject var model: NotchChromeModel
     @Namespace private var barNS
 
-    var body: some View {
-        GlassEffectContainer(spacing: 0) {
-            if let message = model.statusMessage {
-                NotchStatusGlassBar(
-                    message: message,
-                    progress: model.statusProgress,
-                    isError: model.statusIsError,
-                    canCopy: model.canCopyResult,
-                    onCopy: { model.onCopyResult?() }
-                )
-                .glassEffectID("statusBar", in: barNS)
-                .glassEffectTransition(.matchedGeometry)
-            } else if !model.primaryActions.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(model.primaryActions) { action in
-                        NotchGlassActionPill(action: action) {
-                            model.onPerformAction?(action)
-                        }
-                        .glassEffectID(action.id, in: barNS)
-                        .glassEffectTransition(.matchedGeometry)
-                    }
+    private var hasQuota: Bool {
+        model.aiQuotaEnabled && !model.aiQuotaSnapshots.isEmpty
+    }
 
-                    if !model.overflowActions.isEmpty {
-                        NotchOverflowMenuPill(actions: model.overflowActions) { action in
-                            model.onPerformAction?(action)
+    var body: some View {
+        VStack(spacing: 8) {
+            GlassEffectContainer(spacing: 0) {
+                if let message = model.statusMessage {
+                    NotchStatusGlassBar(
+                        message: message,
+                        progress: model.statusProgress,
+                        isError: model.statusIsError,
+                        canCopy: model.canCopyResult,
+                        onCopy: { model.onCopyResult?() }
+                    )
+                    .glassEffectID("statusBar", in: barNS)
+                    .glassEffectTransition(.matchedGeometry)
+                } else if !model.primaryActions.isEmpty || hasQuota {
+                    HStack(alignment: .center, spacing: 8) {
+                        if !model.primaryActions.isEmpty {
+                            HStack(spacing: 6) {
+                                ForEach(model.primaryActions) { action in
+                                    NotchGlassActionPill(
+                                        action: action,
+                                        isActive: model.activeDrawer?.action == action,
+                                        horizontalPadding: hasQuota ? 10 : 12
+                                    ) {
+                                        model.onPerformAction?(action)
+                                    }
+                                    .glassEffectID(action.id, in: barNS)
+                                    .glassEffectTransition(.matchedGeometry)
+                                }
+
+                                if !model.overflowActions.isEmpty {
+                                    NotchOverflowMenuPill(actions: model.overflowActions) { action in
+                                        model.onPerformAction?(action)
+                                    }
+                                    .glassEffectID("overflow", in: barNS)
+                                    .glassEffectTransition(.matchedGeometry)
+                                }
+                            }
                         }
-                        .glassEffectID("overflow", in: barNS)
-                        .glassEffectTransition(.matchedGeometry)
+
+                        if hasQuota {
+                            Spacer(minLength: 8)
+                            NotchInlineAIQuotaCapsule(
+                                snapshots: model.aiQuotaSnapshots,
+                                lowThreshold: model.aiQuotaLowThreshold,
+                                isActive: model.activeDrawer == .aiQuota
+                            ) {
+                                model.onToggleAIQuotaDrawer?()
+                            }
+                            .glassEffectID("aiQuotaInline", in: barNS)
+                            .glassEffectTransition(.matchedGeometry)
+                        }
                     }
                 }
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+
+            if model.statusMessage == nil, let drawer = model.activeDrawer {
+                VStack(spacing: 7) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.11))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 6)
+
+                    NotchInlineDrawerContent(model: model, drawer: drawer)
+                }
+                .transition(.opacity.combined(with: .offset(y: -5)))
+            }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 38)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
+    }
+}
+
+private struct NotchInlineDrawerContent: View {
+    @ObservedObject var model: NotchChromeModel
+    let drawer: NotchDrawerMode
+
+    var body: some View {
+        switch drawer {
+        case .imageFormat:
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 7) {
+                    ForEach(ImageFormatTarget.allCases) { target in
+                        let isCurrent = !model.currentFileExtension.isEmpty && target.matchesExtension(model.currentFileExtension)
+                        NotchDrawerOptionPill(
+                            title: target.displayName,
+                            selected: false,
+                            disabled: isCurrent,
+                            helpText: isCurrent ? "当前已是 \(target.displayName) 格式" : "转换为 \(target.displayName)"
+                        ) {
+                            model.onConvertImageFormat?(target)
+                        }
+                    }
+                }
+            }
+            .frame(height: 32)
+
+        case .imageCompress:
+            VStack(spacing: 7) {
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 6) {
+                        ForEach(ImageCompressPreset.allCases) { preset in
+                            NotchDrawerOptionPill(
+                                title: preset.title,
+                                selected: model.imgCompressPreset == preset,
+                                helpText: "设置压缩画质为 \(preset.title)"
+                            ) {
+                                model.imgCompressPreset = preset
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.14))
+                            .frame(width: 0.75, height: 14)
+                            .padding(.horizontal, 2)
+
+                        NotchDrawerTogglePill(
+                            title: "去 EXIF",
+                            isOn: model.imgCompressStripEXIF,
+                            helpText: "同步移除拍摄位置与设备元数据"
+                        ) {
+                            model.imgCompressStripEXIF.toggle()
+                        }
+                    }
+                }
+                .frame(height: 28)
+
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 6) {
+                        ForEach(ImageMaxWidthPreset.allCases) { widthPreset in
+                            NotchDrawerOptionPill(
+                                title: widthPreset.title,
+                                selected: model.imgCompressMaxWidth == widthPreset,
+                                helpText: widthPreset == .original ? "保持原始像素尺寸" : "限制最长宽不超过 \(widthPreset.title)"
+                            ) {
+                                model.imgCompressMaxWidth = widthPreset
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(width: 0.75, height: 14)
+                            .padding(.horizontal, 2)
+
+                        NotchDrawerPrimaryPill(title: "开始压缩") {
+                            model.onCompressImages?(
+                                model.imgCompressPreset,
+                                model.imgCompressMaxWidth,
+                                model.imgCompressStripEXIF
+                            )
+                        }
+                    }
+                }
+                .frame(height: 28)
+            }
+            .padding(.horizontal, 4)
+
+        case .videoFormat:
+            if !model.ffmpegAvailable {
+                NotchFFmpegMissingHint()
+            } else {
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 7) {
+                        ForEach(VideoFormatTarget.allCases) { target in
+                            NotchDrawerOptionPill(
+                                title: target.displayName,
+                                selected: false,
+                                helpText: target == .mp4 ? "转为 H.264 MP4" : (target == .gif ? "转为循环 GIF 动图" : "提取为 \(target.displayName) 音频")
+                            ) {
+                                model.onConvertVideoFormat?(target)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 32)
+            }
+
+        case .videoCompress:
+            if !model.ffmpegAvailable {
+                NotchFFmpegMissingHint()
+            } else {
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 6) {
+                        ForEach(VideoCompressPreset.allCases) { preset in
+                            NotchDrawerOptionPill(
+                                title: preset.title,
+                                selected: model.videoCompressPreset == preset,
+                                helpText: "硬件加速压缩（\(preset.title)）"
+                            ) {
+                                model.videoCompressPreset = preset
+                            }
+                        }
+
+                        NotchDrawerTogglePill(
+                            title: "静音",
+                            isOn: model.videoCompressMute,
+                            helpText: "压缩时移除视频音轨"
+                        ) {
+                            model.videoCompressMute.toggle()
+                        }
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(width: 0.75, height: 14)
+                            .padding(.horizontal, 2)
+
+                        NotchDrawerPrimaryPill(title: "开始压缩") {
+                            model.onCompressVideo?(model.videoCompressPreset, model.videoCompressMute)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+                .frame(height: 32)
+            }
+
+        case .audioFormat:
+            if !model.ffmpegAvailable {
+                NotchFFmpegMissingHint()
+            } else {
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 8) {
+                        ForEach(AudioOutputFormat.allCases) { format in
+                            let isCurrent = model.currentFileExtension == format.rawValue
+                            NotchDrawerOptionPill(
+                                title: format.displayName,
+                                selected: false,
+                                disabled: isCurrent,
+                                helpText: isCurrent ? "当前已是 \(format.displayName) 格式" : "转换为 \(format.displayName)"
+                            ) {
+                                model.onConvertAudioFormat?(format)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 32)
+            }
+
+        case .archiveFormat:
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 7) {
+                    ForEach(ArchiveFormat.allCases) { format in
+                        NotchDrawerOptionPill(
+                            title: format.displayName,
+                            selected: false,
+                            helpText: format.hint
+                        ) {
+                            model.onCreateArchive?(format)
+                        }
+                    }
+                }
+            }
+            .frame(height: 32)
+
+        case .aiQuota:
+            NotchAIQuotaDrawerView(model: model)
+        }
+    }
+}
+
+struct NotchAIQuotaDrawerView: View {
+    @ObservedObject var model: NotchChromeModel
+
+    var body: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 7) {
+                ForEach(model.aiQuotaSnapshots) { snap in
+                    NotchAIQuotaMiniCard(snap: snap, lowThreshold: model.aiQuotaLowThreshold)
+                }
+            }
+            HStack(alignment: .center, spacing: 8) {
+                Text(model.aiQuotaLastUpdated)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.90))
+                    .monospacedDigit()
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .frostedCardGlass(in: Capsule())
+                Spacer()
+                Button {
+                    model.onRefreshAIQuota?()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(model.aiQuotaRefreshing ? "刷新中…" : "刷新")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(model.aiQuotaRefreshing ? 0.52 : 0.92))
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.aiQuotaRefreshing)
+                .frostedControlGlass(in: Capsule())
+
+                Button {
+                    model.onOpenAIQuotaSettings?()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("设置")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .frostedControlGlass(in: Capsule())
+            }
+            .padding(.horizontal, 2)
+            .frame(height: 24)
+        }
+    }
+}
+
+struct NotchInlineAIQuotaCapsule: View {
+    let snapshots: [AIQuotaSnapshot]
+    let lowThreshold: Int
+    let isActive: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    private var tooltipSummary: String {
+        let lines = snapshots.map { "\($0.provider.displayName)：\($0.summaryLine)" }
+        return (lines + ["点击\(isActive ? "收起" : "展开")详情"]).joined(separator: "\n")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ForEach(snapshots) { snap in
+                    let f = snap.displayFraction ?? 0
+                    let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThreshold)
+                    HStack(spacing: 4) {
+                        AIProviderIconView(provider: snap.provider, size: 12, color: .white.opacity(0.94))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.20))
+                                Capsule()
+                                    .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
+                                    .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
+                            }
+                        }
+                        .frame(width: 18, height: 4)
+                    }
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(Color.white.opacity(hovering ? 0.18 : (isActive ? 0.14 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(isActive ? 0.44 : (hovering ? 0.34 : 0.14)), lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .frostedControlGlass(in: Capsule(), tint: isActive ? .white.opacity(0.22) : nil)
+        .notchTooltip(tooltipSummary, preferAbove: true)
+        .alwaysHover { hovering = $0 }
+        .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
+    }
+}
+
+private struct NotchAIQuotaMiniCard: View {
+    let snap: AIQuotaSnapshot
+    let lowThreshold: Int
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let f = snap.displayFraction
+        let pct = snap.displayPercent
+        let level = f.map { AIQuotaLevel.classify(fraction: $0, lowThresholdPercent: lowThreshold) } ?? .normal
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                AIProviderIconView(provider: snap.provider, size: 10.5, color: .white)
+                    .frame(width: 16, height: 16)
+                    .background(snap.provider.badgeColor.gradient, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(snap.provider == .codex ? 0.22 : 0), lineWidth: 0.5)
+                    )
+                Text(snap.provider.displayName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if let pct {
+                    Text("\(pct)%")
+                        .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            level == .low
+                                ? Color(red: 1.0, green: 0.34, blue: 0.30)
+                                : .white
+                        )
+                        .shadow(color: .black.opacity(level == .low ? 0.45 : 0.25), radius: 1.0, y: 0.5)
+                }
+            }
+            if let f {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.16))
+                        Capsule()
+                            .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
+                            .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
+                    }
+                }
+                .frame(height: 4)
+            }
+            Text(snap.primaryWindow?.formattedCountdown ?? snap.secondaryWindow?.formattedCountdown ?? snap.summaryLine)
+                .font(.system(size: 9.5))
+                .foregroundStyle(Color.white.opacity(0.72))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .frostedCardGlass(in: shape)
+    }
+}
+
+private struct NotchFFmpegMissingHint: View {
+    @ObservedObject private var glass = GlassAppearance.shared
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.orange)
+            Text("未检测到 ffmpeg，可运行 brew install ffmpeg 或在设置中指定路径")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.86))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .frostedControlGlass(in: Capsule(), tint: .orange.opacity(0.20), interactive: false)
+    }
+}
+
+private struct NotchDrawerOptionPill: View {
+    let title: String
+    let selected: Bool
+    var disabled: Bool = false
+    let helpText: String
+    let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white.opacity(disabled ? 0.48 : ((selected || hovering) ? 1.0 : 0.84)))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(
+                    Color.white.opacity(disabled ? 0 : (hovering ? (selected ? 0.16 : 0.20) : (selected ? 0.10 : 0))),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        Color.white.opacity(disabled ? 0 : (selected ? 0.42 : (hovering ? 0.34 : 0))),
+                        lineWidth: 0.75
+                    )
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .frostedControlGlass(in: Capsule(), tint: selected ? .white.opacity(0.22) : nil)
+        .notchTooltip(helpText, preferAbove: true)
+        .alwaysHover { hovering = $0 }
+        .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
+    }
+}
+
+private struct NotchDrawerTogglePill: View {
+    let title: String
+    let isOn: Bool
+    let helpText: String
+    let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isOn ? Color.white : Color.white.opacity(0.62))
+                Text(title)
+                    .font(.system(size: 11.5, weight: isOn ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(.white.opacity((isOn || hovering) ? 1.0 : 0.78))
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(Color.white.opacity(hovering ? 0.20 : (isOn ? 0.08 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(isOn ? 0.36 : (hovering ? 0.30 : 0)), lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .frostedControlGlass(in: Capsule(), tint: isOn ? .white.opacity(0.18) : nil)
+        .notchTooltip(helpText, preferAbove: true)
+        .alwaysHover { hovering = $0 }
+        .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
+    }
+}
+
+private struct NotchDrawerPrimaryPill: View {
+    let title: String
+    let action: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(Color.accentColor.opacity(hovering ? 0.92 : 0.80), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? 0.52 : 0.34), lineWidth: 0.75))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .frostedControlGlass(in: Capsule(), tint: Color.accentColor.opacity(0.65))
+        .alwaysHover { hovering = $0 }
+        .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
     }
 }
 
 private struct NotchOverflowMenuPill: View {
     let actions: [FileProcessAction]
     let onPerform: (FileProcessAction) -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -284,7 +867,7 @@ private struct NotchOverflowMenuPill: View {
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .frostedControlGlass(in: Capsule())
         .notchTooltip("更多操作", preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -293,28 +876,31 @@ private struct NotchOverflowMenuPill: View {
 
 private struct NotchGlassActionPill: View {
     let action: FileProcessAction
+    var isActive: Bool = false
+    var horizontalPadding: CGFloat = 12
     let onTap: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4.5) {
                 Image(systemName: action.symbol)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                 Text(action.title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.white)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, horizontalPadding)
             .frame(height: 30)
-            .background(Color.white.opacity(hovering ? 0.22 : 0), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
+            .background(Color.white.opacity(hovering ? 0.22 : (isActive ? 0.14 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(isActive ? 0.44 : (hovering ? 0.36 : 0)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .frostedControlGlass(in: Capsule(), tint: isActive ? .white.opacity(0.24) : nil)
         .notchTooltip(action.hint, preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -327,6 +913,7 @@ private struct NotchStatusGlassBar: View {
     let isError: Bool
     let canCopy: Bool
     let onCopy: () -> Void
+    @ObservedObject private var glass = GlassAppearance.shared
     @State private var copyHovering = false
 
     var body: some View {
@@ -341,6 +928,11 @@ private struct NotchStatusGlassBar: View {
                 }
 
                 HStack(spacing: 8) {
+                    if isError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                    }
                     Text(message)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
@@ -374,10 +966,9 @@ private struct NotchStatusGlassBar: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: 30)
+        .background(isError ? Color.orange.opacity(0.26) : .clear, in: Capsule())
+        .overlay(Capsule().strokeBorder(isError ? Color.orange.opacity(0.55) : .clear, lineWidth: 0.75))
         .clipShape(Capsule())
-        .glassEffect(
-            isError ? .regular.tint(.orange.opacity(0.32)) : .regular,
-            in: Capsule()
-        )
+        .frostedControlGlass(in: Capsule(), tint: isError ? .orange.opacity(0.45) : nil, interactive: false)
     }
 }
