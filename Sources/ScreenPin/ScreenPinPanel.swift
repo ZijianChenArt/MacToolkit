@@ -153,7 +153,14 @@ final class PinWindow: NSPanel {
         self.pinnedImage = image
         self.sourceURL = sourceURL
 
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let screen: NSScreen?
+        if let origin {
+            screen = NSScreen.screens.first { $0.frame.insetBy(dx: -4, dy: -4).contains(origin) }
+                ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+                ?? NSScreen.main
+        } else {
+            screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        }
         let visFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let pixelSize = Self.bestPixelSize(of: image)
         let initialSize = Self.fittedSize(

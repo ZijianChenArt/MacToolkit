@@ -2,6 +2,55 @@ import AppKit
 import Combine
 import Foundation
 
+struct CaptureDragTracker {
+    private var armed: Bool
+    private var wasDown: Bool
+    private var activeStart: NSPoint?
+    private(set) var completedStart: NSPoint?
+    private(set) var completedEnd: NSPoint?
+    private(set) var didDrag = false
+    private(set) var lastKnownPoint: NSPoint
+
+    init(initialPoint: NSPoint, initiallyDown: Bool) {
+        self.lastKnownPoint = initialPoint
+        self.armed = !initiallyDown
+        self.wasDown = initiallyDown
+    }
+
+    mutating func sample(point: NSPoint, isDown: Bool) {
+        lastKnownPoint = point
+        if !armed {
+            if !isDown {
+                armed = true
+                wasDown = false
+            }
+            return
+        }
+        if isDown && !wasDown {
+            activeStart = point
+            completedStart = point
+            completedEnd = point
+            didDrag = false
+        } else if isDown && wasDown {
+            if activeStart == nil {
+                activeStart = point
+                completedStart = point
+            }
+            completedEnd = point
+            if let s = activeStart, hypot(point.x - s.x, point.y - s.y) >= 4 {
+                didDrag = true
+            }
+        } else if !isDown && wasDown {
+            completedEnd = point
+            if let s = activeStart, hypot(point.x - s.x, point.y - s.y) >= 4 {
+                didDrag = true
+            }
+            activeStart = nil
+        }
+        wasDown = isDown
+    }
+}
+
 @MainActor
 final class ScreenPinManager: ObservableObject {
     static let hotkeyID: UInt32 = 1001
@@ -100,33 +149,29 @@ final class ScreenPinManager: ObservableObject {
         )
         let holder = captureHolder
 
-        // Track drag start/end during interactive capture so the pinned window stays in place.
-        var dragStart: NSPoint?
-        var dragEnd: NSPoint = NSEvent.mouseLocation
-        var didDrag = false
+        // Track drag start/end during interactive capture via 120Hz HID button/location polling
+        // because WindowServer's `screencapture -i` overlay swallows global NSEvent mouse monitors.
+        let isLeftButtonDown: @MainActor @Sendable () -> Bool = {
+            ((NSEvent.pressedMouseButtons & 1) != 0) || CGEventSource.buttonState(.hidSystemState, button: .left)
+        }
+        var tracker = CaptureDragTracker(initialPoint: NSEvent.mouseLocation, initiallyDown: isLeftButtonDown())
+        let pollTimer = Timer(timeInterval: 0.008, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                tracker.sample(point: NSEvent.mouseLocation, isDown: isLeftButtonDown())
+            }
+        }
+        RunLoop.main.add(pollTimer, forMode: .common)
+
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         var monitors: [Any] = []
         let recordEvent: @MainActor (NSEvent) -> Void = { event in
-            let pt = NSEvent.mouseLocation
+            let down: Bool
             switch event.type {
-            case .leftMouseDown:
-                dragStart = pt
-                dragEnd = pt
-                didDrag = false
-            case .leftMouseDragged:
-                if dragStart == nil { dragStart = pt }
-                dragEnd = pt
-                if let s = dragStart, hypot(pt.x - s.x, pt.y - s.y) >= 4 {
-                    didDrag = true
-                }
-            case .leftMouseUp:
-                dragEnd = pt
-                if let s = dragStart, hypot(pt.x - s.x, pt.y - s.y) >= 4 {
-                    didDrag = true
-                }
-            default:
-                break
+            case .leftMouseDown, .leftMouseDragged: down = true
+            case .leftMouseUp: down = false
+            default: down = isLeftButtonDown()
             }
+            tracker.sample(point: NSEvent.mouseLocation, isDown: down)
         }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { event in
             MainActor.assumeIsolated { recordEvent(event) }
@@ -152,6 +197,8 @@ final class ScreenPinManager: ObservableObject {
                 return FileManager.default.fileExists(atPath: tempURL.path)
             }.value
 
+            tracker.sample(point: NSEvent.mouseLocation, isDown: isLeftButtonDown())
+            pollTimer.invalidate()
             for m in monitors { NSEvent.removeMonitor(m) }
             monitors.removeAll()
 
@@ -160,14 +207,17 @@ final class ScreenPinManager: ObservableObject {
             guard exists, let image = NSImage(contentsOf: tempURL) else { return }
 
             let pixelSize = PinWindow.bestPixelSize(of: image)
-            let refPoint = dragEnd
-            let targetScreen = NSScreen.screens.first { $0.frame.contains(refPoint) } ?? NSScreen.main
             let origin: NSPoint?
-            if let screen = targetScreen {
-                if didDrag, let start = dragStart {
+            if tracker.didDrag, let start = tracker.completedStart {
+                let end = tracker.completedEnd ?? tracker.lastKnownPoint
+                let mid = NSPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+                let targetScreen = NSScreen.screens.first { $0.frame.contains(mid) }
+                    ?? NSScreen.screens.first { $0.frame.insetBy(dx: -2, dy: -2).contains(end) }
+                    ?? NSScreen.main
+                if let screen = targetScreen {
                     origin = Self.computeInPlaceOrigin(
                         dragStart: start,
-                        dragEnd: dragEnd,
+                        dragEnd: end,
                         didDrag: true,
                         pixelSize: pixelSize,
                         screenScale: screen.backingScaleFactor,
@@ -175,15 +225,21 @@ final class ScreenPinManager: ObservableObject {
                         visibleFrame: screen.visibleFrame
                     )
                 } else {
+                    origin = nil
+                }
+            } else {
+                let clickPoint = tracker.completedEnd ?? tracker.lastKnownPoint
+                let targetScreen = NSScreen.screens.first { $0.frame.contains(clickPoint) } ?? NSScreen.main
+                if let screen = targetScreen {
                     let fitted = PinWindow.fittedSize(
                         forPixelSize: pixelSize,
                         screenScale: screen.backingScaleFactor,
                         visibleFrame: screen.visibleFrame
                     )
-                    origin = Self.windowCaptureOrigin(at: dragEnd, imageSize: fitted, screen: screen)
+                    origin = Self.windowCaptureOrigin(at: clickPoint, imageSize: fitted, screen: screen)
+                } else {
+                    origin = nil
                 }
-            } else {
-                origin = nil
             }
 
             let shouldPin = self.pinAfterCapture || (!self.copyToClipboardAfterCapture && !self.sendToShelfAfterCapture)
@@ -357,6 +413,37 @@ final class ScreenPinManager: ObservableObject {
                                        didDrag: true, pixelSize: capPx, screenScale: 2.0, screenFrame: screenRect, visibleFrame: screenRect)
         let expected = NSPoint(x: 100, y: 300)
         guard pDR == expected, pUR == expected, pDL == expected, pUL == expected else { return false }
+
+        // CaptureDragTracker ignores initial held button (from trigger click), tracks drag, and freezes on release
+        var tracker = CaptureDragTracker(initialPoint: NSPoint(x: 50, y: 50), initiallyDown: true)
+        tracker.sample(point: NSPoint(x: 60, y: 60), isDown: true) // ignored (still held)
+        guard !tracker.didDrag, tracker.completedStart == nil else { return false }
+        tracker.sample(point: NSPoint(x: 100, y: 100), isDown: false) // arms tracker
+        tracker.sample(point: NSPoint(x: 200, y: 700), isDown: true)  // drag start
+        tracker.sample(point: NSPoint(x: 350, y: 550), isDown: true)  // dragging
+        tracker.sample(point: NSPoint(x: 500, y: 400), isDown: false) // release
+        tracker.sample(point: NSPoint(x: 900, y: 900), isDown: false) // post-release drift must not move pin
+        guard tracker.didDrag,
+              tracker.completedStart == NSPoint(x: 200, y: 700),
+              tracker.completedEnd == NSPoint(x: 500, y: 400) else { return false }
+        let draggedOrigin = computeInPlaceOrigin(
+            dragStart: tracker.completedStart!,
+            dragEnd: tracker.completedEnd!,
+            didDrag: true,
+            pixelSize: NSSize(width: 600, height: 600),
+            screenScale: 2.0,
+            screenFrame: screenRect,
+            visibleFrame: screenRect
+        )
+        guard draggedOrigin == NSPoint(x: 200, y: 400) else { return false }
+
+        // Single-click window capture freezes click point with didDrag == false
+        var clickTracker = CaptureDragTracker(initialPoint: NSPoint(x: 10, y: 10), initiallyDown: false)
+        clickTracker.sample(point: NSPoint(x: 640, y: 420), isDown: true)
+        clickTracker.sample(point: NSPoint(x: 641, y: 420), isDown: false)
+        clickTracker.sample(point: NSPoint(x: 1200, y: 800), isDown: false)
+        guard !clickTracker.didDrag,
+              clickTracker.completedEnd == NSPoint(x: 641, y: 420) else { return false }
 
         return true
     }
