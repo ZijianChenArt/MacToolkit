@@ -102,11 +102,11 @@ struct NotchHeaderGlassView: View {
                 HStack(spacing: 6) {
                     Text("文件暂存")
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.primary)
                     if model.fileCount > 0 {
                         Text(model.compactCountText)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.86))
+                            .foregroundStyle(Color.primary.opacity(0.86))
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -114,10 +114,10 @@ struct NotchHeaderGlassView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(Color.primary.opacity(0.92))
                     Text("剪贴板历史")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.primary)
                 }
                 .frame(height: 26)
                 .fixedSize(horizontal: true, vertical: false)
@@ -125,10 +125,10 @@ struct NotchHeaderGlassView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "gauge.with.dots.needle.67percent")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(Color.primary.opacity(0.92))
                     Text("AI 额度")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.primary)
                 }
                 .frame(height: 26)
                 .fixedSize(horizontal: true, vertical: false)
@@ -172,7 +172,6 @@ struct NotchHeaderGlassView: View {
         .padding(.horizontal, horizontalPadding)
         .frame(maxWidth: .infinity)
         .frame(height: compact ? cameraHeight : 36)
-        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -194,11 +193,11 @@ private struct NotchHeaderTabPill: View {
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(.white.opacity(selected ? 1.0 : (hovering ? 0.98 : 0.76)))
+            .foregroundStyle(Color.primary.opacity(selected ? 1.0 : (hovering ? 0.98 : 0.76)))
             .padding(.horizontal, 10)
             .frame(height: 26)
-            .background(Color.white.opacity(selected ? (hovering ? 0.28 : 0.20) : (hovering ? 0.18 : 0)), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(selected ? (hovering ? 0.48 : 0.36) : (hovering ? 0.32 : 0)), lineWidth: 0.75))
+            .background(Color.primary.opacity(selected ? (hovering ? 0.28 : 0.20) : (hovering ? 0.18 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? (hovering ? 0.48 : 0.36) : (hovering ? 0.32 : 0)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -221,11 +220,11 @@ struct NotchPageCircleButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(enabled ? (hovering ? 1.0 : 0.90) : 0.32))
+                .foregroundStyle(Color.primary.opacity(enabled ? (hovering ? 1.0 : 0.90) : 0.32))
                 .offset(x: opticalOffsetX)
                 .frame(width: 28, height: 28)
-                .background(Color.white.opacity(enabled && hovering ? 0.22 : 0), in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(enabled && hovering ? 0.36 : 0), lineWidth: 0.75))
+                .background(Color.primary.opacity(enabled && hovering ? 0.22 : 0), in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(enabled && hovering ? 0.36 : 0), lineWidth: 0.75))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -248,11 +247,11 @@ private struct NotchHeaderIconPill: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.white.opacity(hovering ? 1.0 : 0.90))
+                .foregroundStyle(Color.primary.opacity(hovering ? 1.0 : 0.90))
                 .offset(opticalOffset)
                 .frame(width: 26, height: 26)
-                .background(Color.white.opacity(hovering ? 0.22 : 0), in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
+                .background(Color.primary.opacity(hovering ? 0.22 : 0), in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -264,6 +263,7 @@ private struct NotchHeaderIconPill: View {
 }
 
 private struct NotchHeaderClearPill: View {
+    @Environment(\.colorScheme) private var scheme
     let helpText: String
     let action: () -> Void
     @State private var hovering = false
@@ -274,7 +274,8 @@ private struct NotchHeaderClearPill: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(hovering ? .white : Color(red: 1.0, green: 0.68, blue: 0.66))
+                .foregroundStyle(scheme == .light ? Color(red: 0.45, green: 0.02, blue: 0.02)
+                                 : (hovering ? .white : Color(red: 1.0, green: 0.68, blue: 0.66)))
                 .padding(.horizontal, 10)
                 .frame(height: 26)
                 .background(Color.red.opacity(hovering ? 0.48 : 0.14), in: Capsule())
@@ -290,6 +291,8 @@ private struct NotchHeaderClearPill: View {
 }
 
 struct NotchActionBarGlassView: View {
+    // Keep the hosting surface stable. The outer lens clips the unused drawer space.
+    static let hostHeight: CGFloat = 38 + 8 + NotchDrawerMode.aiQuota.height
     @ObservedObject var model: NotchChromeModel
     @Namespace private var barNS
 
@@ -345,8 +348,6 @@ struct NotchActionBarGlassView: View {
                             ) {
                                 model.onToggleAIQuotaDrawer?()
                             }
-                            .glassEffectID("aiQuotaInline", in: barNS)
-                            .glassEffectTransition(.matchedGeometry)
                         }
                     }
                 }
@@ -357,17 +358,16 @@ struct NotchActionBarGlassView: View {
             if let drawer = model.activeDrawer, (model.statusMessage == nil || drawer == .aiQuota) {
                 VStack(spacing: 7) {
                     Rectangle()
-                        .fill(Color.white.opacity(0.11))
+                        .fill(Color.primary.opacity(0.11))
                         .frame(height: 0.5)
                         .padding(.horizontal, 6)
 
                     NotchInlineDrawerContent(model: model, drawer: drawer)
                 }
-                .transition(.opacity.combined(with: .offset(y: -5)))
+                .transition(drawer == .aiQuota ? .opacity : .opacity.combined(with: .offset(y: -5)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -410,7 +410,7 @@ private struct NotchInlineDrawerContent: View {
                         }
 
                         Rectangle()
-                            .fill(Color.white.opacity(0.14))
+                            .fill(Color.primary.opacity(0.14))
                             .frame(width: 0.75, height: 14)
                             .padding(.horizontal, 2)
 
@@ -438,7 +438,7 @@ private struct NotchInlineDrawerContent: View {
                         }
 
                         Rectangle()
-                            .fill(Color.white.opacity(0.16))
+                            .fill(Color.primary.opacity(0.16))
                             .frame(width: 0.75, height: 14)
                             .padding(.horizontal, 2)
 
@@ -500,7 +500,7 @@ private struct NotchInlineDrawerContent: View {
                         }
 
                         Rectangle()
-                            .fill(Color.white.opacity(0.16))
+                            .fill(Color.primary.opacity(0.16))
                             .frame(width: 0.75, height: 14)
                             .padding(.horizontal, 2)
 
@@ -566,7 +566,7 @@ struct NotchAIQuotaOnlyView: View {
                 VStack(spacing: 8) {
                     Text("暂无已连接的 AI 平台")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.90))
+                        .foregroundStyle(Color.primary.opacity(0.90))
                     Button {
                         model.onOpenAIQuotaSettings?()
                     } label: {
@@ -576,7 +576,7 @@ struct NotchAIQuotaOnlyView: View {
                             Text("前往设置")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundStyle(.white.opacity(0.94))
+                        .foregroundStyle(Color.primary.opacity(0.94))
                         .padding(.horizontal, 12)
                         .frame(height: 26)
                         .contentShape(Capsule())
@@ -593,7 +593,6 @@ struct NotchAIQuotaOnlyView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -612,7 +611,7 @@ struct NotchAIQuotaDrawerView: View {
                 if !model.aiQuotaLastUpdated.isEmpty {
                     Text(model.aiQuotaLastUpdated)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.90))
+                        .foregroundStyle(Color.primary.opacity(0.90))
                         .monospacedDigit()
                         .padding(.horizontal, 9)
                         .frame(height: 22)
@@ -628,7 +627,7 @@ struct NotchAIQuotaDrawerView: View {
                         Text(model.aiQuotaRefreshing ? "刷新中…" : "刷新")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundStyle(.white.opacity(model.aiQuotaRefreshing ? 0.52 : 0.92))
+                    .foregroundStyle(Color.primary.opacity(model.aiQuotaRefreshing ? 0.52 : 0.92))
                     .padding(.horizontal, 9)
                     .frame(height: 22)
                     .contentShape(Capsule())
@@ -646,7 +645,7 @@ struct NotchAIQuotaDrawerView: View {
                         Text("设置")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(Color.primary.opacity(0.92))
                     .padding(.horizontal, 9)
                     .frame(height: 22)
                     .contentShape(Capsule())
@@ -678,7 +677,7 @@ struct NotchInlineAIQuotaCapsule: View {
                 ForEach(Array(snapshots.enumerated()), id: \.element.id) { idx, snap in
                     if idx > 0 {
                         Rectangle()
-                            .fill(Color.white.opacity(0.16))
+                            .fill(Color.primary.opacity(0.16))
                             .frame(width: 0.5, height: 12)
                     }
                     HStack(spacing: 4) {
@@ -692,7 +691,7 @@ struct NotchInlineAIQuotaCapsule: View {
                             capsuleMetric(window: win, provider: snap.provider, barWidth: 24, barOpacity: 1.0, textOpacity: 0.96)
                         } else {
                             Capsule()
-                                .fill(Color.white.opacity(0.20))
+                                .fill(Color.primary.opacity(0.20))
                                 .frame(width: 22, height: 3)
                         }
                     }
@@ -701,8 +700,8 @@ struct NotchInlineAIQuotaCapsule: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(Color.white.opacity(hovering ? 0.18 : (isActive ? 0.14 : 0)), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(isActive ? 0.44 : (hovering ? 0.34 : 0.14)), lineWidth: 0.75))
+            .background(Color.primary.opacity(hovering ? 0.18 : (isActive ? 0.14 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(isActive ? 0.44 : (hovering ? 0.34 : 0.14)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -717,16 +716,16 @@ struct NotchInlineAIQuotaCapsule: View {
         let clampedFrac = min(1.0, max(0.0, window.remainingFraction))
         let level = AIQuotaLevel.classify(fraction: clampedFrac, lowThresholdPercent: lowThreshold)
         let isLow = level == .low
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .center, spacing: 2) {
             Text("\(window.remainingPercent)%")
                 .font(.system(size: 9, weight: .bold))
                 .monospacedDigit()
                 .lineLimit(1)
-                .foregroundStyle(isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.white.opacity(textOpacity))
+                .foregroundStyle(isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.primary.opacity(textOpacity))
                 .shadow(color: .black.opacity(isLow ? 0.45 : 0.30), radius: 0.8, y: 0.4)
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.20))
+                    .fill(Color.primary.opacity(0.20))
                     .frame(width: barWidth, height: 3)
                 Capsule()
                     .fill(isLow ? Color(red: 1.0, green: 0.38, blue: 0.34) : provider.barTint(darkSurface: true).opacity(barOpacity))
@@ -746,87 +745,49 @@ private struct NotchAIQuotaMiniCard: View {
         let isDual = snap.primaryWindow != nil && snap.secondaryWindow != nil
 
         VStack(alignment: .leading, spacing: 5) {
-            if let primary = snap.primaryWindow, let secondary = snap.secondaryWindow {
-                HStack(spacing: 5) {
-                    AIProviderBadgeView(provider: snap.provider, size: 16, cornerRadius: 4.5)
-                    Text(snap.provider.displayName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                }
-                .frame(height: 16)
+            HStack(spacing: 5) {
+                AIProviderBadgeView(provider: snap.provider, size: 16, cornerRadius: 4.5)
+                Text(snap.provider.displayName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+            }
+            .frame(height: 16)
 
+            if let first = snap.primaryWindow ?? snap.secondaryWindow {
                 HStack(alignment: .top, spacing: 8) {
-                    dualSplitColumn(window: primary, barOpacity: 1.0)
-                    dualSplitColumn(window: secondary, barOpacity: 0.80)
+                    quotaColumn(window: first, dual: isDual, barOpacity: 1)
+                    if isDual, let second = snap.secondaryWindow {
+                        quotaColumn(window: second, dual: true, barOpacity: 0.80)
+                    }
                 }
             } else {
-                let f = snap.displayFraction
-                let pct = snap.displayPercent
-                let level = f.map { AIQuotaLevel.classify(fraction: $0, lowThresholdPercent: lowThreshold) } ?? .normal
-
-                HStack(spacing: 5) {
-                    AIProviderBadgeView(provider: snap.provider, size: 16, cornerRadius: 4.5)
-                    Text(snap.provider.displayName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if let pct {
-                        Text("\(pct)%")
-                            .font(.system(size: 11, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(
-                                level == .low
-                                    ? Color(red: 1.0, green: 0.34, blue: 0.30)
-                                    : .white
-                            )
-                            .shadow(color: .black.opacity(level == .low ? 0.45 : 0.25), radius: 1.0, y: 0.5)
-                    }
-                }
-                .frame(height: 16)
-
-                if let f {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.16))
-                            Capsule()
-                                .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
-                                .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
-                        }
-                    }
-                    .frame(height: 4)
-                }
-
-                let primaryReset = snap.primaryWindow?.formattedCountdown ?? snap.secondaryWindow?.formattedCountdown
-                Text(primaryReset ?? snap.summaryLine)
+                Text(snap.summaryLine)
                     .font(.system(size: 9.5))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .foregroundStyle(Color.primary.opacity(0.72))
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(height: 12, alignment: .leading)
+                    .frame(height: 21, alignment: .bottomLeading)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
         .frostedCardGlass(in: shape)
         .notchTooltip(isDual ? "\(snap.provider.displayName)：\(snap.summaryLine)" : "", preferAbove: true)
     }
 
-    private func dualSplitColumn(window: AIQuotaWindow, barOpacity: Double) -> some View {
+    private func quotaColumn(window: AIQuotaWindow, dual: Bool, barOpacity: Double) -> some View {
         let f = min(1.0, max(0.0, window.remainingFraction))
         let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThreshold)
         let isLow = level == .low
-        let pctColor = isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.white
+        let pctColor = isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.primary
 
         return VStack(alignment: .leading, spacing: 5) {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.16))
+                    Capsule().fill(Color.primary.opacity(0.16))
                     Capsule()
                         .fill(isLow ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true).opacity(barOpacity))
                         .frame(width: max(3, geo.size.width * f))
@@ -834,35 +795,24 @@ private struct NotchAIQuotaMiniCard: View {
             }
             .frame(height: 4)
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("\(window.remainingPercent)%")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(pctColor)
+                    .fixedSize()
+                if dual {
                     Text(window.shortTag)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.70))
-                    Text("\(window.remainingPercent)%")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(pctColor)
-                    if let cd = window.shortCountdown {
-                        Text("· \(cd)")
-                            .font(.system(size: 9))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white.opacity(0.66))
-                    }
+                        .fontWeight(.medium)
+                        .layoutPriority(1)
                 }
-                .fixedSize()
-
-                HStack(spacing: 3) {
-                    Text(window.shortTag)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.70))
-                    Text("\(window.remainingPercent)%")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(pctColor)
+                if let countdown = dual ? window.shortCountdown : window.formattedCountdown {
+                    Text("· \(countdown)")
+                        .foregroundStyle(Color.primary.opacity(0.72))
                 }
-                .fixedSize()
             }
+            .font(.system(size: 9.5))
+            .monospacedDigit()
+            .lineLimit(1)
             .frame(height: 12, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -877,7 +827,7 @@ private struct NotchFFmpegMissingHint: View {
                 .foregroundStyle(.orange)
             Text("未检测到 ffmpeg，可运行 brew install ffmpeg 或在设置中指定路径")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.86))
+                .foregroundStyle(Color.primary.opacity(0.86))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -901,16 +851,16 @@ private struct NotchDrawerOptionPill: View {
                 .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(.white.opacity(disabled ? 0.48 : ((selected || hovering) ? 1.0 : 0.84)))
+                .foregroundStyle(Color.primary.opacity(disabled ? 0.48 : ((selected || hovering) ? 1.0 : 0.84)))
                 .padding(.horizontal, 10)
                 .frame(height: 26)
                 .background(
-                    Color.white.opacity(disabled ? 0 : (hovering ? (selected ? 0.16 : 0.20) : (selected ? 0.10 : 0))),
+                    Color.primary.opacity(disabled ? 0 : (hovering ? (selected ? 0.16 : 0.20) : (selected ? 0.10 : 0))),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule().strokeBorder(
-                        Color.white.opacity(disabled ? 0 : (selected ? 0.42 : (hovering ? 0.34 : 0))),
+                        Color.primary.opacity(disabled ? 0 : (selected ? 0.42 : (hovering ? 0.34 : 0))),
                         lineWidth: 0.75
                     )
                 )
@@ -937,17 +887,17 @@ private struct NotchDrawerTogglePill: View {
             HStack(spacing: 4) {
                 Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(isOn ? Color.white : Color.white.opacity(0.62))
+                    .foregroundStyle(isOn ? Color.primary : Color.primary.opacity(0.62))
                 Text(title)
                     .font(.system(size: 11.5, weight: isOn ? .semibold : .medium))
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(.white.opacity((isOn || hovering) ? 1.0 : 0.78))
+            .foregroundStyle(Color.primary.opacity((isOn || hovering) ? 1.0 : 0.78))
             .padding(.horizontal, 9)
             .frame(height: 26)
-            .background(Color.white.opacity(hovering ? 0.20 : (isOn ? 0.08 : 0)), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(isOn ? 0.36 : (hovering ? 0.30 : 0)), lineWidth: 0.75))
+            .background(Color.primary.opacity(hovering ? 0.20 : (isOn ? 0.08 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(isOn ? 0.36 : (hovering ? 0.30 : 0)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -973,7 +923,7 @@ private struct NotchDrawerPrimaryPill: View {
                 .padding(.horizontal, 12)
                 .frame(height: 26)
                 .background(Color.accentColor.opacity(hovering ? 0.92 : 0.80), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? 0.52 : 0.34), lineWidth: 0.75))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(hovering ? 0.52 : 0.34), lineWidth: 0.75))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1000,10 +950,10 @@ private struct NotchOverflowMenuPill: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.primary)
                 .frame(width: 34, height: 30)
-                .background(Color.white.opacity(hovering ? 0.22 : 0), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
+                .background(Color.primary.opacity(hovering ? 0.22 : 0), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
                 .contentShape(Capsule())
         }
         .menuStyle(.button)
@@ -1034,11 +984,11 @@ private struct NotchGlassActionPill: View {
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.primary)
             .padding(.horizontal, horizontalPadding)
             .frame(height: 30)
-            .background(Color.white.opacity(hovering ? 0.22 : (isActive ? 0.14 : 0)), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(isActive ? 0.44 : (hovering ? 0.36 : 0)), lineWidth: 0.75))
+            .background(Color.primary.opacity(hovering ? 0.22 : (isActive ? 0.14 : 0)), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(isActive ? 0.44 : (hovering ? 0.36 : 0)), lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1076,7 +1026,7 @@ private struct NotchStatusGlassBar: View {
                     }
                     Text(message)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
@@ -1090,11 +1040,11 @@ private struct NotchStatusGlassBar: View {
                                     .lineLimit(1)
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.primary)
                             .padding(.horizontal, 9)
                             .frame(height: 22)
-                            .background(Color.white.opacity(copyHovering ? 0.30 : 0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(copyHovering ? 0.38 : 0), lineWidth: 0.75))
+                            .background(Color.primary.opacity(copyHovering ? 0.30 : 0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(copyHovering ? 0.38 : 0), lineWidth: 0.75))
                         }
                         .buttonStyle(.plain)
                         .alwaysHover { copyHovering = $0 }

@@ -73,10 +73,10 @@ final class GlassAppearance: ObservableObject {
         return g
     }
 
-    func nsCardTint(selected: Bool = false, hovering: Bool = false) -> NSColor? {
+    func nsCardTint(light: Bool = false, selected: Bool = false, hovering: Bool = false) -> NSColor? {
         let base = 0.16 + CGFloat(innerFrost) * 0.30
         let alpha = selected ? max(0.12, base - 0.06) : (hovering ? max(0.14, base - 0.03) : base)
-        return NSColor(white: 0.10, alpha: alpha)
+        return NSColor(white: light ? 0.98 : 0.10, alpha: alpha)
     }
 }
 
@@ -89,6 +89,7 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
     let selected: Bool
     let hovering: Bool
 
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
@@ -100,7 +101,7 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
             content
                 .background {
                     ZStack {
-                        shape.fill(Color(white: reduceTransparency ? 0.16 : 0.13).opacity(alpha))
+                        shape.fill(Color(white: scheme == .light ? 0.97 : 0.13).opacity(alpha))
                         if !reduceTransparency {
                             shape.fill(
                                 LinearGradient(
@@ -115,13 +116,13 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
         } else if reduceTransparency {
             content
                 .background {
-                    shape.fill(tint ?? Color(white: 0.20))
+                    shape.fill(tint ?? Color(white: scheme == .light ? 0.94 : 0.20))
                 }
         } else {
             // Single native .glassEffect pass with lightweight smoked backing (no stacked materials).
             content
                 .background {
-                    shape.fill(Color.black.opacity(0.15 + glass.innerFrost * 0.28))
+                    shape.fill((scheme == .light ? Color.white : Color.black).opacity(0.15 + glass.innerFrost * 0.28))
                 }
                 .glassEffect(
                     glass.controlGlass(tint: tint, interactive: interactive),

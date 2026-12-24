@@ -1015,7 +1015,13 @@ final class ShelfController: NSObject, ObservableObject {
                     dismiss(after: 3.5)
                 }
             }
-        } else if let active {
+        } else if let active, !active.closing, !active.incoming {
+            // A pinned capture may arrive while the clipboard is still visible.
+            // Keep its tab, search and drawer intact and update only the file count.
+            if active.canvas.activeTab != .files || active.canvas.isAIQuotaOnlyMode {
+                active.canvas.updateBackgroundFiles(list.files)
+                return
+            }
             let targetHeight = active.targetHeight(files: list.files, incoming: false, tab: .files, drawer: active.canvas.activeDrawer)
             let targetFrame = active.anchor.frame(height: targetHeight)
             if active.panel.frame != targetFrame {
@@ -1024,7 +1030,7 @@ final class ShelfController: NSObject, ObservableObject {
                 active.panel.setFrame(targetFrame, display: false, animate: false)
                 CATransaction.commit()
             }
-            active.canvas.present(files: list.files, incoming: false, dropped: true)
+            active.canvas.present(files: list.files, incoming: false, reusePage: true)
         }
     }
 
@@ -1062,6 +1068,10 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     static func selfTest() -> Bool {
+        guard ShelfBackdrop.useLightMaterial(brightness: 1, wasLight: false),
+              !ShelfBackdrop.useLightMaterial(brightness: 0, wasLight: true),
+              ShelfBackdrop.useLightMaterial(brightness: 0.54, wasLight: true),
+              !ShelfBackdrop.useLightMaterial(brightness: 0.54, wasLight: false) else { return false }
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         for name in ["Desktop", "Documents", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs/Desktop"] {
             let item = home.appending(path: name + "/example.txt", directoryHint: .notDirectory)

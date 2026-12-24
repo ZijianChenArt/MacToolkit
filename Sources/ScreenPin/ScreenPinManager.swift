@@ -78,7 +78,7 @@ final class ScreenPinManager: ObservableObject {
         didSet { UserDefaults.standard.set(sendToShelfAfterCapture, forKey: Self.shelfAfterKey) }
     }
 
-    var onSendToShelf: (([URL]) -> Void)?
+    var onSendToShelf: (([URL], _ showShelf: Bool) -> Void)?
 
     private final class CaptureProcessHolder: @unchecked Sendable {
         let lock = NSLock()
@@ -289,7 +289,7 @@ final class ScreenPinManager: ObservableObject {
                 }
             }
             if self.sendToShelfAfterCapture {
-                self.onSendToShelf?([tempURL])
+                self.onSendToShelf?([tempURL], !shouldPin)
             }
             if shouldPin {
                 self.pinImage(image, sourceURL: tempURL, origin: origin, screen: resolvedScreen)
@@ -368,11 +368,11 @@ final class ScreenPinManager: ObservableObject {
         }
         win.onSendToShelf = { [weak self] img, existingURL in
             if let existingURL, FileManager.default.fileExists(atPath: existingURL.path) {
-                self?.onSendToShelf?([existingURL])
+                self?.onSendToShelf?([existingURL], true)
                 return
             }
             if let saved = Self.persistTempImage(img) {
-                self?.onSendToShelf?([saved])
+                self?.onSendToShelf?([saved], true)
             }
         }
         windows[win.pinID] = win

@@ -75,6 +75,32 @@ final class ShelfCanvas: ShelfDropView {
     private var animationCompletion: (() -> Void)?
     private var reduceMotion = false
     private var opaqueBackdrop = false
+    private var backdropTask: Task<Void, Never>?
+    fileprivate var lightMaterial = false
+
+    private func monitorBackdrop() {
+        backdropTask?.cancel()
+        backdropTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let window = self.window, window.isVisible else { return }
+                let brightness = self.opaqueBackdrop ? nil : try? await ShelfBackdrop.brightness(
+                    behind: window, topInset: max(68, self.cameraHeight + 44))
+                guard !Task.isCancelled else { return }
+                let light = brightness.map {
+                    ShelfBackdrop.useLightMaterial(brightness: $0, wasLight: self.lightMaterial)
+                } ?? false
+                self.setLightMaterial(light && !self.opaqueBackdrop)
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+        }
+    }
+
+    private func setLightMaterial(_ light: Bool) {
+        guard lightMaterial != light || appearance == nil else { return }
+        lightMaterial = light
+        appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+        applyGlassAppearance()
+    }
     fileprivate private(set) var mediaPreviews = true
     fileprivate private(set) var dockPreviews = false
     private var dropActive = false
@@ -180,8 +206,6 @@ final class ShelfCanvas: ShelfDropView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        // Follow system appearance on the outer clear Liquid Glass so pure-white backdrops
-        // stay luminous rather than muddy dark-aqua; inner cards/hosts enforce darkAqua.
         wantsLayer = true
         layer?.masksToBounds = true
 
@@ -420,6 +444,8 @@ final class ShelfCanvas: ShelfDropView {
     }
 
     func stopAnimation() {
+        backdropTask?.cancel()
+        backdropTask = nil
         ShelfTooltipPanel.shared.hide()
         link?.invalidate()
         link = nil
@@ -433,6 +459,7 @@ final class ShelfCanvas: ShelfDropView {
     }
 
     func expand(retrieving: Bool = false) {
+        monitorBackdrop()
         self.retrieving = retrieving
         morphing = false
         morphCompletion = nil
@@ -441,6 +468,8 @@ final class ShelfCanvas: ShelfDropView {
     }
 
     func retract(completion: @escaping () -> Void) {
+        backdropTask?.cancel()
+        backdropTask = nil
         ShelfTooltipPanel.shared.hide()
         if morphing {
             morphing = false
@@ -664,7 +693,10 @@ final class ShelfCanvas: ShelfDropView {
                 eased = springCurve(t)
             }
             let totalH = morphFromHeight + (morphToHeight - morphFromHeight) * eased
-            height = max(1, totalH - ShelfLayout.shadowPadBottom)
+            // AppKit aligns the glass content view to backing pixels. Match it so
+            // the flipped content origin stays still throughout the height change.
+            let scale = window?.backingScaleFactor ?? 2
+            height = max(1, ((totalH - ShelfLayout.shadowPadBottom) * scale).rounded() / scale)
         } else {
             let targetTotal = settledPanelHeight ?? bounds.height
             height = max(1, initial + (targetTotal - ShelfLayout.shadowPadBottom - initial) * depth + 4.2 * spring)
@@ -813,6 +845,11 @@ final class ShelfCanvas: ShelfDropView {
         files.removeAll()
     }
 
+    func updateBackgroundFiles(_ current: [ShelfFile]) {
+        files = current
+        chromeModel.fileCount = current.count
+    }
+
     func discardStaleContent(for current: [ShelfFile]) {
         if !files.isEmpty && !files.elementsEqual(current, by: { $0.id == $1.id }) { releaseContent() }
     }
@@ -848,7 +885,7 @@ final class ShelfCanvas: ShelfDropView {
             shoulderGlass.tintColor = appearance.outerNSGlassTint
         }
         let style = appearance.nsGlassStyle
-        let tint = appearance.nsCardTint()
+        let tint = appearance.nsCardTint(light: lightMaterial)
         for view in [dropHintView, emptyView] {
             if let pill = view.subviews.first as? NSGlassEffectView {
                 pill.style = style
@@ -881,11 +918,11 @@ final class ShelfCanvas: ShelfDropView {
         let host = FirstMouseHostingView(rootView: AnyView(
             NotchHeaderGlassView(model: chromeModel, cameraHeight: cameraHeight, compact: compact, horizontalPadding: edgeInset)
         ))
-        host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true
         host.layer?.masksToBounds = false
         host.frame = NSRect(x: 0, y: 0, width: bounds.width, height: headerH)
         content.addSubview(host)
+        host.appearance = compact ? NSAppearance(named: .darkAqua) : nil
         headerHost = host
         headerBuiltCompact = compact
     }
@@ -894,10 +931,9 @@ final class ShelfCanvas: ShelfDropView {
         let appearance = GlassAppearance.shared
         if dropHintView.subviews.isEmpty {
             let pill = NSGlassEffectView()
-            pill.appearance = NSAppearance(named: .darkAqua)
             pill.style = appearance.nsGlassStyle
             pill.cornerRadius = 18
-            pill.tintColor = appearance.nsCardTint()
+            pill.tintColor = appearance.nsCardTint(light: lightMaterial)
 
             let inner = ShelfFlippedView()
             inner.wantsLayer = true
@@ -908,14 +944,14 @@ final class ShelfCanvas: ShelfDropView {
             symbol.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 22, weight: .medium))
             symbol.imageScaling = .scaleProportionallyDown
-            symbol.contentTintColor = .white
+            symbol.contentTintColor = .labelColor
             symbol.frame = NSRect(x: 84, y: 10, width: 32, height: 24)
             inner.addSubview(symbol)
 
             let prompt = NSTextField(labelWithString: "松开即可暂存")
             prompt.alignment = .center
             prompt.font = .systemFont(ofSize: 14, weight: .semibold)
-            prompt.textColor = .white
+            prompt.textColor = .labelColor
             prompt.frame = NSRect(x: 10, y: 38, width: 180, height: 20)
             inner.addSubview(prompt)
 
@@ -929,7 +965,7 @@ final class ShelfCanvas: ShelfDropView {
         let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         pill?.isHidden = opaque
         pill?.style = appearance.nsGlassStyle
-        pill?.tintColor = appearance.nsCardTint()
+        pill?.tintColor = appearance.nsCardTint(light: lightMaterial)
         pill?.frame = NSRect(x: ((contentArea.width - pillW) / 2).rounded(), y: ((contentArea.height - ShelfLayout.shadowPadBottom - pillH) / 2).rounded(), width: pillW, height: pillH)
         pill?.contentView?.frame = NSRect(x: 0, y: 0, width: pillW, height: pillH)
     }
@@ -938,10 +974,9 @@ final class ShelfCanvas: ShelfDropView {
         let appearance = GlassAppearance.shared
         if emptyView.subviews.isEmpty {
             let pill = NSGlassEffectView()
-            pill.appearance = NSAppearance(named: .darkAqua)
             pill.style = appearance.nsGlassStyle
             pill.cornerRadius = 16
-            pill.tintColor = appearance.nsCardTint()
+            pill.tintColor = appearance.nsCardTint(light: lightMaterial)
 
             let inner = ShelfFlippedView()
             inner.wantsLayer = true
@@ -952,14 +987,14 @@ final class ShelfCanvas: ShelfDropView {
             symbol.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
             symbol.imageScaling = .scaleProportionallyDown
-            symbol.contentTintColor = NSColor.white.withAlphaComponent(0.95)
+            symbol.contentTintColor = NSColor.labelColor.withAlphaComponent(0.95)
             symbol.frame = NSRect(x: 99, y: 10, width: 26, height: 22)
             inner.addSubview(symbol)
 
             let prompt = NSTextField(labelWithString: "将文件拖到这里暂存与处理")
             prompt.alignment = .center
             prompt.font = .systemFont(ofSize: 12.5, weight: .medium)
-            prompt.textColor = NSColor.white.withAlphaComponent(0.95)
+            prompt.textColor = NSColor.labelColor.withAlphaComponent(0.95)
             prompt.frame = NSRect(x: 10, y: 34, width: 204, height: 18)
             inner.addSubview(prompt)
 
@@ -971,7 +1006,6 @@ final class ShelfCanvas: ShelfDropView {
         lastHasQuotaEmptyState = hasQuota
         let baseEmptyWindowH: CGFloat = (compact ? (ShelfLayout.notchEmptyHeight + cameraHeight) : ShelfLayout.emptyHeight) + (hasQuota ? 24 : 0)
         let baseEmptyBodyH: CGFloat = max(60, baseEmptyWindowH - headerBottom)
-        let drawerExtra: CGFloat = activeDrawer == .aiQuota ? (NotchDrawerMode.aiQuota.height + 6) : 0
         emptyView.frame = NSRect(x: 0, y: headerBottom, width: bounds.width, height: max(baseEmptyBodyH, windowHeight - ShelfLayout.shadowExtraBottom - headerBottom))
         let bottomReserved: CGFloat = hasQuota ? 44 : 0
         let pillW: CGFloat = 224
@@ -980,7 +1014,7 @@ final class ShelfCanvas: ShelfDropView {
         let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         pill?.isHidden = opaque
         pill?.style = appearance.nsGlassStyle
-        pill?.tintColor = appearance.nsCardTint()
+        pill?.tintColor = appearance.nsCardTint(light: lightMaterial)
         pill?.frame = NSRect(
             x: ((bounds.width - pillW) / 2).rounded(),
             y: max(4, ((baseEmptyBodyH - bottomReserved - 4 - pillH) / 2).rounded()),
@@ -989,7 +1023,7 @@ final class ShelfCanvas: ShelfDropView {
         )
         pill?.contentView?.frame = NSRect(x: 0, y: 0, width: pillW, height: pillH)
         if hasQuota {
-            let barH: CGFloat = 38 + drawerExtra
+            let barH: CGFloat = NotchActionBarGlassView.hostHeight
             let barFrame = NSRect(x: edgeInset, y: baseEmptyBodyH - 46, width: bounds.width - edgeInset * 2, height: barH)
             if let existingBar = actionBarHost {
                 existingBar.frame = barFrame
@@ -999,7 +1033,6 @@ final class ShelfCanvas: ShelfDropView {
                 existingBar.isHidden = false
             } else {
                 let host = FirstMouseHostingView(rootView: AnyView(NotchActionBarGlassView(model: chromeModel)))
-                host.appearance = NSAppearance(named: .darkAqua)
                 host.wantsLayer = true
                 host.layer?.masksToBounds = false
                 host.frame = barFrame
@@ -1022,7 +1055,6 @@ final class ShelfCanvas: ShelfDropView {
             return
         }
         let host = FirstMouseHostingView(rootView: AnyView(NotchAIQuotaOnlyView(model: chromeModel)))
-        host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true
         host.layer?.masksToBounds = false
         host.frame = targetFrame
@@ -1051,7 +1083,6 @@ final class ShelfCanvas: ShelfDropView {
             onDismiss: { [weak self] in self?.closeShelf() }
         )
         let host = FirstMouseHostingView(rootView: AnyView(view))
-        host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true
         host.layer?.masksToBounds = false
         host.frame = NSRect(x: sidePad, y: topY, width: targetSize.width, height: targetSize.height)
@@ -1097,9 +1128,7 @@ final class ShelfCanvas: ShelfDropView {
                         self.page -= 1
                         self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
                     }
-                    .environment(\.colorScheme, .dark)
                 ))
-                prevHost.appearance = NSAppearance(named: .darkAqua)
                 prevHost.wantsLayer = true
                 prevHost.layer?.masksToBounds = false
                 prevHost.frame = NSRect(x: 26, y: tileY + 20, width: 28, height: 28)
@@ -1116,9 +1145,7 @@ final class ShelfCanvas: ShelfDropView {
                         self.page += 1
                         self.ensureFilesBody(compact: compact, windowHeight: self.settledPanelHeight ?? self.bounds.height)
                     }
-                    .environment(\.colorScheme, .dark)
                 ))
-                nextHost.appearance = NSAppearance(named: .darkAqua)
                 nextHost.wantsLayer = true
                 nextHost.layer?.masksToBounds = false
                 nextHost.frame = NSRect(x: bounds.width - 54, y: tileY + 20, width: 28, height: 28)
@@ -1140,8 +1167,7 @@ final class ShelfCanvas: ShelfDropView {
         }
 
         let barY: CGFloat = (compact ? 10 : 8) + 84
-        let drawerExtra: CGFloat = activeDrawer.map { $0.height + 6 } ?? 0
-        let barFrame = NSRect(x: edgeInset, y: barY, width: bounds.width - edgeInset * 2, height: 38 + drawerExtra)
+        let barFrame = NSRect(x: edgeInset, y: barY, width: bounds.width - edgeInset * 2, height: NotchActionBarGlassView.hostHeight)
         if let existingBar = actionBarHost {
             existingBar.frame = barFrame
             if existingBar.superview !== filesBodyView {
@@ -1150,7 +1176,6 @@ final class ShelfCanvas: ShelfDropView {
             existingBar.isHidden = false
         } else {
             let host = FirstMouseHostingView(rootView: AnyView(NotchActionBarGlassView(model: chromeModel)))
-            host.appearance = NSAppearance(named: .darkAqua)
             host.wantsLayer = true
             host.layer?.masksToBounds = false
             host.frame = barFrame
@@ -1205,6 +1230,9 @@ final class ShelfCanvas: ShelfDropView {
         }
         page = min(page, max(0, (files.count - 1) / pageSize))
         opaqueBackdrop = opaque
+        if opaque || appearance == nil || !CGPreflightScreenCaptureAccess() {
+            setLightMaterial(false)
+        }
         mediaPreviews = previews
         dockPreviews = dock
         if !morphing {
@@ -1687,10 +1715,9 @@ private final class ShelfTile: NSView, NSDraggingSource {
         let cardRect = NSRect(x: 4, y: 5, width: 80, height: 76)
         let appearance = GlassAppearance.shared
         tileGlass.frame = cardRect
-        tileGlass.appearance = NSAppearance(named: .darkAqua)
         tileGlass.style = appearance.nsGlassStyle
         tileGlass.cornerRadius = 14
-        tileGlass.tintColor = appearance.nsCardTint()
+        tileGlass.tintColor = appearance.nsCardTint(light: shelf.lightMaterial)
         tileGlass.isHidden = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         addSubview(tileGlass)
 
@@ -1709,9 +1736,9 @@ private final class ShelfTile: NSView, NSDraggingSource {
         let label = NSTextField(labelWithString: url.lastPathComponent)
         label.alignment = .center
         label.font = .systemFont(ofSize: 11, weight: .medium)
-        label.textColor = .white
+        label.textColor = .labelColor
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        shadow.shadowColor = NSColor.textBackgroundColor.withAlphaComponent(0.55)
         shadow.shadowBlurRadius = 2.0
         shadow.shadowOffset = NSSize(width: 0, height: -0.5)
         label.shadow = shadow
@@ -1783,21 +1810,23 @@ private final class ShelfTile: NSView, NSDraggingSource {
             CATransaction.setDisableActions(true)
         }
         selection.isHidden = false
+        let light = shelf?.lightMaterial == true
+        let ink: NSColor = light ? .black : .white
         if tileSelected {
-            selection.backgroundColor = (opaque ? NSColor(white: 0.28, alpha: 1) : NSColor.white.withAlphaComponent(0.16)).cgColor
-            selection.borderColor = NSColor.white.withAlphaComponent(0.58).cgColor
+            selection.backgroundColor = (opaque ? NSColor(white: 0.28, alpha: 1) : ink.withAlphaComponent(0.16)).cgColor
+            selection.borderColor = ink.withAlphaComponent(0.58).cgColor
             selection.borderWidth = 1.0
-            tileGlass.tintColor = appearance.nsCardTint(selected: true)
+            tileGlass.tintColor = appearance.nsCardTint(light: light, selected: true)
         } else if tileHovering {
-            selection.backgroundColor = (opaque ? NSColor(white: 0.22, alpha: 1) : NSColor.white.withAlphaComponent(0.08)).cgColor
-            selection.borderColor = NSColor.white.withAlphaComponent(0.34).cgColor
+            selection.backgroundColor = (opaque ? NSColor(white: 0.22, alpha: 1) : ink.withAlphaComponent(0.08)).cgColor
+            selection.borderColor = ink.withAlphaComponent(0.34).cgColor
             selection.borderWidth = 0.75
-            tileGlass.tintColor = appearance.nsCardTint(hovering: true)
+            tileGlass.tintColor = appearance.nsCardTint(light: light, hovering: true)
         } else {
             selection.backgroundColor = (opaque ? NSColor(white: 0.16, alpha: 1) : NSColor.clear).cgColor
-            selection.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            selection.borderColor = ink.withAlphaComponent(0.16).cgColor
             selection.borderWidth = 0.75
-            tileGlass.tintColor = appearance.nsCardTint()
+            tileGlass.tintColor = appearance.nsCardTint(light: light)
         }
         CATransaction.commit()
     }

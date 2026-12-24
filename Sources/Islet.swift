@@ -4,13 +4,13 @@ import Combine
 import ServiceManagement
 
 enum Pane: Int, CaseIterable, Identifiable {
-    case home, scroll, shelf, keys, pin, clipboard, aiQuota
+    case home, scroll, shelf, keys, pin, clipboard, aiQuota, permissions
     var id: Int { rawValue }
-    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度"][rawValue] }
-    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent"][rawValue] }
-    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint][rawValue] }
+    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度", "权限管理"][rawValue] }
+    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent", "lock.shield.fill"][rawValue] }
+    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint, .blue][rawValue] }
     static var modules: [Pane] { [.shelf, .pin, .clipboard, .aiQuota, .scroll, .keys] }
-    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled"][rawValue] }
+    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled", "permissions"][rawValue] }
 }
 
 @MainActor
@@ -48,6 +48,8 @@ final class IsletModel: ObservableObject {
     @Published private(set) var legacy = false
     @Published private(set) var canPost = false
     @Published private(set) var canListen = false
+    @Published private(set) var canCapture = false
+    @Published private(set) var pasteAccess: NSPasteboard.AccessBehavior = .default
     @Published private(set) var login = false
     @Published private(set) var loginHint = ""
     @Published private(set) var approval = false
@@ -110,8 +112,8 @@ final class IsletModel: ObservableObject {
         clipboard.onHideNotchClipboard = { [weak self] in
             self?.shelf.hideClipboardTab()
         }
-        screenPin.onSendToShelf = { [weak self] urls in
-            self?.shelf.addFiles(urls, showShelf: true)
+        screenPin.onSendToShelf = { [weak self] urls, showShelf in
+            self?.shelf.addFiles(urls, showShelf: showShelf)
         }
     }
     private func syncShelfModuleFlags() {
@@ -154,6 +156,8 @@ final class IsletModel: ObservableObject {
     func checkAccess() {
         canPost = AXIsProcessTrusted() || CGPreflightPostEventAccess()
         canListen = CGPreflightListenEventAccess()
+        canCapture = CGPreflightScreenCaptureAccess()
+        pasteAccess = NSPasteboard.general.accessBehavior
         if !needsPost && !needsListen { guidance = "" }
     }
     private func legacyRunning() -> Bool {
@@ -192,7 +196,7 @@ final class IsletModel: ObservableObject {
             aiQuota.setEnabled(enabled)
             syncShelfModuleFlags()
             shelf.setEnabled(modules.contains(.shelf) || modules.contains(.clipboard) || modules.contains(.aiQuota))
-        case .home: break
+        case .home, .permissions: break
         }
     }
     func toggle(_ pane: Pane) -> Binding<Bool> {
@@ -248,10 +252,13 @@ final class IsletModel: ObservableObject {
             return "快捷键 \(clipboard.hotkey.displayString) 呼出，已记录 \(clipboard.items.count) 条"
         case .aiQuota:
             return aiQuota.statusSummary
-        case .home: return ""
+        case .home, .permissions: return ""
         }
     }
-    var needsPost: Bool { !canPost && (!modules.isDisjoint(with: [.scroll, .keys, .clipboard])) }
+    var needsPost: Bool {
+        !canPost && (modules.contains(.scroll) || modules.contains(.clipboard) ||
+            (modules.contains(.keys) && !legacy && keys.rules.contains(where: \.enabled)))
+    }
     var needsListen: Bool { modules.contains(.keys) && canPost && !legacy && !canListen && keys.status.contains("输入监控") }
 
     func authorize(input: Bool) {
@@ -304,7 +311,12 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         configureMenu()
         model.begin()
         model.updates.start(model)
-        if first || args.contains("--settings") {
+        if model.missingPermissions > 0 || args.contains("--permissions") {
+            UserDefaults.standard.set(true, forKey: "launched")
+            open(.permissions)
+        } else if args.contains("--shelf-settings") {
+            open(.shelf)
+        } else if first || args.contains("--settings") {
             UserDefaults.standard.set(true, forKey: "launched")
             open(.home)
         }
@@ -531,6 +543,12 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             markIconVisible(updateItem)
             updateItem.subtitle = "版本 \(ver)"
         }
+        let permissions = menu.addItem(withTitle: "权限管理…", action: #selector(openSection(_:)), keyEquivalent: "")
+        permissions.target = self
+        permissions.tag = Pane.permissions.rawValue
+        permissions.image = Self.menuTemplateIcon(symbol: "lock.shield")
+        markIconVisible(permissions)
+        if model.missingPermissions > 0 { permissions.subtitle = "有 \(model.missingPermissions) 项待处理" }
         let settingsItem = menu.addItem(withTitle: "设置…", action: #selector(openGeneral), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = Self.menuTemplateIcon(symbol: "gearshape")

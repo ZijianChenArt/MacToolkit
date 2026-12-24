@@ -58,11 +58,11 @@ struct NotchClipboardView: View {
                 HStack(alignment: .center, spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.78))
+                        .foregroundStyle(Color.primary.opacity(0.78))
                     TextField("搜索剪贴板…", text: $state.query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.primary)
                         .focused($searchFocused)
                     if !state.query.isEmpty {
                         Button {
@@ -70,7 +70,7 @@ struct NotchClipboardView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 12.5))
-                                .foregroundStyle(Color.white.opacity(clearHovering ? 0.96 : 0.70))
+                                .foregroundStyle(Color.primary.opacity(clearHovering ? 0.96 : 0.70))
                                 .frame(width: 20, height: 20)
                                 .contentShape(Circle())
                                 .animation(.easeOut(duration: 0.12), value: clearHovering)
@@ -109,10 +109,10 @@ struct NotchClipboardView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 22))
-                        .foregroundStyle(Color.white.opacity(0.88))
+                        .foregroundStyle(Color.primary.opacity(0.88))
                     Text(manager.items.isEmpty ? "暂无剪贴板记录" : "没有匹配项")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.95))
+                        .foregroundStyle(Color.primary.opacity(0.95))
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 16)
@@ -161,7 +161,7 @@ struct NotchClipboardView: View {
                 HStack(alignment: .center) {
                     Text("↩ 粘贴  ·  ⇧↩ 纯文本  ·  Esc 收起")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .foregroundStyle(Color.primary.opacity(0.92))
                         .padding(.horizontal, 10)
                         .frame(height: 24)
                         .frostedCardGlass(in: Capsule())
@@ -181,7 +181,7 @@ struct NotchClipboardView: View {
                 if chromeModel.activeDrawer == .aiQuota && chromeModel.aiQuotaEnabled && !chromeModel.aiQuotaSnapshots.isEmpty {
                     VStack(spacing: 7) {
                         Rectangle()
-                            .fill(Color.white.opacity(0.11))
+                            .fill(Color.primary.opacity(0.11))
                             .frame(height: 0.5)
                             .padding(.horizontal, 6)
 
@@ -192,7 +192,6 @@ struct NotchClipboardView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
         .onAppear {
             DispatchQueue.main.async { searchFocused = true }
         }
@@ -224,11 +223,11 @@ private struct NotchFilterPill: View {
                 .font(.system(size: 12, weight: selected ? .semibold : .medium))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(selected ? .white : (hovering ? .white : Color.white.opacity(0.76)))
+                .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary : Color.primary.opacity(0.76)))
                 .padding(.horizontal, 10)
                 .frame(height: 30)
-                .background(Color.white.opacity(selected ? (hovering ? 0.30 : 0.22) : (hovering ? 0.18 : 0)), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(selected ? 0.45 : (hovering ? 0.32 : 0)), lineWidth: 0.75))
+                .background(Color.primary.opacity(selected ? (hovering ? 0.30 : 0.22) : (hovering ? 0.18 : 0)), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? 0.45 : (hovering ? 0.32 : 0)), lineWidth: 0.75))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -249,15 +248,15 @@ private struct NotchRowIconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(hovering ? 1.0 : 0.92))
+                .foregroundStyle(Color.primary.opacity(hovering ? 1.0 : 0.92))
                 .frame(width: 26, height: 26)
                 .background(
-                    (destructive ? (hovering ? Color.red.opacity(0.42) : Color.white.opacity(0.12)) : Color.white.opacity(hovering ? 0.24 : 0.12)),
+                    (destructive ? (hovering ? Color.red.opacity(0.42) : Color.primary.opacity(0.12)) : Color.primary.opacity(hovering ? 0.24 : 0.12)),
                     in: Circle()
                 )
                 .overlay(
                     Circle().strokeBorder(
-                        (destructive ? (hovering ? Color.red.opacity(0.58) : Color.white.opacity(0.20)) : Color.white.opacity(hovering ? 0.38 : 0.20)),
+                        (destructive ? (hovering ? Color.red.opacity(0.58) : Color.primary.opacity(0.20)) : Color.primary.opacity(hovering ? 0.38 : 0.20)),
                         lineWidth: 0.75
                     )
                 )
@@ -299,13 +298,13 @@ private struct ClipboardRowView: View {
                     }
                     Text(item.primaryTitle)
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.98))
+                        .foregroundStyle(Color.primary.opacity(0.98))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
                 Text([item.sourceAppName, Self.relativeTime(item.timestamp)].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.white.opacity(0.80))
+                    .foregroundStyle(Color.primary.opacity(0.80))
                     .lineLimit(1)
             }
 
@@ -348,15 +347,15 @@ private struct ClipboardRowView: View {
     }
 
     private var rowFillColor: Color {
-        if selected { return Color.white.opacity(0.10) }
-        if hovering { return Color.white.opacity(0.06) }
+        if selected { return Color.primary.opacity(0.10) }
+        if hovering { return Color.primary.opacity(0.06) }
         return .clear
     }
 
     private var rowStrokeColor: Color {
-        if selected { return Color.white.opacity(0.48) }
-        if hovering { return Color.white.opacity(0.24) }
-        return Color.white.opacity(0.12)
+        if selected { return Color.primary.opacity(0.48) }
+        if hovering { return Color.primary.opacity(0.24) }
+        return Color.primary.opacity(0.12)
     }
 
     @ViewBuilder
@@ -409,12 +408,12 @@ private struct ClipboardRowView: View {
     private func iconBadge(_ symbol: String, size: CGFloat = 36, corner: CGFloat = 8) -> some View {
         Image(systemName: symbol)
             .font(.system(size: 15))
-            .foregroundStyle(Color.white.opacity(0.84))
+            .foregroundStyle(Color.primary.opacity(0.84))
             .frame(width: size, height: size)
-            .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .background(Color.primary.opacity(0.11), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
             )
     }
 

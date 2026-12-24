@@ -116,6 +116,7 @@ enum ToolkitIcons {
 
     private static func palette(for pane: Pane) -> (UInt32, UInt32) {
         switch pane {
+        case .permissions: return (0x369BFF, 0x1755D4)
         case .home:      return (0x969AA2, 0x787C84)
         case .shelf:     return (0x34CCE0, 0x129CB6)
         case .pin:       return (0xFFA32A, 0xEE6E0E)
@@ -140,6 +141,22 @@ enum ToolkitIcons {
         cg.setFillColor(white)
         cg.setStrokeColor(white)
         switch pane {
+        case .permissions:
+            cg.setLineWidth(7)
+            cg.setLineJoin(.round)
+            cg.move(to: CGPoint(x: 50, y: 83))
+            cg.addLine(to: CGPoint(x: 76, y: 72))
+            cg.addLine(to: CGPoint(x: 76, y: 52))
+            cg.addQuadCurve(to: CGPoint(x: 50, y: 17), control: CGPoint(x: 76, y: 30))
+            cg.addQuadCurve(to: CGPoint(x: 24, y: 52), control: CGPoint(x: 24, y: 30))
+            cg.addLine(to: CGPoint(x: 24, y: 72))
+            cg.closePath()
+            cg.strokePath()
+            cg.setLineCap(.round)
+            cg.move(to: CGPoint(x: 39, y: 51))
+            cg.addLine(to: CGPoint(x: 47, y: 43))
+            cg.addLine(to: CGPoint(x: 62, y: 60))
+            cg.strokePath()
         case .home:      drawGeneralGear(in: cg)
         case .shelf:     drawShelfTray(in: cg)
         case .pin:       drawPinViewfinder(in: cg)

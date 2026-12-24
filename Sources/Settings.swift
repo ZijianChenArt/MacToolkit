@@ -185,14 +185,15 @@ struct SettingsRoot: View {
         let terms = [
             "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 模糊 透明 外观 Liquid Glass",
             "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
-            "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览",
+            "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览 背景 亮暗 录屏 权限 自适应",
             "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
             "截图 贴图 悬浮 置顶 Pin 缩放 透明度 快捷键",
             "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存",
-            "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度"
+            "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度",
+            "权限管理 辅助功能 系统与 App 保护覆盖 录屏 输入监控 剪贴板 局域网 自动化 文件与文件夹 登录项"
         ]
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ([.home] + Pane.modules).filter {
+        return ([.home, .permissions] + Pane.modules).filter {
             needle.isEmpty || ($0.title + " " + terms[$0.rawValue]).localizedCaseInsensitiveContains(needle)
         }
     }
@@ -220,12 +221,15 @@ struct SettingsRoot: View {
                         .padding(.vertical, 2)
                     }
                 }
-                if filtered.contains(.home) {
+                if filtered.contains(.home) || filtered.contains(.permissions) {
                     Section {
-                        sidebarRow(.home)
+                        if filtered.contains(.home) { sidebarRow(.home) }
+                        if filtered.contains(.permissions) {
+                            sidebarRow(.permissions).badge(m.missingPermissions)
+                        }
                     }
                 }
-                let moduleItems = filtered.filter { $0 != .home }
+                let moduleItems = filtered.filter { Pane.modules.contains($0) }
                 if !moduleItems.isEmpty {
                     Section {
                         ForEach(moduleItems) { item in
@@ -246,6 +250,7 @@ struct SettingsRoot: View {
             Form {
                 switch m.pane {
                 case .home: home
+                case .permissions: PermissionSettings(m: m)
                 case .scroll: scrolling
                 case .shelf: shelf
                 case .keys: mapping
@@ -453,6 +458,15 @@ struct SettingsRoot: View {
         }
 
         Section {
+            LabeledContent {
+                Button("权限管理…") { m.navigate(.permissions) }
+            } label: {
+                Text("背景明暗自适应")
+                Text(m.canCapture ? "已获录屏权限" : "未获录屏权限，使用深色白字")
+            }
+        }
+
+        Section {
             Toggle("图片和视频缩略图", isOn: $mediaPreviews)
             Toggle(isOn: $dockPreviews) {
                 Text("读取 Dock 原件")
@@ -577,6 +591,7 @@ struct SettingsRoot: View {
                 SettingsHelpButton(
                     title: "贴图操作说明",
                     items: [
+                        "同时发送到暂存盘时，固定截图只更新暂存数量，不自动展开面板。",
                         "拖动贴图可移动位置；滚轮或双指缩放可调整大小。",
                         "按住 Option 滚动滚轮可调节贴图透明度。",
                         "点击右上角关闭按钮、双击贴图或按 Esc 即可关闭。",
