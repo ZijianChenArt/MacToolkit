@@ -6,62 +6,54 @@ final class GlassAppearance: ObservableObject {
     static let shared = GlassAppearance()
     static let defaultsKey = "ui.liquidGlassFrost"
 
-    @Published var frost: Double {
+    enum Level: Int, CaseIterable {
+        case crystal, clear, balanced, soft, frosted
+
+        var title: String { ["极透", "清透", "均衡", "柔雾", "磨砂"][rawValue] }
+        var outerClear: Bool { self == .crystal || self == .clear }
+        var innerClear: Bool { outerClear || self == .balanced }
+        var tintOpacity: Double { [0, 0.05, 0.09, 0.17, 0.26][rawValue] }
+        var normalized: Double { Double(rawValue) / Double(Self.allCases.count - 1) }
+
+        init(saved: Double) {
+            let value = saved.isFinite ? min(1, max(0, saved)) : 0.5
+            self = Self(rawValue: Int((value * Double(Self.allCases.count - 1)).rounded())) ?? .balanced
+        }
+    }
+
+    @Published var level: Level {
         didSet {
-            let clamped = min(1.0, max(0.0, frost))
-            if clamped != frost {
-                frost = clamped
-                return
-            }
-            guard frost != oldValue else { return }
-            UserDefaults.standard.set(clamped, forKey: Self.defaultsKey)
+            guard level != oldValue else { return }
+            // Keep the previous 0...1 preference compatible with older builds.
+            UserDefaults.standard.set(level.normalized, forKey: Self.defaultsKey)
         }
     }
 
     init() {
-        let raw = UserDefaults.standard.object(forKey: Self.defaultsKey) as? Double ?? 0.5
-        self.frost = min(1.0, max(0.0, raw))
+        level = Level(saved: UserDefaults.standard.object(forKey: Self.defaultsKey) as? Double ?? 0.5)
     }
 
-    /// Inner components always render one step lighter / more translucent than the outer panel.
-    var innerFrost: Double {
-        frost * 0.62
-    }
+    var innerFrost: Double { level.normalized * 0.62 }
 
     var outerNSGlassStyle: NSGlassEffectView.Style {
-        frost < 0.35 ? .clear : .regular
+        level.outerClear ? .clear : .regular
     }
 
     var outerNSGlassTint: NSColor? {
-        if frost < 0.01 { return nil }
-        if frost < 0.35 {
-            return NSColor(white: 0.14, alpha: CGFloat(frost / 0.35) * 0.08)
-        }
-        return NSColor(white: 0.14, alpha: 0.04 + CGFloat((frost - 0.35) / 0.65) * 0.22)
+        level.tintOpacity == 0 ? nil : NSColor(white: 0.14, alpha: level.tintOpacity)
     }
 
     func outerPanelGlass() -> Glass {
-        var g: Glass = frost < 0.35 ? .clear : .regular
-        let alpha: Double
-        if frost < 0.01 {
-            alpha = 0
-        } else if frost < 0.35 {
-            alpha = (frost / 0.35) * 0.08
-        } else {
-            alpha = 0.04 + ((frost - 0.35) / 0.65) * 0.22
-        }
-        if alpha > 0.005 {
-            g = g.tint(Color(white: 0.14).opacity(alpha))
-        }
-        return g
+        let glass: Glass = level.outerClear ? .clear : .regular
+        return level.tintOpacity == 0 ? glass : glass.tint(Color(white: 0.14).opacity(level.tintOpacity))
     }
 
     var nsGlassStyle: NSGlassEffectView.Style {
-        innerFrost < 0.36 ? .clear : .regular
+        level.innerClear ? .clear : .regular
     }
 
     func controlGlass(tint: Color? = nil, interactive: Bool = true) -> Glass {
-        var g: Glass = innerFrost < 0.36 ? .clear : .regular
+        var g: Glass = level.innerClear ? .clear : .regular
         if let tint {
             g = g.tint(tint)
         } else if innerFrost > 0.02 {

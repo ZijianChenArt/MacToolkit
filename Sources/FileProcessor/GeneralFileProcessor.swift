@@ -106,21 +106,22 @@ enum GeneralFileProcessor {
         let arguments: [String]
         let extraEnv: [String: String]
 
+        let sevenZip = CodecTools.path("7zz") ?? CodecTools.path("7z")
         switch format {
-        case .zip:
-            executablePath = "/usr/bin/zip"
-            arguments = ["-r", "-X", "-q", outURL.path] + safeEntries + [
-                "-x", "*.DS_Store", "*/.DS_Store", "*/._*", "./._*", "__MACOSX/*", "*/__MACOSX/*"
-            ]
-            extraEnv = [:]
-        case .sevenZip:
-            if let sevenZipBin = ["/opt/homebrew/bin/7zz", "/opt/homebrew/bin/7z", "/usr/local/bin/7zz", "/usr/local/bin/7z"]
-                .first(where: {
-                    var isDir: ObjCBool = false
-                    return fm.fileExists(atPath: $0, isDirectory: &isDir) && !isDir.boolValue && fm.isExecutableFile(atPath: $0)
-                }) {
-                executablePath = sevenZipBin
-                arguments = ["a", "-t7z", "-xr!.DS_Store", "-xr!__MACOSX", outURL.path, "--"] + safeEntries
+        case .zip, .sevenZip:
+            if let sevenZip {
+                executablePath = sevenZip
+                // Use regular Deflate for Finder compatibility. Bound LZMA2 memory and parallelism.
+                let codec = format == .zip ? ["-tzip", "-mm=Deflate", "-mx=7", "-snl"] :
+                    ["-t7z", "-m0=LZMA2:d=16m", "-mx=7", "-ms=256m", "-snl"]
+                arguments = ["a", "-mmt=4", "-xr!.DS_Store", "-xr!__MACOSX", "-xr!._*"]
+                    + codec + [outURL.path, "--", "."]
+                extraEnv = [:]
+            } else if format == .zip {
+                executablePath = "/usr/bin/zip"
+                arguments = ["-r", "-y", "-X", "-q", "-8", outURL.path] + safeEntries + [
+                    "-x", "*.DS_Store", "*/.DS_Store", "*/._*", "./._*", "__MACOSX/*", "*/__MACOSX/*"
+                ]
                 extraEnv = [:]
             } else {
                 executablePath = "/usr/bin/tar"
@@ -135,14 +136,14 @@ enum GeneralFileProcessor {
             executablePath = "/usr/bin/tar"
             arguments = [
                 "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
-                "-czf", outURL.path, "--"
+                "--options", "gzip:compression-level=8", "-czf", outURL.path, "--"
             ] + safeEntries
             extraEnv = ["COPYFILE_DISABLE": "1"]
         case .tarXz:
             executablePath = "/usr/bin/tar"
             arguments = [
                 "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
-                "-cJf", outURL.path, "--"
+                "--options", "xz:compression-level=6,xz:threads=2", "-cJf", outURL.path, "--"
             ] + safeEntries
             extraEnv = ["COPYFILE_DISABLE": "1"]
         }

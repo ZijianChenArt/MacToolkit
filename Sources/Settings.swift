@@ -268,6 +268,7 @@ struct SettingsRoot: View {
                         Image(systemName: "chevron.left")
                     }
                     .disabled(m.past.isEmpty)
+                    .accessibilityLabel("后退")
                     .help("后退")
                     .keyboardShortcut("[")
 
@@ -275,6 +276,7 @@ struct SettingsRoot: View {
                         Image(systemName: "chevron.right")
                     }
                     .disabled(m.future.isEmpty)
+                    .accessibilityLabel("前进")
                     .help("前进")
                     .keyboardShortcut("]")
                 }
@@ -283,7 +285,7 @@ struct SettingsRoot: View {
         .navigationSplitViewStyle(.balanced)
         .background(SidebarWidthEnforcer(width: 231))
         .searchable(text: $query, placement: .sidebar, prompt: "搜索")
-        .frame(minWidth: 724, minHeight: 495)
+        .frame(minWidth: 724, minHeight: 550)
         .background {
             Button("") { NSApp.terminate(nil) }
                 .keyboardShortcut("q", modifiers: .command)
@@ -768,72 +770,49 @@ struct SettingsRoot: View {
 private struct LiquidGlassSettingsRow: View {
     @ObservedObject private var glass = GlassAppearance.shared
 
-    private var frostLabel: String {
-        let pct = Int((glass.frost * 100).rounded())
-        let level: String
-        if glass.frost < 0.25 {
-            level = "通透"
-        } else if glass.frost < 0.72 {
-            level = "均衡"
-        } else {
-            level = "磨砂"
-        }
-        return "\(level) · \(pct)%"
+    private func select(_ level: GlassAppearance.Level) {
+        guard level != glass.level else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { glass.level = level }
     }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Liquid Glass")
                     .font(.system(size: 13))
-                Text("面板整体模糊度（内部组件自动略通透）")
+                Text("面板玻璃效果，内层略通透")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text(frostLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
+                Text(glass.level.title)
+                    .font(.system(size: 12, weight: .medium))
             }
             Spacer(minLength: 12)
             VStack(spacing: 10) {
                 previewCard
-                HStack(spacing: 8) {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.16)) { glass.frost = 0.0 }
-                    } label: {
-                        Image(systemName: "square.on.square")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("最通透")
-                    .accessibilityLabel("最通透")
+                VStack(spacing: 2) {
+                    Slider(value: Binding(
+                        get: { Double(glass.level.rawValue) },
+                        set: { select(GlassAppearance.Level(rawValue: Int($0.rounded())) ?? .balanced) }
+                    ), in: 0...4, step: 1) { Text("液态玻璃") }
+                    .labelsHidden()
+                    .accessibilityValue(glass.level.title)
+                    .padding(.horizontal, 18)
 
-                    VStack(spacing: 3) {
-                        Slider(value: $glass.frost, in: 0...1)
-                            .labelsHidden()
-                            .controlSize(.regular)
-                        HStack {
-                            Circle().frame(width: 2.5, height: 2.5)
-                            Spacer()
-                            Circle().frame(width: 2.5, height: 2.5)
-                            Spacer()
-                            Circle().frame(width: 2.5, height: 2.5)
+                    HStack(spacing: 0) {
+                        ForEach(GlassAppearance.Level.allCases, id: \.rawValue) { level in
+                            Button { select(level) } label: {
+                                Text(level.title)
+                                    .font(.system(size: 11, weight: level == glass.level ? .semibold : .regular))
+                                    .foregroundStyle(level == glass.level ? Color.accentColor : .secondary)
+                                    .frame(maxWidth: .infinity, minHeight: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(level == glass.level ? .isSelected : [])
                         }
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 8)
                     }
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.16)) { glass.frost = 1.0 }
-                    } label: {
-                        Image(systemName: "square.fill.on.square.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("更磨砂")
-                    .accessibilityLabel("更磨砂")
                 }
             }
             .frame(width: 280)

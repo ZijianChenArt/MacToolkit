@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 enum AudioOutputFormat: String, CaseIterable, Identifiable {
     case mp3
@@ -32,11 +33,11 @@ enum VideoCompressPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    var videoBitrate: String {
+    var bitrateLimit: Int {
         switch self {
-        case .standard: return "2500k"
-        case .compact720p: return "1400k"
-        case .tiny: return "800k"
+        case .standard: return 6_000_000
+        case .compact720p: return 1_200_000
+        case .tiny: return 650_000
         }
     }
 
@@ -91,27 +92,49 @@ enum MediaProcessor {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_compressed", ext: "mp4")
-        let vf = preset.maxHeight.map { "scale=-2:'trunc(min(\($0),ih)/2)*2'" } ?? "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        var args = [
-            "-y", "-i", url.path,
-            "-map", "0:v:0", "-map", "0:a?", "-sn",
-            "-vf", vf,
-            "-c:v", "h264_videotoolbox",
-            "-b:v", preset.videoBitrate,
-            "-pix_fmt", "yuv420p"
-        ]
-        if mute {
-            args += ["-an"]
-        } else {
-            args += ["-c:a", "aac", "-b:a", "128k"]
+        let track = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video).first
+        let sourceRate = try? await track?.load(.estimatedDataRate)
+        let fraction: Double = preset == .standard ? 0.68 : (preset == .compact720p ? 0.48 : 0.32)
+        var ceiling = preset.bitrateLimit
+        if preset == .standard, let size = try? await track?.load(.naturalSize) {
+            // Avoid spending the 4K budget on a small clip.
+            let pixels = size.width * size.height
+            if pixels.isFinite, pixels > 0 { ceiling = Int(min(CGFloat(ceiling), max(400_000, pixels * 2))) }
         }
-        args += ["-movflags", "+faststart", outURL.path]
+        let target = sourceRate.flatMap { rate -> Int? in
+            guard rate.isFinite, rate > 0 else { return nil }
+            return Int(min(Double(ceiling), Double(rate) * fraction))
+        } ?? ceiling
+        let scale = preset.maxHeight.map { short in
+            let long = short == 720 ? 1280 : 854
+            return "scale=w='min(iw,if(gte(iw,ih),\(long),\(short)))':h='min(ih,if(gte(iw,ih),\(short),\(long)))':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        } ?? "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        let base = ["-y", "-i", url.path, "-map", "0:v:0", "-sn", "-vf", scale, "-pix_fmt", "yuv420p"]
+        let audio = mute ? ["-an"] : ["-map", "0:a?", "-c:a", "aac", "-b:a", preset == .standard ? "128k" : "96k"]
+        let end = audio + ["-movflags", "+faststart", outURL.path]
+        let fast = preset == .standard ? ["-c:v", "h264_videotoolbox"] : ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1"]
+        let bitrate = ["-b:v", String(max(80_000, target))]
         do {
-            try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+            try await encodeVideo(ffmpeg, base: base, preferred: fast + bitrate, fallback: ["-c:v", "libx264", "-preset", "fast"] + bitrate, end: end, progress: progress)
+            try Task.checkCancellation()
+            if !mute, CodecTools.bytes(url) > 0, CodecTools.bytes(outURL) >= CodecTools.bytes(url) {
+                throw FileProcessError.processFailed("原视频已较小，未生成更大的副本。可尝试更小的档位。")
+            }
             return outURL
         } catch {
             try? FileManager.default.removeItem(at: outURL)
             throw error
+        }
+    }
+
+    private static func encodeVideo(_ executable: String, base: [String], preferred: [String],
+                                    fallback: [String], end: [String],
+                                    progress: @escaping @Sendable (Double) -> Void) async throws {
+        do {
+            try await runTool(executable: executable, arguments: base + preferred + end, progress: progress)
+        } catch FileProcessError.processFailed {
+            try Task.checkCancellation()
+            try await runTool(executable: executable, arguments: base + fallback + end, progress: progress)
         }
     }
 
@@ -122,19 +145,30 @@ enum MediaProcessor {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_converted", ext: "mp4")
-        let args = [
-            "-y", "-i", url.path,
-            "-map", "0:v:0", "-map", "0:a?", "-sn",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v", "h264_videotoolbox",
-            "-b:v", "4000k",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k",
-            "-movflags", "+faststart",
-            outURL.path
-        ]
+        let base = ["-y", "-i", url.path, "-map", "0:v:0", "-map", "0:a?", "-sn"]
+        let end = ["-movflags", "+faststart", outURL.path]
         do {
-            try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+            // Compatible streams can be repackaged without another lossy encode.
+            let asset = AVURLAsset(url: url)
+            let video = try? await asset.loadTracks(withMediaType: .video).first
+            let subtype = try? await video?.load(.formatDescriptions).first?.mediaSubType.rawValue
+            if subtype == kCMVideoCodecType_H264 || subtype == kCMVideoCodecType_HEVC {
+                var audioCompatible = true
+                for audio in try await asset.loadTracks(withMediaType: .audio) {
+                    let type = try? await audio.load(.formatDescriptions).first?.mediaSubType.rawValue
+                    if type != kAudioFormatMPEG4AAC { audioCompatible = false }
+                }
+                let audio = audioCompatible ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k"]
+                let tag = subtype == kCMVideoCodecType_HEVC ? ["-tag:v", "hvc1"] : []
+                do {
+                    try await runTool(executable: ffmpeg, arguments: base + ["-c:v", "copy"] + tag + audio + end, progress: progress)
+                    return outURL
+                } catch FileProcessError.processFailed { try Task.checkCancellation() }
+            }
+            try await encodeVideo(ffmpeg, base: base + ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"],
+                                  preferred: ["-c:v", "h264_videotoolbox", "-q:v", "65"],
+                                  fallback: ["-c:v", "libx264", "-crf", "19", "-preset", "fast"],
+                                  end: ["-c:a", "aac", "-b:a", "160k"] + end, progress: progress)
             return outURL
         } catch {
             try? FileManager.default.removeItem(at: outURL)
@@ -153,14 +187,14 @@ enum MediaProcessor {
         defer { try? FileManager.default.removeItem(at: paletteURL) }
         let baseFilter = "fps=12,scale='min(640,iw)':-1:flags=lanczos"
         do {
-            try await runFFmpeg(
+            try await runTool(
                 executable: ffmpeg,
                 arguments: ["-y", "-i", url.path, "-vf", "\(baseFilter),palettegen=stats_mode=diff", "-update", "1", paletteURL.path],
                 progress: { p in progress(p * 0.45) }
             )
-            try await runFFmpeg(
+            try await runTool(
                 executable: ffmpeg,
-                arguments: ["-y", "-i", url.path, "-i", paletteURL.path, "-lavfi", "\(baseFilter)[x];[x][1:v]paletteuse=dither=bayer", "-loop", "0", outURL.path],
+                arguments: ["-y", "-i", url.path, "-i", paletteURL.path, "-lavfi", "\(baseFilter)[x];[x][1:v]paletteuse=dither=bayer:diff_mode=rectangle", "-loop", "0", outURL.path],
                 progress: { p in progress(0.45 + p * 0.55) }
             )
             return outURL
@@ -178,15 +212,27 @@ enum MediaProcessor {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_audio", ext: format.rawValue)
-        var args = ["-y", "-i", url.path, "-vn"]
+        var args = ["-y", "-i", url.path, "-map", "0:a:0", "-vn"]
+        let track = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio).first
+        let description = try? await track?.load(.formatDescriptions).first
         switch format {
         case .mp3:
-            args += ["-c:a", "libmp3lame", "-q:a", "2", outURL.path]
+            if description?.mediaSubType.rawValue == kAudioFormatMPEGLayer3 {
+                args += ["-c:a", "copy"]
+            } else {
+                args += ["-c:a", "libmp3lame", "-q:a", "2"]
+            }
         case .wav:
-            args += ["-c:a", "pcm_s16le", outURL.path]
+            let bits = description.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mBitsPerChannel } ?? 0
+            args += ["-c:a", bits > 24 ? "pcm_s32le" : (bits > 16 ? "pcm_s24le" : "pcm_s16le")]
         }
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
-        return outURL
+        do {
+            try await runTool(executable: ffmpeg, arguments: args + [outURL.path], progress: progress)
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func muteVideo(
@@ -203,7 +249,7 @@ enum MediaProcessor {
             "-an",
             outURL.path
         ]
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+        try await runTool(executable: ffmpeg, arguments: args, progress: progress)
         return outURL
     }
 
@@ -212,10 +258,14 @@ enum MediaProcessor {
         to outputURL: URL,
         quality: Double
     ) async throws {
-        let ffmpeg = try requireFFmpeg()
         let q = Int((min(1.0, max(0.05, quality)) * 100).rounded())
-        let args = ["-y", "-i", inputURL.path, "-c:v", "libwebp", "-quality", "\(q)", outputURL.path]
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: { _ in })
+        if let cwebp = CodecTools.path("cwebp") {
+            try await runTool(executable: cwebp, arguments: ["-quiet", "-mt", "-m", "5", "-sharp_yuv", "-metadata", "icc", "-q", String(q), inputURL.path, "-o", outputURL.path], progress: { _ in })
+            return
+        }
+        let ffmpeg = try requireFFmpeg()
+        let args = ["-y", "-i", inputURL.path, "-c:v", "libwebp", "-compression_level", "5", "-quality", "\(q)", outputURL.path]
+        try await runTool(executable: ffmpeg, arguments: args, progress: { _ in })
     }
 
     nonisolated private static func requireFFmpeg() throws -> String {
@@ -225,7 +275,7 @@ enum MediaProcessor {
         return path
     }
 
-    nonisolated private static func runFFmpeg(
+    nonisolated static func runTool(
         executable: String,
         arguments: [String],
         progress: @escaping @Sendable (Double) -> Void
@@ -322,6 +372,7 @@ enum MediaProcessor {
         }
 
         let box = ProcessBox()
+        let toolName = URL(fileURLWithPath: executable).lastPathComponent
         let drainQueue = DispatchQueue(label: "local.chen.mactoolkit.ffmpeg.stderr")
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -378,7 +429,7 @@ enum MediaProcessor {
                         } else {
                             let msg = state.errorSummary()
                             continuation.resume(throwing: FileProcessError.processFailed(
-                                msg.isEmpty ? "ffmpeg 处理失败（退出码 \(proc.terminationStatus)）" : "ffmpeg 失败：\(msg)"
+                                msg.isEmpty ? "\(toolName) 处理失败（退出码 \(proc.terminationStatus)）" : "\(toolName) 失败：\(msg)"
                             ))
                         }
                     }
@@ -392,7 +443,7 @@ enum MediaProcessor {
                 } catch {
                     readHandle.readabilityHandler = nil
                     if box.tryResume() {
-                        continuation.resume(throwing: FileProcessError.processFailed("无法启动 ffmpeg：\(error.localizedDescription)"))
+                        continuation.resume(throwing: FileProcessError.processFailed("无法启动 \(toolName)：\(error.localizedDescription)"))
                     }
                 }
             }

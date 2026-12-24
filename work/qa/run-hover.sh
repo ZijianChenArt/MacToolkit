@@ -23,7 +23,7 @@ trap 'rm -rf -- "$scratch"' EXIT
     cat "$here/HoverBench.swift"
 } > "$scratch/Bench.swift"
 printf 'Hover QA %s [%s]\n' "$sourceDir" "$(shasum -a 256 "$scratch/Bench.swift" | cut -c1-12)"
-swiftc -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library "$scratch/Bench.swift" -o "$scratch/Bench"
+bash "$here/compile-shelf.sh" "$sourceDir" "$scratch/Bench.swift" "$scratch/Bench"
 if [ "$mode" = --run ]; then
     mkdir "$scratch/files"
     "$scratch/Bench" "$scratch/files"

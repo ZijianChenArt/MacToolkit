@@ -142,6 +142,8 @@ enum ToolkitIcons {
         cg.setStrokeColor(white)
         switch pane {
         case .permissions:
+            cg.translateBy(x: 0, y: 100)
+            cg.scaleBy(x: 1, y: -1)
             cg.setLineWidth(7)
             cg.setLineJoin(.round)
             cg.move(to: CGPoint(x: 50, y: 83))
@@ -502,5 +504,28 @@ struct ToolkitIconView: View {
             .shadow(color: pane.hue.opacity(0.18), radius: max(1, size * 0.07), y: max(0.5, size * 0.04))
             .shadow(color: .black.opacity(0.08), radius: max(0.5, size * 0.04), y: max(0.5, size * 0.02))
             .accessibilityHidden(true)
+    }
+}
+
+/// Keep the hit area fixed while correcting visual weight at small symbol sizes.
+struct CircleButtonSymbol: View {
+    let name: String
+    let diameter: CGFloat
+    let pointSize: CGFloat
+
+    private var opticalOffset: CGSize {
+        switch name {
+        case "square.and.arrow.down", "arrow.counterclockwise", "tray.and.arrow.down":
+            CGSize(width: 0, height: -0.5)
+        default: .zero
+        }
+    }
+
+    var body: some View {
+        Image(systemName: name)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: pointSize, weight: .medium))
+            .offset(opticalOffset)
+            .frame(width: diameter, height: diameter, alignment: .center)
     }
 }

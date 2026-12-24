@@ -94,6 +94,18 @@ enum ShelfLayout {
     static let sidePause: TimeInterval = 0.055
     static let idleNotchDwell: TimeInterval = 0.14
     static let pageSize = 5
+    static let actionRowHeight: CGFloat = 36
+    static let dividerGap: CGFloat = 8
+    static let drawerPadding: CGFloat = 7
+    static let dividerHeight: CGFloat = 0.5
+
+    static func actionRowY(compact: Bool) -> CGFloat { compact ? 94 : 92 }
+
+    static func fileDrawerHeight(_ drawer: NotchDrawerMode, compact: Bool) -> CGFloat {
+        let header: CGFloat = compact ? 0 : 36 // Camera height is added by ShelfAnchor.frame.
+        let dividerBottom = header + actionRowY(compact: compact) + actionRowHeight + dividerGap + dividerHeight
+        return ceil(dividerBottom + 2 * drawerPadding + drawer.height + (shadowPadBottom - shadowExtraBottom))
+    }
 }
 
 struct ShelfAnchor {
@@ -150,7 +162,7 @@ struct ShelfAnchor {
                           width: hover.width + 48, height: topEdge - approachBottom)
         idleHoverRect = notch
             ? NSRect(x: center - neck / 2 - 14, y: top - 4, width: neck + 28, height: cameraHeight + 8)
-            : NSRect(x: center - 80, y: screen.frame.maxY - 10, width: 160, height: 14)
+            : badge.union(NSRect(x: center - 80, y: screen.frame.maxY - 10, width: 160, height: 14))
         let zoneWidth = notch ? max(260, neck + 118) : 256
         let bottom = top - (notch ? 96 : 128)
         // Allow a fast file drag to land against the screen edge, including the gap.
@@ -272,6 +284,7 @@ final class ShelfController: NSObject, ObservableObject {
         if !filesEnabled && armed {
             endTargets()
         }
+        if enabled { refreshBadges() }
         guard let active else { return }
         if !filesEnabled && !clipboardEnabled && !aiQuotaEnabled {
             collapse()
@@ -723,6 +736,10 @@ final class ShelfController: NSObject, ObservableObject {
         if wasArmed { refreshBadges() }
     }
 
+    private var idleModule: Pane {
+        clipboardEnabled ? .clipboard : (filesEnabled ? .shelf : .aiQuota)
+    }
+
     private func refreshBadges() {
         if count != list.files.count { count = list.files.count }
         let activity = currentActivity
@@ -733,11 +750,12 @@ final class ShelfController: NSObject, ObservableObject {
         let showLeft = activity != .none
         let folder = count == 1 && list.files.first?.url.hasDirectoryPath == true
         for display in displays {
+            let idleEntry = !display.anchor.hasNotch && (filesEnabled || clipboardEnabled || aiQuotaEnabled)
             display.updateBadgeGeometry(showLeft: showLeft, showRight: showRight)
-            display.badgeView.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
-            display.caption?.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
+            display.badgeView.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight, idleModule: idleModule)
+            display.caption?.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight, idleModule: idleModule)
             if !display.panel.isVisible { display.canvas.discardStaleContent(for: list.files) }
-            if enabled && (showRight || showLeft) && !armed && display !== active && !display.closing {
+            if enabled && (showRight || showLeft || idleEntry) && !armed && display !== active && !display.closing {
                 if !display.badge.isVisible {
                     display.awaitExit = !display.canReverseClose && display.anchor.hover.contains(pointerLocation())
                     display.canReverseClose = false
@@ -1100,6 +1118,7 @@ final class ShelfController: NSObject, ObservableObject {
         for screen in NSScreen.screens {
             let anchor = ShelfAnchor(screen)
             let topEdge = NSPoint(x: anchor.center, y: screen.frame.maxY)
+            if !anchor.hasNotch && !anchor.idleHoverRect.contains(NSPoint(x: anchor.badge.midX, y: anchor.badge.midY)) { return false }
             guard anchor.idleHoverRect.contains(topEdge),
                   anchor.hover.contains(topEdge),
                   anchor.approach.contains(topEdge),
@@ -1247,6 +1266,7 @@ private final class ShelfDisplay {
         }
         badgeView.activate = { [weak self] in
             guard let self, self.badge.isVisible else { return }
+            self.canvas.activeTab = self.canvas.clipboardEnabled && (self.owner?.count ?? 0) == 0 ? .clipboard : .files
             self.owner?.show(self, incoming: false, requestFocus: true)
         }
     }
@@ -1298,14 +1318,12 @@ private final class ShelfDisplay {
             return base + extra
         }
         let base = anchor.hasNotch ? ShelfLayout.notchContentHeight : ShelfLayout.contentHeight
-        let hasQuota = quotaOn && (owner?.aiQuotaManager.map { !$0.visibleSnapshots.isEmpty } ?? false)
-        let extra: CGFloat
-        if let drawer {
-            extra = (drawer == .aiQuota && !hasQuota) ? 0 : (drawer.height + 8)
-        } else {
-            extra = 0
+        guard let drawer else { return base }
+        if drawer != .aiQuota {
+            return ShelfLayout.fileDrawerHeight(drawer, compact: anchor.hasNotch)
         }
-        return base + extra
+        let hasQuota = quotaOn && (owner?.aiQuotaManager.map { !$0.visibleSnapshots.isEmpty } ?? false)
+        return base + (hasQuota ? drawer.height + 8 : 0)
     }
 
     func updateBadgeGeometry(showLeft: Bool, showRight: Bool) {
@@ -1345,7 +1363,7 @@ private final class ShelfDisplay {
         closing = false
         cue?.isHidden = true
         if !expanded {
-            canvas.compactExtension = retrieving && !anchor.hasNotch ? ShelfLayout.badgeHeight : 0
+            canvas.compactExtension = !incoming && !anchor.hasNotch && badge.isVisible ? ShelfLayout.badgeHeight : 0
             canvas.compactRight = retrieving && anchor.hasNotch ? ShelfLayout.countWing : 0
             canvas.neck = anchor.hasNotch || incoming ? anchor.neck : anchor.badge.width
         }
@@ -1387,7 +1405,7 @@ private final class ShelfDisplay {
         closing = true
         if target.isVisible && completedDrag == nil { setTargetFrame(anchor.trigger) }
         let returningToBadge = !target.isVisible && (owner?.count ?? 0) > 0
-        canvas.compactExtension = returningToBadge && !anchor.hasNotch ? ShelfLayout.badgeHeight : 0
+        canvas.compactExtension = !target.isVisible && !anchor.hasNotch ? ShelfLayout.badgeHeight : 0
         canvas.compactRight = returningToBadge && anchor.hasNotch ? ShelfLayout.countWing : 0
         if !anchor.hasNotch { canvas.neck = target.isVisible ? anchor.neck : anchor.badge.width }
         panel.ignoresMouseEvents = true
@@ -1598,7 +1616,7 @@ private final class ShelfCapsule: NSView {
         update(1)
     }
 
-    func update(_ count: Int, folder: Bool = false, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true) {
+    func update(_ count: Int, folder: Bool = false, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true, idleModule: Pane = .shelf) {
         if attached {
             let size = min(22, bounds.height - 4)
             ringView.isHidden = !showRight
@@ -1675,8 +1693,13 @@ private final class ShelfCapsule: NSView {
                 symbolName = "antenna.radiowaves.left.and.right"
                 newText = "局域网传输中"
             case .none:
-                symbolName = "tray.fill"
-                newText = folder ? "1 个文件夹" : quantity + " 个文件"
+                if count == 0 {
+                    symbolName = idleModule == .shelf ? "tray.fill" : idleModule.symbol
+                    newText = idleModule == .clipboard ? "剪贴板" : idleModule.title
+                } else {
+                    symbolName = "tray.fill"
+                    newText = folder ? "1 个文件夹" : quantity + " 个文件"
+                }
             }
         }
         if lastSymbolName != symbolName {
@@ -1738,11 +1761,13 @@ private final class ShelfBadge: NSView {
         setAccessibilityRole(.button)
     }
     required init?(coder: NSCoder) { nil }
-    func update(_ count: Int, folder: Bool, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true) {
+    func update(_ count: Int, folder: Bool, activity: ShelfActivity = .none, showLeft: Bool = false, showRight: Bool = true, idleModule: Pane = .shelf) {
         capsule.frame = bounds
-        capsule.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight)
+        capsule.update(count, folder: folder, activity: activity, showLeft: showLeft, showRight: showRight, idleModule: idleModule)
         if activity != .none {
             setAccessibilityLabel("展开暂存区，后台任务进行中")
+        } else if count == 0 {
+            setAccessibilityLabel("展开" + idleModule.title)
         } else {
             setAccessibilityLabel("展开暂存区，共 \(count) 项")
         }

@@ -78,16 +78,16 @@ private struct PinOverlayView: View {
             if showToolbar {
                 GlassEffectContainer(spacing: 0) {
                     HStack(alignment: .center, spacing: 6) {
-                        PinGlassCircleButton(symbol: "doc.on.doc", size: 28, iconSize: 12, helpText: "复制图片 · ⌘C", tooltipAbove: true, opticalOffset: CGSize(width: 0, height: -0.25)) {
+                        PinGlassCircleButton(symbol: "doc.on.doc", size: 28, iconSize: 12, helpText: "复制图片 · ⌘C", tooltipAbove: true) {
                             model.onCopy?()
                         }
-                        PinGlassCircleButton(symbol: "square.and.arrow.down", size: 28, iconSize: 12, helpText: "下载保存 · ⌘S", tooltipAbove: true, opticalOffset: CGSize(width: 0, height: -0.5)) {
+                        PinGlassCircleButton(symbol: "square.and.arrow.down", size: 28, iconSize: 12, helpText: "下载保存 · ⌘S", tooltipAbove: true) {
                             model.onSave?()
                         }
                         PinGlassCircleButton(symbol: "tray.and.arrow.down", size: 28, iconSize: 12, helpText: "发送到暂存盘", tooltipAbove: true) {
                             model.onSendToShelf?()
                         }
-                        PinGlassCircleButton(symbol: "arrow.counterclockwise", size: 28, iconSize: 11.5, helpText: "重置大小/透明度 · ⌘0", tooltipAbove: true, opticalOffset: CGSize(width: 0, height: -0.5)) {
+                        PinGlassCircleButton(symbol: "arrow.counterclockwise", size: 28, iconSize: 11.5, helpText: "重置大小/透明度 · ⌘0", tooltipAbove: true) {
                             model.onReset?()
                         }
                     }
@@ -109,23 +109,20 @@ private struct PinGlassCircleButton: View {
     var destructive: Bool = false
     let helpText: String
     var tooltipAbove: Bool = true
-    var opticalOffset: CGSize = .zero
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: iconSize, weight: .semibold))
+            CircleButtonSymbol(name: symbol, diameter: size, pointSize: iconSize)
                 .foregroundStyle(.white.opacity(hovering ? 1.0 : 0.92))
-                .offset(opticalOffset)
-                .frame(width: size, height: size)
                 .background((destructive ? Color.red : Color.white).opacity(hovering ? (destructive ? 0.42 : 0.24) : 0), in: Circle())
                 .overlay(Circle().strokeBorder((destructive ? Color.red : Color.white).opacity(hovering ? (destructive ? 0.54 : 0.38) : 0), lineWidth: 0.75))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: Circle())
+        .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: tooltipAbove)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)

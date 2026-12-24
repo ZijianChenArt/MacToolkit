@@ -117,7 +117,7 @@ final class FileProcessorCoordinator: ObservableObject {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
-        runTask(label: "正在压缩图片…", inputs: urls, showSizeDelta: true) {
+        runTask(label: "正在压缩图片…", inputs: urls, showSizeDelta: true, skipLarger: true) {
             try await ImageProcessor.compressImages(urls: urls, preset: preset, maxWidth: maxWidth, stripEXIF: stripEXIF)
         }
     }
@@ -182,6 +182,7 @@ final class FileProcessorCoordinator: ObservableObject {
         label: String,
         inputs: [URL],
         showSizeDelta: Bool = false,
+        skipLarger: Bool = false,
         work: @escaping @Sendable () async throws -> [URL],
         onSuccess: (([URL]) -> Void)? = nil
     ) {
@@ -208,9 +209,11 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.isBusy = false
                 self.progress = nil
                 self.lastProcessedURLs = outputs
-                self.onOutputsReady?(outputs)
+                if !outputs.isEmpty { self.onOutputsReady?(outputs) }
                 let summary: String
-                if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: inputs, outputs: outputs) {
+                if skipLarger && outputs.count < inputs.count {
+                    summary = "压缩完成 \(outputs.count) 项，跳过 \(inputs.count - outputs.count) 项未变小的图片"
+                } else if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: inputs, outputs: outputs) {
                     summary = "完成 · \(delta)"
                 } else {
                     summary = "处理完成（\(outputs.count) 项）"
@@ -315,10 +318,8 @@ final class FileProcessorCoordinator: ObservableObject {
         var total: Int64 = 0
         for url in urls {
             if url.hasDirectoryPath { return nil }
-            guard !ShelfFile.usesPathOnly(url),
-                  let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
-                  let size = vals.fileSize, size > 0 else { continue }
-            total += Int64(size)
+            guard !ShelfFile.usesPathOnly(url) else { continue }
+            total += Int64(CodecTools.bytes(url))
         }
         return total
     }

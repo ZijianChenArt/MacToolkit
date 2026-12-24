@@ -37,7 +37,17 @@ enum PDFProcessor {
     }
 
     nonisolated static func splitPDFToImages(url: URL, scale: CGFloat = 2.0) async throws -> [URL] {
-        try splitPDFToImagesSync(url: url, scale: scale)
+        let pages = try splitPDFToImagesSync(url: url, scale: scale)
+        do {
+            for page in pages {
+                try Task.checkCancellation()
+                try await CodecTools.optimize(page, format: .png)
+            }
+            return pages
+        } catch {
+            for page in pages { try? FileManager.default.removeItem(at: page) }
+            throw error
+        }
     }
 
     nonisolated static func splitPDFToImagesSync(url: URL, scale: CGFloat = 2.0, outputDirectory: URL? = nil) throws -> [URL] {

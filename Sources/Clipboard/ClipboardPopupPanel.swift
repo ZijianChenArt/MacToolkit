@@ -246,10 +246,8 @@ private struct NotchRowIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
+            CircleButtonSymbol(name: symbol, diameter: 26, pointSize: 11.5)
                 .foregroundStyle(Color.primary.opacity(hovering ? 1.0 : 0.92))
-                .frame(width: 26, height: 26)
                 .background(
                     (destructive ? (hovering ? Color.red.opacity(0.42) : Color.primary.opacity(0.12)) : Color.primary.opacity(hovering ? 0.24 : 0.12)),
                     in: Circle()
@@ -263,6 +261,7 @@ private struct NotchRowIconButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(help)
         .notchTooltip(help, preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)

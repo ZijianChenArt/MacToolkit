@@ -30,8 +30,7 @@ test -f Sources/ShelfController.swift && test -f Sources/ShelfCanvas.swift || {
 
 printf 'Shelf source snapshot\n'
 shasum -a 256 Sources/Shelf*.swift
-swiftc -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library \
-  "$workdir/ShelfHarness.swift" -o "$workdir/ShelfHarness"
+bash "$here/compile-shelf.sh" Sources "$workdir/ShelfHarness.swift" "$workdir/ShelfHarness"
 if [ "${1:---check}" = --run ]; then
     mkdir "$workdir/fixtures"
     "$workdir/ShelfHarness" "$workdir/fixtures"

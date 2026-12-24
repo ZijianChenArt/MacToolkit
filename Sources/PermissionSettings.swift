@@ -8,6 +8,7 @@ struct PermissionCheck {
     let status: String
     let missing: Bool
     let allowed: Bool
+    var actionTitle = "前往设置"
     let open: () -> Void
 }
 
@@ -50,8 +51,14 @@ extension IsletModel {
             PermissionCheck(title: "剪贴板", detail: "读取复制内容并保留历史记录。", status: pasteStatus, missing: modules.contains(.clipboard) && pasteAccess == .alwaysDeny, allowed: pasteAccess == .alwaysAllow) { [weak self] in
                 self?.openPrivacy("Privacy_Pasteboard")
             },
-            PermissionCheck(title: "登录时启动", detail: "登录后自动运行，可在通用设置中关闭。", status: approval ? "待批准" : (login ? "已开启" : "已关闭"), missing: approval, allowed: login) {
-                SMAppService.openSystemSettingsLoginItems()
+            PermissionCheck(title: "登录时启动",
+                            detail: loginHint.isEmpty ? "登录后在菜单栏运行，可在通用设置中关闭。" : loginHint,
+                            status: approval ? "待批准" : (login ? "已开启" : "已关闭"),
+                            missing: approval, allowed: login,
+                            actionTitle: login || approval ? "前往设置" : "开启") { [weak self] in
+                guard let self else { return }
+                if login || approval { SMAppService.openSystemSettingsLoginItems() }
+                else { changeLogin(true) }
             }
         ]
     }
@@ -120,8 +127,8 @@ struct PermissionSettings: View {
             Spacer(minLength: 4)
             Text(item.status).font(.callout)
                 .foregroundStyle(item.missing ? Color.orange : (item.allowed ? Color.green : Color.secondary))
-            Button("前往设置", action: item.open)
-                .accessibilityLabel("前往\(item.title)设置")
+            Button(item.actionTitle, action: item.open)
+                .accessibilityLabel("\(item.title)，\(item.actionTitle)")
         }
         .padding(.vertical, 2)
     }

@@ -160,8 +160,7 @@ struct NotchHeaderGlassView: View {
 
                     NotchHeaderIconPill(
                         symbol: "chevron.up",
-                        helpText: "收起面板（Esc）",
-                        opticalOffset: CGSize(width: 0, height: -0.5)
+                        helpText: "收起面板（Esc）"
                     ) {
                         model.onClose?()
                     }
@@ -212,17 +211,13 @@ struct NotchPageCircleButton: View {
     let symbol: String
     let enabled: Bool
     let helpText: String
-    var opticalOffsetX: CGFloat = 0
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .semibold))
+            CircleButtonSymbol(name: symbol, diameter: 28, pointSize: 12)
                 .foregroundStyle(Color.primary.opacity(enabled ? (hovering ? 1.0 : 0.90) : 0.32))
-                .offset(x: opticalOffsetX)
-                .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(enabled && hovering ? 0.22 : 0), in: Circle())
                 .overlay(Circle().strokeBorder(Color.primary.opacity(enabled && hovering ? 0.36 : 0), lineWidth: 0.75))
                 .contentShape(Circle())
@@ -230,6 +225,7 @@ struct NotchPageCircleButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .frostedControlGlass(in: Circle())
+        .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -239,23 +235,20 @@ struct NotchPageCircleButton: View {
 private struct NotchHeaderIconPill: View {
     let symbol: String
     let helpText: String
-    var opticalOffset: CGSize = .zero
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
+            CircleButtonSymbol(name: symbol, diameter: 26, pointSize: 11.5)
                 .foregroundStyle(Color.primary.opacity(hovering ? 1.0 : 0.90))
-                .offset(opticalOffset)
-                .frame(width: 26, height: 26)
                 .background(Color.primary.opacity(hovering ? 0.22 : 0), in: Circle())
                 .overlay(Circle().strokeBorder(Color.primary.opacity(hovering ? 0.36 : 0), lineWidth: 0.75))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .frostedControlGlass(in: Circle())
+        .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: false)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -301,7 +294,7 @@ struct NotchActionBarGlassView: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: ShelfLayout.dividerGap) {
             GlassEffectContainer(spacing: 0) {
                 if let message = model.statusMessage {
                     NotchStatusGlassBar(
@@ -353,13 +346,13 @@ struct NotchActionBarGlassView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 36)
+            .frame(height: ShelfLayout.actionRowHeight)
 
             if let drawer = model.activeDrawer, (model.statusMessage == nil || drawer == .aiQuota) {
-                VStack(spacing: 7) {
+                VStack(spacing: ShelfLayout.drawerPadding) {
                     Rectangle()
                         .fill(Color.primary.opacity(0.11))
-                        .frame(height: 0.5)
+                        .frame(height: ShelfLayout.dividerHeight)
                         .padding(.horizontal, 6)
 
                     NotchInlineDrawerContent(model: model, drawer: drawer)
@@ -465,7 +458,7 @@ private struct NotchInlineDrawerContent: View {
                             NotchDrawerOptionPill(
                                 title: target.displayName,
                                 selected: false,
-                                helpText: target == .mp4 ? "转为 H.264 MP4" : (target == .gif ? "转为循环 GIF 动图" : "提取为 \(target.displayName) 音频")
+                                helpText: target == .mp4 ? "兼容的 H.264 / HEVC 视频直接封装为 MP4，其他视频转为 H.264" : (target == .gif ? "转为循环 GIF 动图" : "提取为 \(target.displayName) 音频")
                             ) {
                                 model.onConvertVideoFormat?(target)
                             }
@@ -485,7 +478,7 @@ private struct NotchInlineDrawerContent: View {
                             NotchDrawerOptionPill(
                                 title: preset.title,
                                 selected: model.videoCompressPreset == preset,
-                                helpText: "硬件加速压缩（\(preset.title)）"
+                                helpText: preset == .standard ? "优先使用 H.264，保留分辨率" : "优先使用 HEVC，缩小分辨率和体积"
                             ) {
                                 model.videoCompressPreset = preset
                             }
@@ -961,6 +954,7 @@ private struct NotchOverflowMenuPill: View {
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
         .frostedControlGlass(in: Capsule())
+        .accessibilityLabel("更多操作")
         .notchTooltip("更多操作", preferAbove: true)
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)

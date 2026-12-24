@@ -5,6 +5,16 @@ case "${1:-}" in
   ""|--stage|--self-test) ;;
   *) echo "Usage: ./build.sh [--stage|--self-test]" >&2; exit 64 ;;
 esac
+# Local installs reuse the selected signing identity. Staging for public
+# releases must never automatically embed the personal certificate.
+if [[ -z "${1:-}" && -z "${DEVELOPER_ID_APPLICATION:-}${APPLE_DEVELOPMENT:-}" && -f work/apple-development.sha1 ]]; then
+  APPLE_DEVELOPMENT=$(<work/apple-development.sha1)
+  if [[ ${#APPLE_DEVELOPMENT} != 40 || "$APPLE_DEVELOPMENT" == *[^0-9A-Fa-f]* ]] ||
+     ! security find-identity -v -p codesigning | grep -F "$APPLE_DEVELOPMENT" | grep -F '"Apple Development:' >/dev/null; then
+    echo "本机开发证书不可用，请在 Xcode 中检查证书并更新 work/apple-development.sha1。" >&2
+    exit 1
+  fi
+fi
 mkdir -p work
 stage=$(mktemp -d "$PWD/work/build.XXXXXXXX")
 name="Mac 工具集.app"

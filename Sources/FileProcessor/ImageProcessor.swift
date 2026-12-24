@@ -158,22 +158,26 @@ enum ImageProcessor {
         maxWidth: ImageMaxWidthPreset,
         stripEXIF: Bool
     ) async throws -> [URL] {
-        let hasFFmpeg = MediaProcessor.resolveFFmpegPath() != nil
+        let canEncodeWebP = supportsNativeWebPEncode || CodecTools.webPAvailable
         var outputs: [URL] = []
         do {
             for url in urls {
                 try Task.checkCancellation()
                 let ext = url.pathExtension.lowercased()
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 1,
+                   ["gif", "webp", "png", "tif", "tiff"].contains(ext) {
+                    throw FileProcessError.unsupportedInput("多帧图片不能按静态图压缩，以免丢失动画或页面。")
+                }
                 let targetFormat: ImageOutputFormat
                 switch ext {
                 case "heic", "heif":
                     targetFormat = .heic
                 case "webp":
-                    targetFormat = (supportsNativeWebPEncode || hasFFmpeg) ? .webp : .jpeg
+                    targetFormat = canEncodeWebP ? .webp : .png
                 case "png":
                     let hasAlpha = imageHasAlpha(at: url)
                     if hasAlpha {
-                        targetFormat = (supportsNativeWebPEncode || hasFFmpeg) ? .webp : .png
+                        targetFormat = canEncodeWebP ? .webp : .png
                     } else {
                         targetFormat = .jpeg
                     }
@@ -187,6 +191,10 @@ enum ImageProcessor {
                     stripMetadata: stripEXIF
                 )
                 let out = try await convertSingle(url: url, options: opts, suffixOverride: "_compressed")
+                if maxWidth == .original, CodecTools.bytes(url) > 0, CodecTools.bytes(out) >= CodecTools.bytes(url) {
+                    try? FileManager.default.removeItem(at: out)
+                    continue
+                }
                 outputs.append(out)
             }
             return outputs
@@ -239,8 +247,8 @@ enum ImageProcessor {
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + suffix, ext: options.format.rawValue)
 
         if options.format == .webp && !supportsNativeWebPEncode {
-            guard MediaProcessor.resolveFFmpegPath() != nil else {
-                throw FileProcessError.imageExportFailed("macOS 系统未内置 WebP 编码器，导出 WebP 需安装 ffmpeg（brew install ffmpeg），或改选 HEIC / JPG / PNG。")
+            guard CodecTools.webPAvailable else {
+                throw FileProcessError.imageExportFailed("macOS 系统未内置 WebP 编码器，导出 WebP 需安装 libwebp（brew install webp），或改选 HEIC / JPG / PNG。")
             }
             let tempPNG = FileProcessorCache.uniqueURL(baseName: ".tmp_\(UUID().uuidString)", ext: "png")
             defer { try? FileManager.default.removeItem(at: tempPNG) }
@@ -260,9 +268,11 @@ enum ImageProcessor {
         }
 
         do {
-            return try autoreleasepool {
+            let result = try autoreleasepool {
                 try convertSingleSync(url: url, options: options, outputURL: outURL)
             }
+            try await CodecTools.optimize(result, format: options.format)
+            return result
         } catch {
             try? FileManager.default.removeItem(at: outURL)
             throw error
@@ -317,7 +327,7 @@ enum ImageProcessor {
         for url in urls {
             try Task.checkCancellation()
             let ext = url.pathExtension.lowercased()
-            if ext == "webp" && !supportsNativeWebPEncode && MediaProcessor.resolveFFmpegPath() != nil {
+            if ext == "webp" && !supportsNativeWebPEncode && CodecTools.webPAvailable {
                 let stem = url.deletingPathExtension().lastPathComponent
                 let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_noexif", ext: "webp")
                 let tempPNG = FileProcessorCache.uniqueURL(baseName: ".tmp_\(UUID().uuidString)", ext: "png")

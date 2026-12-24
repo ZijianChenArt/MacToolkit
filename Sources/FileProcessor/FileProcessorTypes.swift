@@ -49,9 +49,8 @@ enum NotchDrawerMode: Equatable {
 
     var height: CGFloat {
         switch self {
-        case .imageFormat, .videoFormat, .audioFormat, .archiveFormat: return 48
-        case .imageCompress: return 82
-        case .videoCompress: return 50
+        case .imageFormat, .videoFormat, .audioFormat, .archiveFormat, .videoCompress: return 32
+        case .imageCompress: return 28 + 7 + 28
         case .aiQuota: return 94
         }
     }

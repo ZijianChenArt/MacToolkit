@@ -118,9 +118,7 @@ private struct AIQuotaCapsuleBarView: View {
                 let fraction = snap.displayFraction ?? 0
                 let level = AIQuotaLevel.classify(fraction: fraction, lowThresholdPercent: lowThreshold)
                 HStack(spacing: 4) {
-                    Text(snap.provider.shortCode)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(level == .low ? Color(red: 1.0, green: 0.42, blue: 0.38) : (dark ? Color.white.opacity(0.88) : Color.black.opacity(0.80)))
+                    AIProviderBadgeView(provider: snap.provider, size: 14)
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule()

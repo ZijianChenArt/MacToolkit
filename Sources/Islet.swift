@@ -129,8 +129,11 @@ final class IsletModel: ObservableObject {
     func begin() {
         live = true
         if !defaults.bool(forKey: "login.initialized") {
-            defaults.set(true, forKey: "login.initialized")
-            if !login && !approval { changeLogin(true) }
+            if login || approval {
+                defaults.set(true, forKey: "login.initialized")
+            } else {
+                changeLogin(true)
+            }
         }
         watching = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             Task { @MainActor [weak self] in
@@ -274,17 +277,29 @@ final class IsletModel: ObservableObject {
     }
     func readLogin() {
         let value = SMAppService.mainApp.status
+        let changed = login != (value == .enabled) || approval != (value == .requiresApproval)
         login = value == .enabled
         approval = value == .requiresApproval
-        if approval { loginHint = "等待系统允许登录项" }
-        else if login { loginHint = "" }
+        if approval { loginHint = "请在系统设置的「登录项与扩展」中允许 Mac 工具集。" }
+        else if changed { loginHint = "" }
     }
     func changeLogin(_ on: Bool) {
         loginHint = ""
         do {
             if on { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-        } catch { loginHint = error.localizedDescription }
+            defaults.set(true, forKey: "login.initialized")
+        } catch {
+            readLogin()
+            if approval || login == on {
+                defaults.set(true, forKey: "login.initialized")
+            } else {
+                let action = on ? "开启" : "关闭"
+                loginHint = "无法\(action)登录项。请从「应用程序」打开 Mac 工具集，并检查系统设置中的「登录项与扩展」。"
+                NSLog("Login item change failed: %@", error as NSError)
+            }
+            return
+        }
         readLogin()
     }
 }
@@ -355,7 +370,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         let targetSize = NSSize(width: 19, height: 18)
         let cropped = NSImage(size: targetSize, flipped: false) { _ in
             source.draw(
-                in: NSRect(x: -3.0, y: -3.2, width: 25.0, height: 25.0),
+                in: NSRect(x: -3.0, y: -3.5, width: 25.0, height: 25.0),
                 from: .zero,
                 operation: .sourceOver,
                 fraction: 1.0
@@ -597,7 +612,8 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         model.navigate(section)
         if settings == nil {
             let host = NSHostingController(rootView: SettingsRoot(m: model))
-            host.sizingOptions = []
+            // Keep the SwiftUI minimum active when the host installs its toolbar and restores the frame.
+            host.sizingOptions = [.minSize]
             host.safeAreaRegions = []
             let window = NSWindow(contentRect: NSRect(x:0, y:0, width:740, height:670),
                 styleMask:[.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
@@ -612,7 +628,6 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             window.isReleasedWhenClosed = false
             window.contentViewController = host
             window.setContentSize(NSSize(width:740, height:670))
-            window.minSize = NSSize(width:724,height:495)
             window.center()
             if !testing {
                 window.setFrameAutosaveName("IsletSettings")

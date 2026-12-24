@@ -323,7 +323,7 @@ final class ShelfCanvas: ShelfDropView {
             content.addSubview(body)
         }
 
-        glassSub = GlassAppearance.shared.$frost
+        glassSub = GlassAppearance.shared.$level
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -884,13 +884,8 @@ final class ShelfCanvas: ShelfDropView {
             shoulderGlass.style = appearance.outerNSGlassStyle
             shoulderGlass.tintColor = appearance.outerNSGlassTint
         }
-        let style = appearance.nsGlassStyle
-        let tint = appearance.nsCardTint(light: lightMaterial)
         for view in [dropHintView, emptyView] {
-            if let pill = view.subviews.first as? NSGlassEffectView {
-                pill.style = style
-                pill.tintColor = tint
-            }
+            stylePrompt(view.subviews.first as? NSGlassEffectView)
         }
         for tile in tiles {
             tile.refreshGlassAppearance()
@@ -927,13 +922,27 @@ final class ShelfCanvas: ShelfDropView {
         headerBuiltCompact = compact
     }
 
+    private func stylePrompt(_ pill: NSGlassEffectView?) {
+        guard let pill else { return }
+        let light = lightMaterial && !opaqueBackdrop
+        let ink: NSColor = light ? .black : .white
+        pill.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+        pill.style = GlassAppearance.shared.nsGlassStyle
+        pill.tintColor = GlassAppearance.shared.nsCardTint(light: light)
+        // Keep the prompt readable over the dark notch gradient and when
+        // Reduce Transparency is on. Refresh cached views on each change.
+        pill.contentView?.layer?.backgroundColor = (light ? NSColor.white : .black)
+            .withAlphaComponent(opaqueBackdrop ? 0.85 : 0.20).cgColor
+        for view in pill.contentView?.subviews ?? [] {
+            (view as? NSTextField)?.textColor = ink
+            (view as? NSImageView)?.contentTintColor = ink
+        }
+    }
+
     private func ensureDropHint() {
-        let appearance = GlassAppearance.shared
         if dropHintView.subviews.isEmpty {
             let pill = NSGlassEffectView()
-            pill.style = appearance.nsGlassStyle
             pill.cornerRadius = 18
-            pill.tintColor = appearance.nsCardTint(light: lightMaterial)
 
             let inner = ShelfFlippedView()
             inner.wantsLayer = true
@@ -962,21 +971,15 @@ final class ShelfCanvas: ShelfDropView {
         let pillW: CGFloat = 200
         let pillH: CGFloat = 68
         let pill = dropHintView.subviews.first as? NSGlassEffectView
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        pill?.isHidden = opaque
-        pill?.style = appearance.nsGlassStyle
-        pill?.tintColor = appearance.nsCardTint(light: lightMaterial)
+        stylePrompt(pill)
         pill?.frame = NSRect(x: ((contentArea.width - pillW) / 2).rounded(), y: ((contentArea.height - ShelfLayout.shadowPadBottom - pillH) / 2).rounded(), width: pillW, height: pillH)
         pill?.contentView?.frame = NSRect(x: 0, y: 0, width: pillW, height: pillH)
     }
 
     private func ensureEmptyView(compact: Bool, windowHeight: CGFloat) {
-        let appearance = GlassAppearance.shared
         if emptyView.subviews.isEmpty {
             let pill = NSGlassEffectView()
-            pill.style = appearance.nsGlassStyle
             pill.cornerRadius = 16
-            pill.tintColor = appearance.nsCardTint(light: lightMaterial)
 
             let inner = ShelfFlippedView()
             inner.wantsLayer = true
@@ -1011,10 +1014,7 @@ final class ShelfCanvas: ShelfDropView {
         let pillW: CGFloat = 224
         let pillH: CGFloat = 56
         let pill = emptyView.subviews.first as? NSGlassEffectView
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        pill?.isHidden = opaque
-        pill?.style = appearance.nsGlassStyle
-        pill?.tintColor = appearance.nsCardTint(light: lightMaterial)
+        stylePrompt(pill)
         pill?.frame = NSRect(
             x: ((bounds.width - pillW) / 2).rounded(),
             y: max(4, ((baseEmptyBodyH - bottomReserved - 4 - pillH) / 2).rounded()),
@@ -1113,7 +1113,7 @@ final class ShelfCanvas: ShelfDropView {
             let sideMargin: CGFloat = paged ? 58 : 37
             let pitch: CGFloat = (bounds.width - sideMargin * 2) / CGFloat(pageSize)
             let left = (bounds.width - CGFloat(visible.count) * pitch) / 2
-            let tileY: CGFloat = compact ? 8 : 6
+            let tileY: CGFloat = compact ? 2 : 0
 
             if paged {
                 let currentPage = page
@@ -1121,8 +1121,7 @@ final class ShelfCanvas: ShelfDropView {
                     NotchPageCircleButton(
                         symbol: "chevron.left",
                         enabled: currentPage > 0,
-                        helpText: "上一页（\(currentPage + 1)/\(totalPages)）",
-                        opticalOffsetX: -0.5
+                        helpText: "上一页（\(currentPage + 1)/\(totalPages)）"
                     ) { [weak self] in
                         guard let self, self.page > 0 else { return }
                         self.page -= 1
@@ -1131,15 +1130,14 @@ final class ShelfCanvas: ShelfDropView {
                 ))
                 prevHost.wantsLayer = true
                 prevHost.layer?.masksToBounds = false
-                prevHost.frame = NSRect(x: 26, y: tileY + 20, width: 28, height: 28)
+                prevHost.frame = NSRect(x: 26, y: tileY + 34, width: 28, height: 28)
                 filesBodyView.addSubview(prevHost)
 
                 let nextHost = FirstMouseHostingView(rootView: AnyView(
                     NotchPageCircleButton(
                         symbol: "chevron.right",
                         enabled: (currentPage + 1) * pageSize < files.count,
-                        helpText: "下一页（\(currentPage + 1)/\(totalPages)）",
-                        opticalOffsetX: 0.5
+                        helpText: "下一页（\(currentPage + 1)/\(totalPages)）"
                     ) { [weak self] in
                         guard let self, (self.page + 1) * self.pageSize < self.files.count else { return }
                         self.page += 1
@@ -1148,7 +1146,7 @@ final class ShelfCanvas: ShelfDropView {
                 ))
                 nextHost.wantsLayer = true
                 nextHost.layer?.masksToBounds = false
-                nextHost.frame = NSRect(x: bounds.width - 54, y: tileY + 20, width: 28, height: 28)
+                nextHost.frame = NSRect(x: bounds.width - 54, y: tileY + 34, width: 28, height: 28)
                 filesBodyView.addSubview(nextHost)
             }
 
@@ -1166,7 +1164,7 @@ final class ShelfCanvas: ShelfDropView {
             filesBuiltCompact = compact
         }
 
-        let barY: CGFloat = (compact ? 10 : 8) + 84
+        let barY = ShelfLayout.actionRowY(compact: compact)
         let barFrame = NSRect(x: edgeInset, y: barY, width: bounds.width - edgeInset * 2, height: NotchActionBarGlassView.hostHeight)
         if let existingBar = actionBarHost {
             existingBar.frame = barFrame
@@ -1658,7 +1656,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
     private let selection = CALayer()
     weak var shelf: ShelfCanvas?
     private weak var controller: ShelfController?
-    private let image = NSImageView(frame: NSRect(x: 20, y: 10, width: 48, height: 48))
+    private let image = NSImageView(frame: .zero)
     private let closeButton = CircularCloseButton(hint: "移出暂存区，保留原文件", tooltipAbove: false, idleAlpha: 0.55)
     private var tileHovering = false
     private var tileSelected = false
@@ -1709,10 +1707,11 @@ private final class ShelfTile: NSView, NSDraggingSource {
         displayedURL = file.displayURL
         self.shelf = shelf
         controller = shelf.owner
-        super.init(frame: NSRect(x: 0, y: 0, width: 88, height: 82))
+        let side: CGFloat = 86
+        let cardRect = NSRect(x: 4, y: 5, width: side, height: side)
+        super.init(frame: NSRect(x: 0, y: 0, width: side + 8, height: cardRect.maxY + 1))
         wantsLayer = true
         layer?.masksToBounds = false
-        let cardRect = NSRect(x: 4, y: 5, width: 80, height: 76)
         let appearance = GlassAppearance.shared
         tileGlass.frame = cardRect
         tileGlass.style = appearance.nsGlassStyle
@@ -1731,7 +1730,7 @@ private final class ShelfTile: NSView, NSDraggingSource {
         setAccessibilityLabel(url.lastPathComponent)
         image.imageScaling = .scaleProportionallyUpOrDown
         image.image = Self.icon(for: url)
-        image.frame = NSRect(x: 22, y: 12, width: 44, height: 44)
+        image.frame = NSRect(x: cardRect.minX + 4, y: cardRect.minY + 3, width: side - 8, height: side - 24)
         addSubview(image)
         let label = NSTextField(labelWithString: url.lastPathComponent)
         label.alignment = .center
@@ -1742,10 +1741,10 @@ private final class ShelfTile: NSView, NSDraggingSource {
         shadow.shadowBlurRadius = 2.0
         shadow.shadowOffset = NSSize(width: 0, height: -0.5)
         label.shadow = shadow
-        label.frame = NSRect(x: 8, y: 60, width: 72, height: 16)
+        label.frame = NSRect(x: image.frame.minX, y: image.frame.maxY + 1, width: image.frame.width, height: 16)
         label.lineBreakMode = .byTruncatingMiddle
         addSubview(label)
-        closeButton.frame = NSRect(x: 68, y: 0, width: CircularCloseButton.diameter, height: CircularCloseButton.diameter)
+        closeButton.frame = NSRect(x: bounds.width - CircularCloseButton.diameter, y: 0, width: CircularCloseButton.diameter, height: CircularCloseButton.diameter)
         closeButton.layer?.zPosition = 4
         closeButton.actionHandler = { [weak self] in self?.removeFile() }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self))
