@@ -152,6 +152,10 @@ final class KeyEngine: ObservableObject {
         devices = nil
     }
 
+    isolated deinit {
+        uninstall()
+    }
+
     private func install(_ option: CGEventTapOptions) -> Bool {
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | CGEventMask(1) << $1.rawValue }
@@ -161,12 +165,19 @@ final class KeyEngine: ObservableObject {
             let engine = Unmanaged<KeyEngine>.fromOpaque(context).takeUnretainedValue()
             let consumed = MainActor.assumeIsolated { engine.receive(type, event) }
             return consumed ? nil : Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let runSource = CFMachPortCreateRunLoopSource(nil, port, 0) else { return false }
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        guard let runSource = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            CFMachPortInvalidate(port)
+            return false
+        }
         tap = port
         source = runSource
         CFRunLoopAddSource(CFRunLoopGetMain(), runSource, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
+        guard CGEvent.tapIsEnabled(tap: port) else {
+            uninstall()
+            return false
+        }
         return true
     }
 
@@ -206,10 +217,19 @@ final class KeyEngine: ObservableObject {
     private func receive(_ type: CGEventType, _ event: CGEvent) -> Bool {
         guard isRunning else { return false }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            guard let current = tap else { return false }
+            let isTimeout = type == .tapDisabledByTimeout
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isRunning else { return }
-                self.uninstall()
-                self.status = "系统中断了监听，请重新开启"
+                guard let self, self.isRunning, self.tap === current else { return }
+                if isTimeout {
+                    CGEvent.tapEnable(tap: current, enable: true)
+                    if !CGEvent.tapIsEnabled(tap: current) {
+                        self.refresh()
+                    }
+                } else {
+                    self.uninstall()
+                    self.status = "系统中断了监听，请重新开启"
+                }
             }
             return false
         }
@@ -302,8 +322,12 @@ final class KeyEngine: ObservableObject {
         status = held ? "正在按住 \(rule.command.display)" : "已发送 \(rule.command.display)"
         let task = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.release()
-            if held { self.status = "未收到松开信号，已自动释放" }
+            if held {
+                self.reset()
+                self.status = "未收到松开信号，已自动释放"
+            } else {
+                self.release()
+            }
         }
         releaseTask = task
         // Safety net for software buttons which never send their release.

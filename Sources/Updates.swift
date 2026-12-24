@@ -10,7 +10,9 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
     @Published private(set) var automatic = true
     @Published private(set) var canCheck = false
     private var controller: SPUStandardUpdaterController?
-    private var observation: AnyCancellable?
+    private var observations: Set<AnyCancellable> = []
+    private var postponedHandler: (() -> Void)?
+    private var postponeTimer: Timer?
     private weak var model: IsletModel?
 
     func start(_ model: IsletModel) {
@@ -19,8 +21,12 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
         let driver = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         controller = driver
         automatic = driver.updater.automaticallyChecksForUpdates
-        observation = driver.updater.publisher(for: \.canCheckForUpdates)
+        driver.updater.publisher(for: \.canCheckForUpdates)
             .receive(on: RunLoop.main).sink { [weak self] in self?.canCheck = $0 }
+            .store(in: &observations)
+        driver.updater.publisher(for: \.automaticallyChecksForUpdates)
+            .receive(on: RunLoop.main).sink { [weak self] in self?.automatic = $0 }
+            .store(in: &observations)
     }
 
     func setAutomatic(_ enabled: Bool) {
@@ -49,7 +55,26 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
         availableVersion = nil
     }
 
-    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
-        model?.busyForUpdate == false && NSEvent.pressedMouseButtons == 0
+    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem, untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        let isBusy = (model?.busyForUpdate == true) || NSEvent.pressedMouseButtons != 0
+        guard isBusy else { return false }
+        postponedHandler = installHandler
+        postponeTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { t.invalidate(); return }
+                let stillBusy = (self.model?.busyForUpdate == true) || NSEvent.pressedMouseButtons != 0
+                if !stillBusy {
+                    t.invalidate()
+                    self.postponeTimer = nil
+                    let handler = self.postponedHandler
+                    self.postponedHandler = nil
+                    handler?()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        postponeTimer = timer
+        return true
     }
 }

@@ -74,7 +74,8 @@ enum MediaProcessor {
         candidates.append("/usr/local/bin/ffmpeg")
 
         for path in candidates {
-            if fm.isExecutableFile(atPath: path) {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue, fm.isExecutableFile(atPath: path) {
                 return path
             }
         }
@@ -90,23 +91,28 @@ enum MediaProcessor {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_compressed", ext: "mp4")
+        let vf = preset.maxHeight.map { "scale=-2:'trunc(min(\($0),ih)/2)*2'" } ?? "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         var args = [
             "-y", "-i", url.path,
+            "-map", "0:v:0", "-map", "0:a?", "-sn",
+            "-vf", vf,
             "-c:v", "h264_videotoolbox",
             "-b:v", preset.videoBitrate,
             "-pix_fmt", "yuv420p"
         ]
-        if let maxH = preset.maxHeight {
-            args += ["-vf", "scale=-2:'min(\(maxH),ih)'"]
-        }
         if mute {
             args += ["-an"]
         } else {
             args += ["-c:a", "aac", "-b:a", "128k"]
         }
         args += ["-movflags", "+faststart", outURL.path]
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
-        return outURL
+        do {
+            try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func convertToMP4(
@@ -118,6 +124,8 @@ enum MediaProcessor {
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_converted", ext: "mp4")
         let args = [
             "-y", "-i", url.path,
+            "-map", "0:v:0", "-map", "0:a?", "-sn",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v", "h264_videotoolbox",
             "-b:v", "4000k",
             "-pix_fmt", "yuv420p",
@@ -125,8 +133,13 @@ enum MediaProcessor {
             "-movflags", "+faststart",
             outURL.path
         ]
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
-        return outURL
+        do {
+            try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func videoToGIF(
@@ -136,15 +149,25 @@ enum MediaProcessor {
         let ffmpeg = try requireFFmpeg()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem, ext: "gif")
-        let filter = "fps=12,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer"
-        let args = [
-            "-y", "-i", url.path,
-            "-vf", filter,
-            "-loop", "0",
-            outURL.path
-        ]
-        try await runFFmpeg(executable: ffmpeg, arguments: args, progress: progress)
-        return outURL
+        let paletteURL = FileProcessorCache.uniqueURL(baseName: ".tmp_palette_\(UUID().uuidString)", ext: "png")
+        defer { try? FileManager.default.removeItem(at: paletteURL) }
+        let baseFilter = "fps=12,scale='min(640,iw)':-1:flags=lanczos"
+        do {
+            try await runFFmpeg(
+                executable: ffmpeg,
+                arguments: ["-y", "-i", url.path, "-vf", "\(baseFilter),palettegen=stats_mode=diff", "-update", "1", paletteURL.path],
+                progress: { p in progress(p * 0.45) }
+            )
+            try await runFFmpeg(
+                executable: ffmpeg,
+                arguments: ["-y", "-i", url.path, "-i", paletteURL.path, "-lavfi", "\(baseFilter)[x];[x][1:v]paletteuse=dither=bayer", "-loop", "0", outURL.path],
+                progress: { p in progress(0.45 + p * 0.55) }
+            )
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func extractAudio(
@@ -227,7 +250,13 @@ enum MediaProcessor {
                 let proc = process
                 lock.unlock()
                 if let proc, proc.isRunning {
+                    let pid = proc.processIdentifier
                     proc.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                        if proc.isRunning && pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
+                    }
                 }
             }
 
@@ -241,45 +270,59 @@ enum MediaProcessor {
         final class ParseState: @unchecked Sendable {
             let lock = NSLock()
             var duration: Double?
-            var buffer = ""
-            var lastErrorLine = ""
+            var buffer = Data()
+            var recentLines: [String] = []
 
-            func processChunk(_ chunk: String, flushRemainder: Bool) -> Double? {
+            func processChunk(_ chunk: Data, flushRemainder: Bool) -> Double? {
                 lock.lock()
                 defer { lock.unlock() }
-                buffer += chunk
-                let lines = buffer.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
-                let complete: [String]
-                if flushRemainder {
-                    complete = lines
-                    buffer = ""
-                } else {
-                    complete = Array(lines.dropLast())
-                    buffer = lines.last ?? ""
-                }
+                buffer.append(chunk)
                 var reported: Double?
-                for line in complete {
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty { lastErrorLine = trimmed }
-                    if duration == nil, let dur = MediaProcessor.parseTimestamp(after: "Duration: ", in: line) {
-                        duration = dur
+
+                while let splitIdx = buffer.firstIndex(where: { $0 == 0x0D || $0 == 0x0A }) {
+                    let lineData = buffer[..<splitIdx]
+                    buffer.removeSubrange(...splitIdx)
+                    if let r = handleLine(String(decoding: lineData, as: UTF8.self)) {
+                        reported = r
                     }
-                    if let cur = MediaProcessor.parseTimestamp(after: "time=", in: line),
-                       let dur = duration, dur > 0 {
-                        reported = min(0.99, max(0.0, cur / dur))
+                }
+                if flushRemainder && !buffer.isEmpty {
+                    let tail = String(decoding: buffer, as: UTF8.self)
+                    buffer.removeAll()
+                    if let r = handleLine(tail) {
+                        reported = r
                     }
                 }
                 return reported
             }
 
-            func errorLine() -> String {
+            private func handleLine(_ line: String) -> Double? {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty && !trimmed.hasPrefix("frame=") && !trimmed.hasPrefix("size=") {
+                    recentLines.append(trimmed)
+                    if recentLines.count > 4 {
+                        recentLines.removeFirst(recentLines.count - 4)
+                    }
+                }
+                if duration == nil, let dur = MediaProcessor.parseTimestamp(after: "Duration: ", in: line) {
+                    duration = dur
+                }
+                if let cur = MediaProcessor.parseTimestamp(after: "time=", in: line),
+                   let dur = duration, dur > 0 {
+                    return min(0.99, max(0.0, cur / dur))
+                }
+                return nil
+            }
+
+            func errorSummary() -> String {
                 lock.lock()
                 defer { lock.unlock() }
-                return lastErrorLine
+                return recentLines.joined(separator: " | ")
             }
         }
 
         let box = ProcessBox()
+        let drainQueue = DispatchQueue(label: "local.chen.mactoolkit.ffmpeg.stderr")
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if box.isCancelled() || Task.isCancelled {
@@ -307,34 +350,37 @@ enum MediaProcessor {
 
                 readHandle.readabilityHandler = { handle in
                     let data = handle.availableData
-                    if data.isEmpty {
-                        handle.readabilityHandler = nil
-                        return
-                    }
-                    guard let chunk = String(data: data, encoding: .utf8) else { return }
-                    if let reported = state.processChunk(chunk, flushRemainder: false) {
-                        progress(reported)
+                    drainQueue.async {
+                        if data.isEmpty {
+                            handle.readabilityHandler = nil
+                            return
+                        }
+                        if let reported = state.processChunk(data, flushRemainder: false) {
+                            progress(reported)
+                        }
                     }
                 }
 
                 process.terminationHandler = { proc in
                     readHandle.readabilityHandler = nil
-                    let remaining = readHandle.readDataToEndOfFile()
-                    let tail = String(data: remaining, encoding: .utf8) ?? ""
-                    if let reported = state.processChunk(tail, flushRemainder: true) {
-                        progress(reported)
-                    }
-                    guard box.tryResume() else { return }
-                    if box.isCancelled() {
-                        continuation.resume(throwing: CancellationError())
-                    } else if proc.terminationStatus == 0 {
-                        progress(1.0)
-                        continuation.resume()
-                    } else {
-                        let msg = state.errorLine()
-                        continuation.resume(throwing: FileProcessError.processFailed(
-                            msg.isEmpty ? "ffmpeg 处理失败（退出码 \(proc.terminationStatus)）" : "ffmpeg 失败：\(msg)"
-                        ))
+                    drainQueue.async {
+                        let remaining = (try? readHandle.readToEnd()) ?? Data()
+                        try? readHandle.close()
+                        if let reported = state.processChunk(remaining, flushRemainder: true) {
+                            progress(reported)
+                        }
+                        guard box.tryResume() else { return }
+                        if box.isCancelled() {
+                            continuation.resume(throwing: CancellationError())
+                        } else if proc.terminationStatus == 0 {
+                            progress(1.0)
+                            continuation.resume()
+                        } else {
+                            let msg = state.errorSummary()
+                            continuation.resume(throwing: FileProcessError.processFailed(
+                                msg.isEmpty ? "ffmpeg 处理失败（退出码 \(proc.terminationStatus)）" : "ffmpeg 失败：\(msg)"
+                            ))
+                        }
                     }
                 }
 

@@ -14,6 +14,8 @@
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.chen.mactoolkit</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>Mac 工具集</string>
 	<key>CFBundlePackageType</key>
@@ -32,6 +34,8 @@
 	<true/>
 	<key>NSInputMonitoringUsageDescription</key>
 	<string>识别你设置的外设快捷键并转发。不会保存日常键入内容。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在局域网内扫码传输暂存盘中的文件。</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/ZijianChenArt/MacToolkit/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>

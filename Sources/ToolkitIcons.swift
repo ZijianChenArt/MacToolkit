@@ -49,7 +49,7 @@ enum ToolkitIcons {
             cg.saveGState()
             cg.addPath(squircle)
             cg.clip()
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = srgbSpace
             if let grad = CGGradient(
                 colorsSpace: cs,
                 colors: [cgColor(topHex), cgColor(bottomHex)] as CFArray,
@@ -126,11 +126,13 @@ enum ToolkitIcons {
         }
     }
 
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     private static func cgColor(_ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
         let r = CGFloat((hex >> 16) & 0xFF) / 255.0
         let g = CGFloat((hex >> 8) & 0xFF) / 255.0
         let b = CGFloat(hex & 0xFF) / 255.0
-        return NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha).cgColor
+        return CGColor(colorSpace: srgbSpace, components: [r, g, b, alpha]) ?? NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha).cgColor
     }
 
     private static func drawGlyph(for pane: Pane, in cg: CGContext) {

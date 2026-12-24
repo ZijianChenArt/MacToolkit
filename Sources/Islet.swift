@@ -69,9 +69,16 @@ final class IsletModel: ObservableObject {
         padNatural = defaults.bool(forKey: "pad.natural")
         modules = Set(Pane.modules.filter { self.defaults.bool(forKey: $0.pref) })
         for publisher in [scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
+                          shelf.processor.objectWillChange, LANShareServer.shared.objectWillChange,
                           screenPin.objectWillChange, clipboard.objectWillChange, aiQuota.objectWillChange, updates.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
+        screenPin.$hotkey.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.syncShelfModuleFlags() }
+        }.store(in: &subscriptions)
+        clipboard.$hotkey.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.syncShelfModuleFlags() }
+        }.store(in: &subscriptions)
         wireModules()
         checkAccess()
         readLogin()
@@ -145,9 +152,9 @@ final class IsletModel: ObservableObject {
         scroll.stop()
     }
     func checkAccess() {
-        canPost = CGPreflightPostEventAccess()
+        canPost = AXIsProcessTrusted() || CGPreflightPostEventAccess()
         canListen = CGPreflightListenEventAccess()
-        if canPost && (canListen || keys.isRunning) { guidance = "" }
+        if !needsPost && !needsListen { guidance = "" }
     }
     private func legacyRunning() -> Bool {
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.legacyID).contains { !$0.isTerminated }
@@ -372,15 +379,20 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
 
         var minX = sw, maxX = -1, minY = sh, maxY = -1
         var sumA: Double = 0, sumX: Double = 0, sumY: Double = 0
-        for y in 0..<sh {
-            for x in 0..<sw {
-                let a = Double(symRep.colorAt(x: x, y: y)?.alphaComponent ?? 0)
-                if a > 0.08 {
-                    if x < minX { minX = x }; if x > maxX { maxX = x }
-                    if y < minY { minY = y }; if y > maxY { maxY = y }
-                    sumA += a
-                    sumX += a * (Double(x) + 0.5)
-                    sumY += a * (Double(y) + 0.5)
+        if let basePtr = symRep.bitmapData {
+            let bpr = symRep.bytesPerRow
+            let spp = symRep.samplesPerPixel
+            for y in 0..<sh {
+                let row = basePtr + y * bpr
+                for x in 0..<sw {
+                    let a = Double(row[x * spp + 3]) / 255.0
+                    if a > 0.08 {
+                        if x < minX { minX = x }; if x > maxX { maxX = x }
+                        if y < minY { minY = y }; if y > maxY { maxY = y }
+                        sumA += a
+                        sumX += a * (Double(x) + 0.5)
+                        sumY += a * (Double(y) + 0.5)
+                    }
                 }
             }
         }
@@ -694,7 +706,11 @@ struct IsletMain {
         if !args.contains("--inspect-ui"), let id = Bundle.main.bundleIdentifier,
            let prior = NSRunningApplication.runningApplications(withBundleIdentifier:id)
                 .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
-            NSWorkspace.shared.openApplication(at: prior.bundleURL ?? Bundle.main.bundleURL, configuration: .init())
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: prior.bundleURL ?? Bundle.main.bundleURL, configuration: .init()) { _, _ in
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 1.0)
             return
         }
         app.setActivationPolicy(.accessory)

@@ -18,17 +18,25 @@ final class FileProcessorCoordinator: ObservableObject {
     private var clearStatusWork: DispatchWorkItem?
     private var cleanupTimer: Timer?
     private var activeTask: Task<Void, Never>?
+    private var activeTaskID: UInt64 = 0
 
     init() {
-        FileProcessorCache.cleanupExpired()
-        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+        Task.detached(priority: .utility) {
             FileProcessorCache.cleanupExpired()
+        }
+        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+            Task.detached(priority: .utility) {
+                FileProcessorCache.cleanupExpired()
+            }
         }
     }
 
     func stop() {
+        activeTaskID &+= 1
         activeTask?.cancel()
         activeTask = nil
+        isBusy = false
+        progress = nil
         cleanupTimer?.invalidate()
         cleanupTimer = nil
         clearStatusWork?.cancel()
@@ -178,6 +186,8 @@ final class FileProcessorCoordinator: ObservableObject {
         onSuccess: (([URL]) -> Void)? = nil
     ) {
         clearStatusWork?.cancel()
+        activeTaskID &+= 1
+        let taskID = activeTaskID
         isBusy = true
         isError = false
         progress = nil
@@ -185,29 +195,38 @@ final class FileProcessorCoordinator: ObservableObject {
         activeTask = Task { [weak self] in
             do {
                 let outputs = try await work()
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
+                guard !Task.isCancelled else {
+                    self.activeTask = nil
+                    self.isBusy = false
+                    self.progress = nil
+                    self.statusMessage = nil
+                    self.isError = false
+                    return
+                }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
                 self.lastProcessedURLs = outputs
                 self.onOutputsReady?(outputs)
                 let summary: String
-                if showSizeDelta, let delta = Self.formatByteDelta(inputs: inputs, outputs: outputs) {
+                if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: inputs, outputs: outputs) {
                     summary = "完成 · \(delta)"
                 } else {
                     summary = "处理完成（\(outputs.count) 项）"
                 }
+                guard self.activeTaskID == taskID else { return }
                 self.showTransientStatus(summary, error: false)
                 onSuccess?(outputs)
             } catch is CancellationError {
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
                 self.statusMessage = nil
                 self.isError = false
             } catch {
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
@@ -223,43 +242,67 @@ final class FileProcessorCoordinator: ObservableObject {
         work: @escaping @Sendable (@escaping @Sendable (Double) -> Void) async throws -> URL
     ) {
         clearStatusWork?.cancel()
+        activeTaskID &+= 1
+        let taskID = activeTaskID
         isBusy = true
         isError = false
         progress = 0.0
         statusMessage = label
+        final class ProgressGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastPct = -1
+            func shouldReport(_ pct: Int) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if pct == lastPct { return false }
+                lastPct = pct
+                return true
+            }
+        }
+        let gate = ProgressGate()
         let onProgress: @Sendable (Double) -> Void = { [weak self] value in
+            let pct = Int((value * 100).rounded())
+            guard gate.shouldReport(pct) else { return }
             Task { @MainActor in
-                guard let self, self.isBusy else { return }
+                guard let self, self.activeTaskID == taskID, self.isBusy else { return }
                 self.progress = value
-                let pct = Int((value * 100).rounded())
                 self.statusMessage = "\(label) \(pct)%"
             }
         }
         activeTask = Task { [weak self] in
             do {
                 let output = try await work(onProgress)
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
+                guard !Task.isCancelled else {
+                    self.activeTask = nil
+                    self.isBusy = false
+                    self.progress = nil
+                    self.statusMessage = nil
+                    self.isError = false
+                    return
+                }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
                 self.lastProcessedURLs = [output]
                 self.onOutputsReady?([output])
                 let summary: String
-                if showSizeDelta, let delta = Self.formatByteDelta(inputs: [input], outputs: [output]) {
+                if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: [input], outputs: [output]) {
                     summary = "完成 · \(delta)"
                 } else {
                     summary = "完成：\(output.lastPathComponent)"
                 }
+                guard self.activeTaskID == taskID else { return }
                 self.showTransientStatus(summary, error: false)
             } catch is CancellationError {
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
                 self.statusMessage = nil
                 self.isError = false
             } catch {
-                guard let self else { return }
+                guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
@@ -268,10 +311,11 @@ final class FileProcessorCoordinator: ObservableObject {
         }
     }
 
-    private static func totalFileBytes(_ urls: [URL]) -> Int64 {
+    nonisolated private static func totalFileBytes(_ urls: [URL]) -> Int64? {
         var total: Int64 = 0
         for url in urls {
-            guard !url.hasDirectoryPath,
+            if url.hasDirectoryPath { return nil }
+            guard !ShelfFile.usesPathOnly(url),
                   let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
                   let size = vals.fileSize, size > 0 else { continue }
             total += Int64(size)
@@ -279,13 +323,15 @@ final class FileProcessorCoordinator: ObservableObject {
         return total
     }
 
-    private static func formatByteDelta(inputs: [URL], outputs: [URL]) -> String? {
-        let before = totalFileBytes(inputs)
-        let after = totalFileBytes(outputs)
-        guard before > 0, after > 0 else { return nil }
-        let bStr = ByteCountFormatter.string(fromByteCount: before, countStyle: .file)
-        let aStr = ByteCountFormatter.string(fromByteCount: after, countStyle: .file)
-        return "\(bStr) → \(aStr)"
+    nonisolated private static func formatByteDeltaAsync(inputs: [URL], outputs: [URL]) async -> String? {
+        await Task.detached(priority: .utility) {
+            guard let before = totalFileBytes(inputs),
+                  let after = totalFileBytes(outputs),
+                  before > 0, after > 0 else { return nil }
+            let bStr = ByteCountFormatter.string(fromByteCount: before, countStyle: .file)
+            let aStr = ByteCountFormatter.string(fromByteCount: after, countStyle: .file)
+            return "\(bStr) → \(aStr)"
+        }.value
     }
 
     private func showTransientStatus(_ message: String, error: Bool, duration: TimeInterval = 3.5) {
@@ -425,8 +471,32 @@ final class FileProcessorCoordinator: ObservableObject {
                 return false
             }
 
-            // Strip EXIF on JPG, PNG, and HEIC
-            let stripped = try ImageProcessor.stripEXIFSync(urls: [outJPG, srcA, outHEIC], outputDirectory: tempDir)
+            // Write synthetic GPS metadata into outJPG, verify stripMetadata: false preserves it, and stripEXIFSync removes it.
+            let gpsJPG = tempDir.appendingPathComponent("with_gps.jpg")
+            guard let imgSrc = CGImageSourceCreateWithURL(outJPG as CFURL, nil),
+                  let baseCG = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil),
+                  let gpsDest = CGImageDestinationCreateWithURL(gpsJPG as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+                return false
+            }
+            let gpsDict: [CFString: Any] = [
+                kCGImagePropertyGPSLatitude: 31.2304,
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLongitude: 121.4737,
+                kCGImagePropertyGPSLongitudeRef: "E"
+            ]
+            CGImageDestinationAddImage(gpsDest, baseCG, [kCGImagePropertyGPSDictionary: gpsDict] as CFDictionary)
+            guard CGImageDestinationFinalize(gpsDest) else { return false }
+
+            let preservedJPG = tempDir.appendingPathComponent("preserved.jpg")
+            _ = try ImageProcessor.convertSingleSync(url: gpsJPG, options: ImageConvertOptions(format: .jpeg, quality: 0.9, stripMetadata: false), outputURL: preservedJPG)
+            guard let presSrc = CGImageSourceCreateWithURL(preservedJPG as CFURL, nil),
+                  let presProps = CGImageSourceCopyPropertiesAtIndex(presSrc, 0, nil) as? [CFString: Any],
+                  presProps[kCGImagePropertyGPSDictionary] != nil else {
+                return false
+            }
+
+            // Strip EXIF on JPG with GPS, PNG, and HEIC
+            let stripped = try ImageProcessor.stripEXIFSync(urls: [gpsJPG, srcA, outHEIC], outputDirectory: tempDir)
             guard stripped.count == 3,
                   stripped.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
                 return false
@@ -436,6 +506,31 @@ final class FileProcessorCoordinator: ObservableObject {
                props[kCGImagePropertyGPSDictionary] != nil {
                 return false
             }
+
+            // Transparent PNG -> JPEG must composite onto white (not black)
+            let clearPNG = tempDir.appendingPathComponent("clear.png")
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let clearCtx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let clearCG = clearCtx.makeImage(),
+                  let clearDest = CGImageDestinationCreateWithURL(clearPNG as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                return false
+            }
+            CGImageDestinationAddImage(clearDest, clearCG, nil)
+            guard CGImageDestinationFinalize(clearDest) else { return false }
+            let flattenedJPG = tempDir.appendingPathComponent("flattened.jpg")
+            _ = try ImageProcessor.convertSingleSync(url: clearPNG, options: ImageConvertOptions(format: .jpeg, quality: 0.95), outputURL: flattenedJPG)
+            guard let flatSrc = CGImageSourceCreateWithURL(flattenedJPG as CFURL, nil),
+                  let flatCG = CGImageSourceCreateImageAtIndex(flatSrc, 0, nil),
+                  let checkCtx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let ptr = checkCtx.data?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            checkCtx.draw(flatCG, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard ptr[0] > 240 && ptr[1] > 240 && ptr[2] > 240 else { return false }
+
+            // UTF-8 byte budget truncation for CJK filenames
+            let longCJK = String(repeating: "测试", count: 80)
+            guard FileProcessorCache.sanitizeBaseName(longCJK).utf8.count <= 180 else { return false }
 
             // Vertical stitch 2x (100x60) -> (100x120)
             let stitchedURL = tempDir.appendingPathComponent("stitched.png")

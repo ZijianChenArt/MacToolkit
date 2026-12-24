@@ -169,6 +169,7 @@ enum FileTypeDetector {
     }
 
     static func isVideo(_ url: URL) -> Bool {
+        guard !url.hasDirectoryPath else { return false }
         let type = utType(for: url)
         if type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .mpeg4Movie) {
             return true
@@ -178,7 +179,7 @@ enum FileTypeDetector {
     }
 
     static func isAudio(_ url: URL) -> Bool {
-        guard !isVideo(url) else { return false }
+        guard !url.hasDirectoryPath, !isVideo(url) else { return false }
         let type = utType(for: url)
         if type.conforms(to: .audio) { return true }
         let audioExts: Set<String> = ["mp3", "wav", "m4a", "aac", "flac", "ogg", "aiff", "opus"]
@@ -252,24 +253,44 @@ enum FileProcessorCache {
         return dir
     }
 
+    private static let uniqueURLLock = NSLock()
+
     static func sanitizeBaseName(_ baseName: String) -> String {
-        var sanitized = baseName
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-            .replacingOccurrences(of: "\r", with: "_")
-            .replacingOccurrences(of: "\n", with: "_")
+        var sanitized = baseName.unicodeScalars.map { scalar -> String in
+            if scalar.value < 0x20 || scalar.value == 0x7F || scalar == "/" || scalar == ":" {
+                return "_"
+            }
+            return String(scalar)
+        }.joined()
         while sanitized.hasPrefix(".") {
             sanitized.removeFirst()
         }
-        sanitized = String(sanitized.prefix(180))
-        return sanitized.isEmpty ? "file" : sanitized
+        let maxUTF8Bytes = 180
+        var used = 0
+        var truncated = ""
+        for scalar in sanitized.unicodeScalars {
+            let cost = scalar.utf8.count
+            if used + cost > maxUTF8Bytes { break }
+            truncated.unicodeScalars.append(scalar)
+            used += cost
+        }
+        return truncated.isEmpty ? "file" : truncated
     }
 
     static func uniqueURL(baseName: String, ext: String, subdirectory: String? = nil) -> URL {
+        uniqueURLLock.lock()
+        defer { uniqueURLLock.unlock() }
         let fm = FileManager.default
         var root = processedDirectory
         if let subdirectory, !subdirectory.isEmpty {
-            root = root.appendingPathComponent(subdirectory, isDirectory: true)
+            let parts = subdirectory.split(separator: "/").compactMap { part -> String? in
+                let s = String(part)
+                guard s != "." && s != ".." && !s.isEmpty else { return nil }
+                return sanitizeBaseName(s)
+            }
+            for part in parts {
+                root = root.appendingPathComponent(part, isDirectory: true)
+            }
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         }
         let sanitized = sanitizeBaseName(baseName)
@@ -295,8 +316,7 @@ enum FileProcessorCache {
         let dir = processedDirectory
         guard let enumerator = fm.enumerator(
             at: dir,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
         ) else { return 0 }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {

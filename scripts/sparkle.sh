@@ -14,10 +14,11 @@ cache="$root/work/deps"
 archive="$cache/$name"
 mkdir -p "$cache"
 tmp="$(mktemp -d "$cache/.sparkle.XXXXXXXX")"
-trap 'rm -r -- "$tmp"' EXIT
+trap 'rm -rf -- "$tmp"' EXIT
 
 # Cache only the verified archive. A previous extraction may have been re-signed.
-if [[ -f "$archive" ]]; then
+if [[ -e "$archive" ]]; then
+    [[ ! -L "$archive" && -f "$archive" ]] || { echo "缓存文件异常：$archive" >&2; exit 1; }
     cp "$archive" "$tmp/$name"
 else
     curl -q --fail --silent --show-error --location --retry 3 --connect-timeout 20 --max-time 180 \

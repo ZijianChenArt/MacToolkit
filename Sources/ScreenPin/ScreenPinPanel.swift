@@ -149,13 +149,16 @@ final class PinWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    init(image: NSImage, sourceURL: URL? = nil, origin: NSPoint? = nil) {
+    init(image: NSImage, sourceURL: URL? = nil, origin: NSPoint? = nil, screen explicitScreen: NSScreen? = nil) {
         self.pinnedImage = image
         self.sourceURL = sourceURL
 
         let screen: NSScreen?
-        if let origin {
-            screen = NSScreen.screens.first { $0.frame.insetBy(dx: -4, dy: -4).contains(origin) }
+        if let explicitScreen {
+            screen = explicitScreen
+        } else if let origin {
+            screen = NSScreen.screens.first { $0.frame.contains(origin) }
+                ?? NSScreen.screens.first { $0.frame.insetBy(dx: -4, dy: -4).contains(origin) }
                 ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
                 ?? NSScreen.main
         } else {
@@ -178,8 +181,8 @@ final class PinWindow: NSPanel {
             pos = NSPoint(x: x.rounded(), y: y.rounded())
         } else if let vis = screen?.visibleFrame {
             let mouse = NSEvent.mouseLocation
-            let x = min(max(vis.minX + 16, mouse.x - initialSize.width / 2), vis.maxX - initialSize.width - 16)
-            let y = min(max(vis.minY + 16, mouse.y - initialSize.height / 2), vis.maxY - initialSize.height - 16)
+            let x = min(max(vis.minX + 16, mouse.x - initialSize.width / 2), max(vis.minX + 16, vis.maxX - initialSize.width - 16))
+            let y = min(max(vis.minY + 16, mouse.y - initialSize.height / 2), max(vis.minY + 16, vis.maxY - initialSize.height - 16))
             pos = NSPoint(x: x.rounded(), y: y.rounded())
         } else {
             pos = NSPoint(x: 200, y: 200)
@@ -265,7 +268,12 @@ final class PinWindow: NSPanel {
 
     func showHUD(_ text: String, symbol: String? = nil) {
         hudWork?.cancel()
-        withAnimation(.easeOut(duration: 0.14)) {
+        if overlayModel.hudText == nil {
+            withAnimation(.easeOut(duration: 0.14)) {
+                overlayModel.hudSymbol = symbol
+                overlayModel.hudText = text
+            }
+        } else {
             overlayModel.hudSymbol = symbol
             overlayModel.hudText = text
         }
@@ -307,6 +315,7 @@ final class PinWindow: NSPanel {
 
         if event.modifierFlags.contains(.option) {
             let nextAlpha = min(1.0, max(0.15, alphaValue + step))
+            guard abs(nextAlpha - alphaValue) > 0.001 else { return }
             alphaValue = nextAlpha
             showHUD("透明度 \(Int((nextAlpha * 100).rounded()))%", symbol: "circle.lefthalf.filled")
         } else {
@@ -336,7 +345,15 @@ final class PinWindow: NSPanel {
     func copyImage() {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.writeObjects([pinnedImage])
+        if let srcURL = sourceURL,
+           srcURL.pathExtension.lowercased() == "png",
+           let pngData = try? Data(contentsOf: srcURL) {
+            let item = NSPasteboardItem()
+            item.setData(pngData, forType: .png)
+            pb.writeObjects([item])
+        } else {
+            pb.writeObjects([pinnedImage])
+        }
         showHUD("已复制图片", symbol: "checkmark.circle.fill")
     }
 
@@ -346,27 +363,37 @@ final class PinWindow: NSPanel {
         let baseName = sourceURL?.deletingPathExtension().lastPathComponent
             ?? "截图贴图_\(Int(Date().timeIntervalSince1970))"
         panel.nameFieldStringValue = "\(baseName).png"
-        panel.level = .floating
+        panel.level = .modalPanel
         NSApp.activate(ignoringOtherApps: true)
-        let image = pinnedImage
+        let tiffSnapshot = pinnedImage.tiffRepresentation
         let srcURL = sourceURL
-        panel.begin { response in
+        panel.begin { [weak self] response in
             guard response == .OK, let destURL = panel.url else { return }
             Task.detached(priority: .userInitiated) {
-                let fm = FileManager.default
+                let savedOK: Bool
                 if let srcURL,
                    srcURL.pathExtension.lowercased() == "png",
-                   fm.fileExists(atPath: srcURL.path) {
-                    if srcURL.standardizedFileURL != destURL.standardizedFileURL {
-                        try? fm.removeItem(at: destURL)
-                        try? fm.copyItem(at: srcURL, to: destURL)
+                   FileManager.default.fileExists(atPath: srcURL.path) {
+                    if srcURL.standardizedFileURL == destURL.standardizedFileURL {
+                        savedOK = true
+                    } else if let data = try? Data(contentsOf: srcURL) {
+                        savedOK = (try? data.write(to: destURL, options: .atomic)) != nil
+                    } else {
+                        savedOK = false
                     }
-                    return
+                } else if let tiff = tiffSnapshot,
+                          let rep = NSBitmapImageRep(data: tiff),
+                          let png = rep.representation(using: .png, properties: [:]) {
+                    savedOK = (try? png.write(to: destURL, options: .atomic)) != nil
+                } else {
+                    savedOK = false
                 }
-                if let tiff = image.tiffRepresentation,
-                   let rep = NSBitmapImageRep(data: tiff),
-                   let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: destURL, options: .atomic)
+                await MainActor.run {
+                    if savedOK {
+                        self?.showHUD("已保存", symbol: "checkmark.circle.fill")
+                    } else {
+                        self?.showHUD("保存失败", symbol: "exclamationmark.triangle.fill")
+                    }
                 }
             }
         }
@@ -379,6 +406,8 @@ final class PinWindow: NSPanel {
 
     func dismissPin() {
         hudWork?.cancel()
+        hudWork = nil
+        (contentView as? PinContentView)?.cancelDrag()
         ShelfTooltipPanel.shared.hide()
         orderOut(nil)
         onClosePin?(pinID)
@@ -484,7 +513,13 @@ private final class PinContentView: NSView {
         innerBorder.cornerRadius = max(0, corner - 1)
         innerBorder.frame = bounds.insetBy(dx: 0.75, dy: 0.75)
         CATransaction.commit()
-        overlayModel.windowSize = bounds.size
+        if overlayModel.windowSize != bounds.size {
+            let newSize = bounds.size
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.overlayModel.windowSize != newSize else { return }
+                self.overlayModel.windowSize = newSize
+            }
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -501,7 +536,7 @@ private final class PinContentView: NSView {
                 width: btnSize + 4,
                 height: btnSize + 4
             )
-            if closeRect.contains(local), let hit = overlayHost.hitTest(point) {
+            if closeRect.contains(local), let hit = overlayHost.hitTest(local) {
                 return hit
             }
             // Bottom-center 4-button Liquid Glass toolbar.
@@ -514,7 +549,7 @@ private final class PinContentView: NSView {
                     width: toolbarW,
                     height: toolbarH
                 )
-                if toolbarRect.contains(local), let hit = overlayHost.hitTest(point) {
+                if toolbarRect.contains(local), let hit = overlayHost.hitTest(local) {
                     return hit
                 }
             }
@@ -544,12 +579,17 @@ private final class PinContentView: NSView {
         ownerWindow?.handleMagnify(event)
     }
 
+    func cancelDrag() {
+        if didDrag { NSCursor.pop() }
+        dragStartMouseLocation = nil
+        dragStartWindowOrigin = nil
+        didDrag = false
+    }
+
     override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
         if event.clickCount == 2 {
-            if didDrag { NSCursor.pop() }
-            dragStartMouseLocation = nil
-            dragStartWindowOrigin = nil
-            didDrag = false
+            cancelDrag()
             ownerWindow?.dismissPin()
             return
         }

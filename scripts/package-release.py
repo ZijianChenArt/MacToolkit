@@ -36,9 +36,24 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_app(app):
+def file_sha256(path):
+    h = sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1_048_576), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_app(app, allow_adhoc=False):
     require(app.is_dir() and app.suffix == ".app", "请指定已签名的 .app")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+    if not allow_adhoc:
+        sig_info = subprocess.check_output(
+            ["/usr/bin/codesign", "--display", "--verbose=2", app],
+            stderr=subprocess.STDOUT, text=True
+        )
+        require("Authority=Developer ID Application:" in sig_info, "应用未使用 Developer ID Application 证书签名（本地测试可加 --allow-adhoc）")
+        require("runtime" in sig_info, "应用未开启 Hardened Runtime")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     require(info["CFBundleIdentifier"] == ACCOUNT, "应用标识不匹配")
     require(info.get("SUFeedURL") == FEED, f"应用的 SUFeedURL 应为 {FEED}")
@@ -46,7 +61,8 @@ def check_app(app):
                 "SURequireFeedBundleIdentifier", "SUEnableAutomaticChecks"):
         require(info.get(key) is True, f"应用未开启 {key}")
     for key in ("CFBundleShortVersionString", "CFBundleVersion", "LSMinimumSystemVersion"):
-        require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", info[key]), f"无效的 {key}")
+        val = info[key]
+        require(isinstance(val, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", val), f"无效的 {key}")
     require((app / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file(), "缺少 Sparkle")
     # Only this project's runtime files and the signed upstream framework belong in the ZIP.
     files = {"Contents/Info.plist", "Contents/MacOS/MacToolkit", "Contents/_CodeSignature/CodeResources",
@@ -56,7 +72,7 @@ def check_app(app):
         if path.is_symlink():
             require(not path.readlink().is_absolute() and path.resolve(strict=True).is_relative_to(app),
                     "应用含有指向外部的链接")
-        if not path.is_dir():
+        if path.is_symlink() or not path.is_dir():
             name = path.relative_to(app).as_posix()
             require(name in files or name.startswith("Contents/Frameworks/Sparkle.framework/"),
                     f"应用内存在额外文件 {name}")
@@ -92,6 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description="在本机打包并验证 Sparkle 更新")
     parser.add_argument("app", type=Path, help="已签名的应用路径")
     parser.add_argument("-o", "--output", type=Path, help="输出目录，默认为 work/release/<version>")
+    parser.add_argument("--allow-adhoc", action="store_true", help="允许临时/开发证书签名（仅限本地测试）")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--notes", help="公开的纯文本更新说明")
     group.add_argument("--notes-file", type=Path, help="公开更新说明的 UTF-8 文本文件")
@@ -100,7 +117,7 @@ def main():
     require(notes and not re.search(r"/Users/|file://|BEGIN [^\n]*PRIVATE KEY", notes, re.I),
             "请提供可公开的纯文本更新说明，移除本机路径和密钥")
     app = args.app.resolve()
-    info = check_app(app)
+    info = check_app(app, allow_adhoc=args.allow_adhoc)
     version = info["CFBundleShortVersionString"]
     out = (args.output or ROOT / "work/release" / version).resolve()
     require(not out.is_relative_to(app), "输出目录不能在应用内")
@@ -109,8 +126,8 @@ def main():
     require(public and public == info["SUPublicEDKey"], "应用公钥与本机签名账户不匹配")
     signer = (tools / "sign_update", "--account", ACCOUNT)
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".package-", dir=out.parent) as tmp:
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as tmp:
         stage = Path(tmp)
         archive = stage / f"MacToolkit-{version}.zip"
         feed = stage / "appcast.xml"
@@ -121,7 +138,7 @@ def main():
         extracted = stage / "extracted"
         run("/usr/bin/ditto", "-x", "-k", archive, extracted)
         require(list(extracted.iterdir()) == [extracted / app.name], "ZIP 需要仅包含一个应用")
-        require(check_app(extracted / app.name) == info, "ZIP 内的应用信息不匹配")
+        require(check_app(extracted / app.name, allow_adhoc=args.allow_adhoc) == info, "ZIP 内的应用信息不匹配")
 
         signature = run(*signer, "-p", archive)
         built = (app / "Contents/MacOS/MacToolkit").stat().st_mtime
@@ -133,10 +150,9 @@ def main():
         require(ET.tostring(signed) == ET.tostring(expected), "签名后的更新源内容不匹配")
         enclosure = signed.find("channel/item/enclosure")
         run(*signer, "--verify", archive, enclosure.attrib[S + "edSignature"])
-        checksums.write_text("".join(f"{sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+        checksums.write_text("".join(f"{file_sha256(p)}  {p.name}\n"
                                      for p in (archive, feed)), encoding="ascii")
         run("/usr/bin/shasum", "-a", "256", "-c", checksums.name, cwd=stage)
-        out.mkdir(exist_ok=True)
         for asset in (archive, feed, checksums):
             asset.replace(out / asset.name)
     print(out)
@@ -145,6 +161,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, KeyError, ValueError, ET.ParseError, plistlib.InvalidFileException,
+    except (OSError, KeyError, TypeError, ValueError, ET.ParseError, plistlib.InvalidFileException,
             subprocess.CalledProcessError) as error:
         sys.exit(f"打包失败，{error}")

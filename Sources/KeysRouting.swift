@@ -119,6 +119,9 @@ struct KeyRouting {
                     result.consume = true
                     break
                 }
+                if let previousChord = chord, previousChord.mode == .hold {
+                    result.actions.append(.release(previousChord.id))
+                }
                 chord = rule
             } else {
                 pressed[input.key] = rule
@@ -192,6 +195,17 @@ struct KeyRouting {
               router.read(cleared, rules: [physical, other]).actions.isEmpty,
               router.read(down, rules: [physical, other]).actions.isEmpty,
               router.read(cleared, rules: [physical, other]).actions == [.click(physical)] else { return false }
+
+        // Verify overwriting an active .hold chord on synthetic UInt16.max emits .release first
+        let altHeld = KeyRule(trigger: RelayShortcut(modifiers: [.rightOption, .rightCommand], genericOnly: true),
+                              command: .command, mode: .hold)
+        router = KeyRouting()
+        let activateHeld = RelayInput(type: .flagsChanged, key: 55, flags: 0x16010b)
+        let synthB = RelayInput(type: .keyDown, key: .max, flags: 0x180000)
+        guard router.read(activateHeld, rules: [held, altHeld]).actions == [.hold(held)],
+              router.read(synthB, rules: [held, altHeld]).actions == [.release(held.id), .hold(altHeld)] else {
+            return false
+        }
         return true
     }
 }

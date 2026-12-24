@@ -39,9 +39,9 @@ enum AIProviderID: String, CaseIterable, Identifiable, Codable {
     var connectionHint: String {
         switch self {
         case .codex:       return "自动探测本机 Codex 登录态（~/.codex/auth.json）"
-        case .claude:      return "自动探测 Claude Code 或内置登录 claude.ai"
-        case .antigravity: return "自动探测本机 Antigravity 运行状态"
-        case .gemini:      return "独立探测本机 Gemini 登录态（与 Antigravity 独立）"
+        case .claude:      return "自动探测 Claude Code 登录态或粘贴会话凭证"
+        case .antigravity: return "通过官方 agy CLI 自动读取实时额度（共享 Antigravity App 登录态）"
+        case .gemini:      return "通过 Gemini CLI（~/.gemini/oauth_creds.json）读取额度"
         }
     }
 }
@@ -76,6 +76,31 @@ struct AIQuotaWindow: Equatable {
         Int((min(1.0, max(0.0, remainingFraction)) * 100.0).rounded())
     }
 
+    var shortTag: String {
+        let lower = label.lowercased()
+        if label.contains("5 小时") || lower.contains("5h") { return "5h" }
+        if label.contains("周") || lower.contains("week") { return "周" }
+        return label
+    }
+
+    var shortCountdown: String? {
+        guard let resetDate else { return nil }
+        let interval = resetDate.timeIntervalSinceNow
+        guard interval > 0 else { return "即将" }
+        let totalMinutes = Int(interval / 60)
+        if totalMinutes < 60 {
+            return "\(max(1, totalMinutes))m"
+        }
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        if hours < 24 {
+            return mins > 0 ? "\(hours)h\(mins)m" : "\(hours)h"
+        }
+        let days = hours / 24
+        let remHours = hours % 24
+        return remHours > 0 ? "\(days)天\(remHours)h" : "\(days)天"
+    }
+
     var formattedCountdown: String? {
         guard let resetDate else { return nil }
         let interval = resetDate.timeIntervalSinceNow
@@ -91,7 +116,7 @@ struct AIQuotaWindow: Equatable {
         }
         let days = hours / 24
         let remHours = hours % 24
-        return remHours > 0 ? "\(days)天\(remHours)h 后重置" : "\(days)天后重置"
+        return remHours > 0 ? "\(days)天\(remHours)h 后重置" : "\(days)天 后重置"
     }
 }
 
@@ -121,6 +146,13 @@ struct AIQuotaSnapshot: Identifiable, Equatable {
     var summaryLine: String {
         switch state {
         case .connected:
+            if let primary = primaryWindow, let secondary = secondaryWindow {
+                let fmt: (AIQuotaWindow) -> String = { w in
+                    let cd = w.shortCountdown.map { " (\($0))" } ?? ""
+                    return "\(w.shortTag) \(w.remainingPercent)%\(cd)"
+                }
+                return "\(fmt(primary)) · \(fmt(secondary))"
+            }
             var parts: [String] = []
             if let pct = displayPercent {
                 parts.append("剩 \(pct)%")
@@ -148,7 +180,7 @@ struct AIQuotaSnapshot: Identifiable, Equatable {
             planName: nil,
             primaryWindow: nil,
             secondaryWindow: nil,
-            updatedAt: Date(),
+            updatedAt: .distantPast,
             statusDetail: "未检测到本机登录"
         )
     }

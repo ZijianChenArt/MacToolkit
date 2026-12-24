@@ -13,6 +13,7 @@ final class GlassAppearance: ObservableObject {
                 frost = clamped
                 return
             }
+            guard frost != oldValue else { return }
             UserDefaults.standard.set(clamped, forKey: Self.defaultsKey)
         }
     }
@@ -25,10 +26,6 @@ final class GlassAppearance: ObservableObject {
     /// Inner components always render one step lighter / more translucent than the outer panel.
     var innerFrost: Double {
         frost * 0.62
-    }
-
-    var usesClearStyle: Bool {
-        innerFrost < 0.36
     }
 
     var outerNSGlassStyle: NSGlassEffectView.Style {
@@ -63,24 +60,6 @@ final class GlassAppearance: ObservableObject {
         innerFrost < 0.36 ? .clear : .regular
     }
 
-    var subtleFrostTintAlpha: Double {
-        innerFrost > 0.02 ? innerFrost * 0.10 : 0.0
-    }
-
-    var buttonBlurOpacity: Double {
-        guard frost > 0.15 else { return 0.0 }
-        return min(1.0, ((frost - 0.15) / 0.85) * 0.78)
-    }
-
-    var cardBlurOpacity: Double {
-        guard frost > 0.15 else { return 0.0 }
-        return min(1.0, ((frost - 0.15) / 0.85) * 0.92)
-    }
-
-    var usesThickMaterial: Bool {
-        frost >= 0.65
-    }
-
     func controlGlass(tint: Color? = nil, interactive: Bool = true) -> Glass {
         var g: Glass = innerFrost < 0.36 ? .clear : .regular
         if let tint {
@@ -92,26 +71,6 @@ final class GlassAppearance: ObservableObject {
             g = g.interactive()
         }
         return g
-    }
-
-    func cardGlass(selected: Bool = false, hovering: Bool = false, interactive: Bool = false) -> Glass {
-        var g: Glass = innerFrost < 0.36 ? .clear : .regular
-        let alpha = selected ? innerFrost * 0.065 : (hovering ? innerFrost * 0.082 : innerFrost * 0.10)
-        if alpha > 0.005 {
-            g = g.tint(.black.opacity(alpha))
-        }
-        if interactive {
-            g = g.interactive()
-        }
-        return g
-    }
-
-    var nsFrostMaterial: NSVisualEffectView.Material {
-        frost >= 0.62 ? .popover : .hudWindow
-    }
-
-    var nsFrostAlpha: CGFloat {
-        CGFloat(cardBlurOpacity)
     }
 
     func nsCardTint(selected: Bool = false, hovering: Bool = false) -> NSColor? {
@@ -130,24 +89,33 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
     let selected: Bool
     let hovering: Bool
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     func body(content: Content) -> some View {
         if isCard {
             // Pure hardware-composited smoked translucent surface (zero per-card CABackdropLayer).
             // The outer ShelfCanvas NSGlassEffectView already provides live Liquid Glass refraction.
             let base = 0.25 + glass.innerFrost * 0.32
-            let alpha = selected ? max(0.18, base - 0.07) : (hovering ? max(0.21, base - 0.03) : base)
+            let alpha = reduceTransparency ? 0.96 : (selected ? max(0.18, base - 0.07) : (hovering ? max(0.21, base - 0.03) : base))
             content
                 .background {
                     ZStack {
-                        shape.fill(Color(white: 0.13).opacity(alpha))
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.08), Color.clear],
-                                startPoint: .top,
-                                endPoint: .center
+                        shape.fill(Color(white: reduceTransparency ? 0.16 : 0.13).opacity(alpha))
+                        if !reduceTransparency {
+                            shape.fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.08), Color.clear],
+                                    startPoint: .top,
+                                    endPoint: .center
+                                )
                             )
-                        )
+                        }
                     }
+                }
+        } else if reduceTransparency {
+            content
+                .background {
+                    shape.fill(tint ?? Color(white: 0.20))
                 }
         } else {
             // Single native .glassEffect pass with lightweight smoked backing (no stacked materials).

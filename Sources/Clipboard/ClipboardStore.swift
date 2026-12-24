@@ -27,23 +27,34 @@ final class ClipboardStore: @unchecked Sendable {
         self.indexURL = self.baseDirectory.appendingPathComponent("index.json")
 
         self.thumbnailCache.countLimit = 200
+        self.thumbnailCache.totalCostLimit = 25 * 1024 * 1024
         self.iconCache.countLimit = 200
 
         try? fm.createDirectory(at: self.imagesDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: self.thumbnailsDirectory, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.baseDirectory.path)
     }
 
     func loadIndex() -> [ClipboardItem] {
-        guard let data = try? Data(contentsOf: indexURL),
-              let items = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
+        guard let data = try? Data(contentsOf: indexURL) else {
             return []
         }
-        return items
+        do {
+            return try JSONDecoder().decode([ClipboardItem].self, from: data)
+        } catch {
+            let backup = baseDirectory.appendingPathComponent("index.corrupt.\(Int(Date().timeIntervalSince1970)).json")
+            try? FileManager.default.moveItem(at: indexURL, to: backup)
+            return []
+        }
     }
 
     func saveIndex(_ items: [ClipboardItem]) {
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: indexURL, options: .atomic)
+        let snapshot = items
+        let targetURL = indexURL
+        ioQueue.sync {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
     }
 
     func saveIndexAsync(_ items: [ClipboardItem]) {
@@ -63,7 +74,7 @@ final class ClipboardStore: @unchecked Sendable {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated func saveImageData(_ rawData: Data, isPNG: Bool, id: UUID) -> (imageFile: String, thumbFile: String, width: Int, height: Int)? {
+    nonisolated func saveImageData(_ rawData: Data, isPNG: Bool, id: UUID) -> (imageFile: String, thumbFile: String?, width: Int, height: Int)? {
         let imageName = "\(id.uuidString).png"
         let thumbName = "\(id.uuidString).jpg"
         let imageURL = imagesDirectory.appendingPathComponent(imageName)
@@ -75,6 +86,7 @@ final class ClipboardStore: @unchecked Sendable {
         var height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
 
         if isPNG {
+            guard width > 0, height > 0 else { return nil }
             do {
                 try rawData.write(to: imageURL, options: .atomic)
             } catch {
@@ -82,6 +94,7 @@ final class ClipboardStore: @unchecked Sendable {
             }
         } else {
             guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  cgImage.width > 0, cgImage.height > 0,
                   let dest = CGImageDestinationCreateWithURL(imageURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
                 return nil
             }
@@ -91,6 +104,7 @@ final class ClipboardStore: @unchecked Sendable {
             guard CGImageDestinationFinalize(dest) else { return nil }
         }
 
+        var savedThumbName: String? = nil
         if let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                kCGImageSourceCreateThumbnailFromImageAlways: true,
                kCGImageSourceCreateThumbnailWithTransform: true,
@@ -98,13 +112,15 @@ final class ClipboardStore: @unchecked Sendable {
            ] as CFDictionary),
            let dest = CGImageDestinationCreateWithURL(thumbURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
             CGImageDestinationAddImage(dest, thumbCG, [kCGImageDestinationLossyCompressionQuality: 0.78] as CFDictionary)
-            CGImageDestinationFinalize(dest)
+            if CGImageDestinationFinalize(dest) {
+                savedThumbName = thumbName
+            }
         }
 
-        return (imageName, thumbName, width, height)
+        return (imageName, savedThumbName, width, height)
     }
 
-    func saveImage(_ image: NSImage, id: UUID) -> (imageFile: String, thumbFile: String, width: Int, height: Int)? {
+    func saveImage(_ image: NSImage, id: UUID) -> (imageFile: String, thumbFile: String?, width: Int, height: Int)? {
         guard let tiff = image.tiffRepresentation else { return nil }
         return saveImageData(tiff, isPNG: false, id: id)
     }
@@ -117,7 +133,8 @@ final class ClipboardStore: @unchecked Sendable {
         guard let url = thumbnailURL(for: item), let image = NSImage(contentsOf: url) else {
             return nil
         }
-        thumbnailCache.setObject(image, forKey: key)
+        let cost = Int(image.size.width * image.size.height * 4)
+        thumbnailCache.setObject(image, forKey: key, cost: max(1, cost))
         return image
     }
 
@@ -147,29 +164,47 @@ final class ClipboardStore: @unchecked Sendable {
 
     func deleteAssets(for item: ClipboardItem) {
         thumbnailCache.removeObject(forKey: item.id.uuidString as NSString)
-        let fm = FileManager.default
-        if let name = item.imageFilename {
-            try? fm.removeItem(at: imagesDirectory.appendingPathComponent(name))
-        }
-        if let name = item.thumbnailFilename {
-            try? fm.removeItem(at: thumbnailsDirectory.appendingPathComponent(name))
+        let imgName = item.imageFilename
+        let thumbName = item.thumbnailFilename
+        let imgDir = imagesDirectory
+        let thumbDir = thumbnailsDirectory
+        ioQueue.async {
+            let fm = FileManager.default
+            if let imgName {
+                try? fm.removeItem(at: imgDir.appendingPathComponent(imgName))
+            }
+            if let thumbName {
+                try? fm.removeItem(at: thumbDir.appendingPathComponent(thumbName))
+            }
         }
     }
 
     func pruneOrphanedAssets(keeping items: [ClipboardItem]) {
         thumbnailCache.removeAllObjects()
         iconCache.removeAllObjects()
-        let fm = FileManager.default
         let keepImages = Set(items.compactMap(\.imageFilename))
         let keepThumbs = Set(items.compactMap(\.thumbnailFilename))
-        if let files = try? fm.contentsOfDirectory(at: imagesDirectory, includingPropertiesForKeys: nil) {
-            for file in files where !keepImages.contains(file.lastPathComponent) {
-                try? fm.removeItem(at: file)
+        let imgDir = imagesDirectory
+        let thumbDir = thumbnailsDirectory
+        ioQueue.async {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: imgDir, includingPropertiesForKeys: nil) {
+                for file in files where !keepImages.contains(file.lastPathComponent) {
+                    try? fm.removeItem(at: file)
+                }
+            }
+            if let files = try? fm.contentsOfDirectory(at: thumbDir, includingPropertiesForKeys: nil) {
+                for file in files where !keepThumbs.contains(file.lastPathComponent) {
+                    try? fm.removeItem(at: file)
+                }
             }
         }
-        if let files = try? fm.contentsOfDirectory(at: thumbnailsDirectory, includingPropertiesForKeys: nil) {
-            for file in files where !keepThumbs.contains(file.lastPathComponent) {
-                try? fm.removeItem(at: file)
+    }
+
+    func formattedStorageSizeAsync() async -> String {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: self.formattedStorageSize())
             }
         }
     }
@@ -195,12 +230,5 @@ final class ClipboardStore: @unchecked Sendable {
         let bytes = storageSizeBytes()
         if bytes == 0 { return "0 KB" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    func formattedStorageSizeAsync() async -> String {
-        let store = self
-        return await Task.detached(priority: .utility) {
-            store.formattedStorageSize()
-        }.value
     }
 }

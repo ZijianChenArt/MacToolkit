@@ -110,12 +110,23 @@ struct NotchHeaderGlassView: View {
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-            } else {
+            } else if model.clipboardEnabled {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
                     Text("剪贴板历史")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(height: 26)
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Text("AI 额度")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                 }
@@ -171,7 +182,6 @@ private struct NotchHeaderTabPill: View {
     let selected: Bool
     let helpText: String
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -205,7 +215,6 @@ struct NotchPageCircleButton: View {
     let helpText: String
     var opticalOffsetX: CGFloat = 0
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -233,7 +242,6 @@ private struct NotchHeaderIconPill: View {
     let helpText: String
     var opticalOffset: CGSize = .zero
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -258,7 +266,6 @@ private struct NotchHeaderIconPill: View {
 private struct NotchHeaderClearPill: View {
     let helpText: String
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -347,7 +354,7 @@ struct NotchActionBarGlassView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 36)
 
-            if model.statusMessage == nil, let drawer = model.activeDrawer {
+            if let drawer = model.activeDrawer, (model.statusMessage == nil || drawer == .aiQuota) {
                 VStack(spacing: 7) {
                     Rectangle()
                         .fill(Color.white.opacity(0.11))
@@ -550,6 +557,46 @@ private struct NotchInlineDrawerContent: View {
     }
 }
 
+struct NotchAIQuotaOnlyView: View {
+    @ObservedObject var model: NotchChromeModel
+
+    var body: some View {
+        Group {
+            if model.aiQuotaSnapshots.isEmpty {
+                VStack(spacing: 8) {
+                    Text("暂无已连接的 AI 平台")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.90))
+                    Button {
+                        model.onOpenAIQuotaSettings?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("前往设置")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(.white.opacity(0.94))
+                        .padding(.horizontal, 12)
+                        .frame(height: 26)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .frostedControlGlass(in: Capsule())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                NotchAIQuotaDrawerView(model: model)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 struct NotchAIQuotaDrawerView: View {
     @ObservedObject var model: NotchChromeModel
 
@@ -560,14 +607,17 @@ struct NotchAIQuotaDrawerView: View {
                     NotchAIQuotaMiniCard(snap: snap, lowThreshold: model.aiQuotaLowThreshold)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .center, spacing: 8) {
-                Text(model.aiQuotaLastUpdated)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.90))
-                    .monospacedDigit()
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .frostedCardGlass(in: Capsule())
+                if !model.aiQuotaLastUpdated.isEmpty {
+                    Text(model.aiQuotaLastUpdated)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .monospacedDigit()
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .frostedCardGlass(in: Capsule())
+                }
                 Spacer()
                 Button {
                     model.onRefreshAIQuota?()
@@ -624,27 +674,32 @@ struct NotchInlineAIQuotaCapsule: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                ForEach(snapshots) { snap in
-                    let f = snap.displayFraction ?? 0
-                    let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThreshold)
+            HStack(spacing: 7) {
+                ForEach(Array(snapshots.enumerated()), id: \.element.id) { idx, snap in
+                    if idx > 0 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(width: 0.5, height: 12)
+                    }
                     HStack(spacing: 4) {
-                        AIProviderIconView(provider: snap.provider, size: 12, color: .white.opacity(0.94))
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.20))
-                                Capsule()
-                                    .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
-                                    .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
+                        AIProviderBadgeView(provider: snap.provider, size: 14, cornerRadius: 4)
+                        if let primary = snap.primaryWindow, let secondary = snap.secondaryWindow {
+                            HStack(spacing: 4) {
+                                capsuleMetric(window: primary, provider: snap.provider, barWidth: 20, barOpacity: 1.0, textOpacity: 0.96)
+                                capsuleMetric(window: secondary, provider: snap.provider, barWidth: 20, barOpacity: 0.78, textOpacity: 0.84)
                             }
+                        } else if let win = snap.primaryWindow ?? snap.secondaryWindow {
+                            capsuleMetric(window: win, provider: snap.provider, barWidth: 24, barOpacity: 1.0, textOpacity: 0.96)
+                        } else {
+                            Capsule()
+                                .fill(Color.white.opacity(0.20))
+                                .frame(width: 22, height: 3)
                         }
-                        .frame(width: 18, height: 4)
                     }
                     .fixedSize()
                 }
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .frame(height: 30)
             .background(Color.white.opacity(hovering ? 0.18 : (isActive ? 0.14 : 0)), in: Capsule())
             .overlay(Capsule().strokeBorder(Color.white.opacity(isActive ? 0.44 : (hovering ? 0.34 : 0.14)), lineWidth: 0.75))
@@ -657,6 +712,29 @@ struct NotchInlineAIQuotaCapsule: View {
         .alwaysHover { hovering = $0 }
         .animation(.easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
     }
+
+    private func capsuleMetric(window: AIQuotaWindow, provider: AIProviderID, barWidth: CGFloat, barOpacity: Double, textOpacity: Double) -> some View {
+        let clampedFrac = min(1.0, max(0.0, window.remainingFraction))
+        let level = AIQuotaLevel.classify(fraction: clampedFrac, lowThresholdPercent: lowThreshold)
+        let isLow = level == .low
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("\(window.remainingPercent)%")
+                .font(.system(size: 9, weight: .bold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.white.opacity(textOpacity))
+                .shadow(color: .black.opacity(isLow ? 0.45 : 0.30), radius: 0.8, y: 0.4)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(width: barWidth, height: 3)
+                Capsule()
+                    .fill(isLow ? Color(red: 1.0, green: 0.38, blue: 0.34) : provider.barTint(darkSurface: true).opacity(barOpacity))
+                    .frame(width: max(3, barWidth * clampedFrac), height: 3)
+            }
+        }
+        .fixedSize()
+    }
 }
 
 private struct NotchAIQuotaMiniCard: View {
@@ -665,64 +743,133 @@ private struct NotchAIQuotaMiniCard: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let f = snap.displayFraction
-        let pct = snap.displayPercent
-        let level = f.map { AIQuotaLevel.classify(fraction: $0, lowThresholdPercent: lowThreshold) } ?? .normal
+        let isDual = snap.primaryWindow != nil && snap.secondaryWindow != nil
 
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
-                AIProviderIconView(provider: snap.provider, size: 10.5, color: .white)
-                    .frame(width: 16, height: 16)
-                    .background(snap.provider.badgeColor.gradient, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .strokeBorder(Color.white.opacity(snap.provider == .codex ? 0.22 : 0), lineWidth: 0.5)
-                    )
-                Text(snap.provider.displayName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if let pct {
-                    Text("\(pct)%")
-                        .font(.system(size: 11, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            level == .low
-                                ? Color(red: 1.0, green: 0.34, blue: 0.30)
-                                : .white
-                        )
-                        .shadow(color: .black.opacity(level == .low ? 0.45 : 0.25), radius: 1.0, y: 0.5)
+            if let primary = snap.primaryWindow, let secondary = snap.secondaryWindow {
+                HStack(spacing: 5) {
+                    AIProviderBadgeView(provider: snap.provider, size: 16, cornerRadius: 4.5)
+                    Text(snap.provider.displayName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
                 }
-            }
-            if let f {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.16))
-                        Capsule()
-                            .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
-                            .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
+                .frame(height: 16)
+
+                HStack(alignment: .top, spacing: 8) {
+                    dualSplitColumn(window: primary, barOpacity: 1.0)
+                    dualSplitColumn(window: secondary, barOpacity: 0.80)
+                }
+            } else {
+                let f = snap.displayFraction
+                let pct = snap.displayPercent
+                let level = f.map { AIQuotaLevel.classify(fraction: $0, lowThresholdPercent: lowThreshold) } ?? .normal
+
+                HStack(spacing: 5) {
+                    AIProviderBadgeView(provider: snap.provider, size: 16, cornerRadius: 4.5)
+                    Text(snap.provider.displayName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if let pct {
+                        Text("\(pct)%")
+                            .font(.system(size: 11, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                level == .low
+                                    ? Color(red: 1.0, green: 0.34, blue: 0.30)
+                                    : .white
+                            )
+                            .shadow(color: .black.opacity(level == .low ? 0.45 : 0.25), radius: 1.0, y: 0.5)
                     }
                 }
-                .frame(height: 4)
+                .frame(height: 16)
+
+                if let f {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.16))
+                            Capsule()
+                                .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true))
+                                .frame(width: max(3, geo.size.width * min(1.0, max(0.0, f))))
+                        }
+                    }
+                    .frame(height: 4)
+                }
+
+                let primaryReset = snap.primaryWindow?.formattedCountdown ?? snap.secondaryWindow?.formattedCountdown
+                Text(primaryReset ?? snap.summaryLine)
+                    .font(.system(size: 9.5))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(height: 12, alignment: .leading)
             }
-            Text(snap.primaryWindow?.formattedCountdown ?? snap.secondaryWindow?.formattedCountdown ?? snap.summaryLine)
-                .font(.system(size: 9.5))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .lineLimit(1)
-                .truncationMode(.tail)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
         .frostedCardGlass(in: shape)
+        .notchTooltip(isDual ? "\(snap.provider.displayName)：\(snap.summaryLine)" : "", preferAbove: true)
+    }
+
+    private func dualSplitColumn(window: AIQuotaWindow, barOpacity: Double) -> some View {
+        let f = min(1.0, max(0.0, window.remainingFraction))
+        let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThreshold)
+        let isLow = level == .low
+        let pctColor = isLow ? Color(red: 1.0, green: 0.34, blue: 0.30) : Color.white
+
+        return VStack(alignment: .leading, spacing: 5) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.16))
+                    Capsule()
+                        .fill(isLow ? Color(red: 1.0, green: 0.38, blue: 0.34) : snap.provider.barTint(darkSurface: true).opacity(barOpacity))
+                        .frame(width: max(3, geo.size.width * f))
+                }
+            }
+            .frame(height: 4)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 3) {
+                    Text(window.shortTag)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.70))
+                    Text("\(window.remainingPercent)%")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(pctColor)
+                    if let cd = window.shortCountdown {
+                        Text("· \(cd)")
+                            .font(.system(size: 9))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.66))
+                    }
+                }
+                .fixedSize()
+
+                HStack(spacing: 3) {
+                    Text(window.shortTag)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.70))
+                    Text("\(window.remainingPercent)%")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(pctColor)
+                }
+                .fixedSize()
+            }
+            .frame(height: 12, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 private struct NotchFFmpegMissingHint: View {
-    @ObservedObject private var glass = GlassAppearance.shared
-
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -746,7 +893,6 @@ private struct NotchDrawerOptionPill: View {
     var disabled: Bool = false
     let helpText: String
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -784,7 +930,6 @@ private struct NotchDrawerTogglePill: View {
     let isOn: Bool
     let helpText: String
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -816,7 +961,6 @@ private struct NotchDrawerTogglePill: View {
 private struct NotchDrawerPrimaryPill: View {
     let title: String
     let action: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -842,7 +986,6 @@ private struct NotchDrawerPrimaryPill: View {
 private struct NotchOverflowMenuPill: View {
     let actions: [FileProcessAction]
     let onPerform: (FileProcessAction) -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -879,7 +1022,6 @@ private struct NotchGlassActionPill: View {
     var isActive: Bool = false
     var horizontalPadding: CGFloat = 12
     let onTap: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var hovering = false
 
     var body: some View {
@@ -913,7 +1055,6 @@ private struct NotchStatusGlassBar: View {
     let isError: Bool
     let canCopy: Bool
     let onCopy: () -> Void
-    @ObservedObject private var glass = GlassAppearance.shared
     @State private var copyHovering = false
 
     var body: some View {

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Combine
@@ -26,6 +27,11 @@ final class AIQuotaManager: ObservableObject {
             onVisibilityChange?()
         }
     }
+    @Published var drawerPinnedOpen: Bool {
+        didSet {
+            defaults.set(drawerPinnedOpen, forKey: "aiQuota.drawerPinnedOpen")
+        }
+    }
 
     var onOpenSettings: (() -> Void)?
     var onVisibilityChange: (() -> Void)?
@@ -33,18 +39,38 @@ final class AIQuotaManager: ObservableObject {
     private let defaults = UserDefaults.standard
     private var moduleEnabled = false
     private var pollTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private var refreshTask: Task<Void, Never>?
     private var refreshToken = UUID()
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    isolated deinit {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
 
     init() {
         defaults.register(defaults: [
             "aiQuota.onlyShowConnected": true,
             "aiQuota.refreshMinutes": 5,
-            "aiQuota.lowThreshold": 15
+            "aiQuota.lowThreshold": 15,
+            "aiQuota.drawerPinnedOpen": false
         ])
         onlyShowConnected = defaults.bool(forKey: "aiQuota.onlyShowConnected")
         refreshIntervalMinutes = max(1, defaults.integer(forKey: "aiQuota.refreshMinutes"))
         lowThresholdPercent = max(5, min(50, defaults.integer(forKey: "aiQuota.lowThreshold")))
+        drawerPinnedOpen = defaults.bool(forKey: "aiQuota.drawerPinnedOpen")
 
         if let saved = defaults.array(forKey: "aiQuota.enabledProviders") as? [String] {
             enabledProviders = Set(saved.compactMap(AIProviderID.init(rawValue:)))
@@ -57,6 +83,7 @@ final class AIQuotaManager: ObservableObject {
         guard moduleEnabled != enabled else { return }
         moduleEnabled = enabled
         if enabled {
+            observeWake()
             refreshNow()
             rescheduleTimer()
         } else {
@@ -69,10 +96,27 @@ final class AIQuotaManager: ObservableObject {
         moduleEnabled = false
         pollTimer?.invalidate()
         pollTimer = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         refreshToken = UUID()
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
+    }
+
+    private func observeWake() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshNow(force: true)
+            }
+        }
     }
 
     func isProviderEnabled(_ provider: AIProviderID) -> Bool {
@@ -88,7 +132,7 @@ final class AIQuotaManager: ObservableObject {
         defaults.set(enabledProviders.map(\.rawValue), forKey: "aiQuota.enabledProviders")
         onVisibilityChange?()
         if enabled && moduleEnabled {
-            refreshNow()
+            refreshNow(force: true)
         }
     }
 
@@ -129,45 +173,47 @@ final class AIQuotaManager: ObservableObject {
 
     var lastUpdatedLabel: String {
         guard let lastRefreshedAt else { return "尚未同步" }
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm"
-        return "更新于 \(df.string(from: lastRefreshedAt))"
+        return "更新于 \(Self.timeFormatter.string(from: lastRefreshedAt))"
     }
 
     func refreshNow(force: Bool = false) {
         guard moduleEnabled else { return }
         if isRefreshing && !force { return }
+        let targets = enabledProviders
+        if targets.isEmpty {
+            snapshots = [:]
+            lastRefreshedAt = Date()
+            onVisibilityChange?()
+            return
+        }
         refreshTask?.cancel()
         let token = UUID()
         refreshToken = token
         isRefreshing = true
         refreshTask = Task { [weak self] in
-            defer {
-                Task { @MainActor [weak self] in
-                    guard let self, self.refreshToken == token else { return }
-                    self.isRefreshing = false
-                    self.refreshTask = nil
+            var results: [AIProviderID: AIQuotaSnapshot] = [:]
+            await withTaskGroup(of: AIQuotaSnapshot.self) { group in
+                for provider in targets {
+                    group.addTask {
+                        switch provider {
+                        case .codex:       return await AIQuotaProviders.fetchCodex()
+                        case .claude:      return await AIQuotaProviders.fetchClaude()
+                        case .antigravity: return await AIQuotaProviders.fetchAntigravity()
+                        case .gemini:      return await AIQuotaProviders.fetchGemini()
+                        }
+                    }
+                }
+                for await snap in group {
+                    results[snap.provider] = snap
                 }
             }
-            async let codexTask = AIQuotaProviders.fetchCodex()
-            async let claudeTask = AIQuotaProviders.fetchClaude()
-            async let agTask = AIQuotaProviders.fetchAntigravity()
-            async let geminiTask = AIQuotaProviders.fetchGemini()
 
-            let ag = await agTask
-            let gemini = await geminiTask
-            let codex = await codexTask
-            let claude = await claudeTask
-
-            guard !Task.isCancelled, let self, self.refreshToken == token else { return }
-            self.snapshots = [
-                .codex: codex,
-                .claude: claude,
-                .antigravity: ag,
-                .gemini: gemini
-            ]
-            self.lastRefreshedAt = Date()
+            guard let self, self.refreshToken == token else { return }
             self.isRefreshing = false
+            self.refreshTask = nil
+            guard !Task.isCancelled else { return }
+            self.snapshots = results
+            self.lastRefreshedAt = Date()
             self.onVisibilityChange?()
         }
     }
@@ -187,30 +233,71 @@ final class AIQuotaManager: ObservableObject {
         pollTimer = nil
         guard moduleEnabled else { return }
         let interval = TimeInterval(max(60, refreshIntervalMinutes * 60))
-        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshNow()
             }
         }
+        timer.tolerance = interval * 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     static func selfTest() -> Bool {
-        // Verify Antigravity payload parsing
-        let agPayload: [String: Any] = [
-            "userStatus": [
-                "planStatus": ["planInfo": ["planName": "Pro"]],
-                "cascadeModelConfigData": [
-                    "clientModelConfigs": [
-                        ["label": "Gemini 3 Pro", "quotaInfo": ["remainingFraction": 0.86]],
-                        ["label": "Claude Sonnet", "quotaInfo": ["remainingFraction": 0.54]]
-                    ]
-                ]
+        // Verify credential sanitization
+        guard AIQuotaProviders.sanitizeCredential("Bearer \"abc\"") == "abc" else {
+            return false
+        }
+
+        // Verify real `agy usage --json` schema parsing (disabled bucket ignored)
+        let agJSON = #"""
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.237, "reset_time": "2026-12-29T07:11:45Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.625, "reset_time": "2026-12-24T10:55:55Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-24T15:03:53Z"},
+                    {"id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1.0}
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """#.data(using: .utf8)!
+        guard let ag = AIQuotaProviders.parseAntigravityCLIUsage(agJSON),
+              ag.state.hasLivePercentage,
+              ag.displayPercent == 63,
+              ag.primaryWindow?.label == "5 小时",
+              ag.secondaryWindow?.remainingPercent == 24,
+              ag.secondaryWindow?.label == "本周",
+              ag.summaryLine.contains("5h 63%"),
+              ag.summaryLine.contains("周 24%") else {
+            return false
+        }
+
+        // Verify Gemini CLI retrieveUserQuota bucket schema parsing
+        let geminiPayload: [String: Any] = [
+            "buckets": [
+                ["modelId": "gemini-2.5-pro", "remainingFraction": 0.72, "resetTime": "2026-12-25T00:00:00Z"],
+                ["modelId": "gemini-2.5-flash", "remainingFraction": 0.91, "resetTime": "2026-12-25T00:00:00Z"]
             ]
         ]
-        guard let ag = AIQuotaProviders.parseAntigravityStatus(agPayload),
-              ag.state.hasLivePercentage,
-              ag.displayPercent == 86,
-              ag.secondaryWindow?.remainingPercent == 54 else {
+        guard let gemini = AIQuotaProviders.parseGeminiQuota(geminiPayload),
+              gemini.state.hasLivePercentage,
+              gemini.displayPercent == 72,
+              gemini.secondaryWindow?.remainingPercent == 91 else {
             return false
         }
 
@@ -238,6 +325,35 @@ final class AIQuotaManager: ObservableObject {
         guard claude.state.hasLivePercentage,
               claude.displayPercent == 12,
               claude.secondaryWindow?.remainingPercent == 34 else {
+            return false
+        }
+
+        // Verify Flash-only Gemini fallback selects Flash (not raw modelId mislabeled as "5h")
+        let flashOnly: [String: Any] = [
+            "buckets": [
+                ["modelId": "gemini-2.5-flash", "remainingFraction": 0.55, "resetTime": "2026-12-25T00:00:00Z"]
+            ]
+        ]
+        guard let flashSnap = AIQuotaProviders.parseGeminiQuota(flashOnly),
+              flashSnap.primaryWindow?.label == "Flash",
+              flashSnap.primaryWindow?.shortTag == "Flash",
+              flashSnap.displayPercent == 55 else {
+            return false
+        }
+
+        // Verify empty Codex / Claude payloads do not falsely report .connected
+        guard !AIQuotaProviders.parseCodexUsage([:]).state.hasLivePercentage,
+              !AIQuotaProviders.parseClaudeUsage([:]).state.hasLivePercentage else {
+            return false
+        }
+
+        // Verify case-insensitive prefix & newline sanitization and notDetected Equatable stability
+        guard AIQuotaProviders.sanitizeCredential("COOKIE: \"a=1; b=2\"\r\n") == "a=1; b=2",
+              AIQuotaProviders.sanitizeCredential("AUTHORIZATION: Bearer tok_123\n") == "tok_123",
+              AIQuotaSnapshot.notDetected(.codex) == AIQuotaSnapshot.notDetected(.codex),
+              !AIQuotaProviders.isValidEndpoint("file://127.0.0.1/etc/passwd"),
+              AIQuotaProviders.isValidEndpoint("https://example.com/usage"),
+              AIQuotaProviders.isValidEndpoint("http://127.0.0.1:8080/usage") else {
             return false
         }
 

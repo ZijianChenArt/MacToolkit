@@ -130,22 +130,26 @@ struct ImageConvertOptions {
 }
 
 enum ImageProcessor {
-    private static let ciContext = CIContext()
     private static let maxStitchDimension = 65_535
     private static let maxStitchPixels: Int64 = 120_000_000
 
-    nonisolated static var supportsNativeWebPEncode: Bool {
+    nonisolated static let supportsNativeWebPEncode: Bool = {
         (CGImageDestinationCopyTypeIdentifiers() as? [String])?.contains("org.webmproject.webp") == true
-    }
+    }()
 
     nonisolated static func convertAndCompress(urls: [URL], options: ImageConvertOptions) async throws -> [URL] {
         var outputs: [URL] = []
-        for url in urls {
-            try Task.checkCancellation()
-            let out = try await convertSingle(url: url, options: options)
-            outputs.append(out)
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                let out = try await convertSingle(url: url, options: options)
+                outputs.append(out)
+            }
+            return outputs
+        } catch {
+            for out in outputs { try? FileManager.default.removeItem(at: out) }
+            throw error
         }
-        return outputs
     }
 
     nonisolated static func compressImages(
@@ -154,37 +158,42 @@ enum ImageProcessor {
         maxWidth: ImageMaxWidthPreset,
         stripEXIF: Bool
     ) async throws -> [URL] {
+        let hasFFmpeg = MediaProcessor.resolveFFmpegPath() != nil
         var outputs: [URL] = []
-        for url in urls {
-            try Task.checkCancellation()
-            let ext = url.pathExtension.lowercased()
-            let targetFormat: ImageOutputFormat
-            switch ext {
-            case "heic", "heif":
-                targetFormat = .heic
-            case "webp":
-                targetFormat = (supportsNativeWebPEncode || MediaProcessor.resolveFFmpegPath() != nil) ? .webp : .jpeg
-            case "png":
-                // Lossless PNG ignores quality compression; use JPEG when opaque so size actually drops.
-                let hasAlpha = imageHasAlpha(at: url)
-                if hasAlpha {
-                    targetFormat = (supportsNativeWebPEncode || MediaProcessor.resolveFFmpegPath() != nil) ? .webp : .png
-                } else {
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                let ext = url.pathExtension.lowercased()
+                let targetFormat: ImageOutputFormat
+                switch ext {
+                case "heic", "heif":
+                    targetFormat = .heic
+                case "webp":
+                    targetFormat = (supportsNativeWebPEncode || hasFFmpeg) ? .webp : .jpeg
+                case "png":
+                    let hasAlpha = imageHasAlpha(at: url)
+                    if hasAlpha {
+                        targetFormat = (supportsNativeWebPEncode || hasFFmpeg) ? .webp : .png
+                    } else {
+                        targetFormat = .jpeg
+                    }
+                default:
                     targetFormat = .jpeg
                 }
-            default:
-                targetFormat = .jpeg
+                let opts = ImageConvertOptions(
+                    format: targetFormat,
+                    quality: preset.quality,
+                    maxWidth: maxWidth.pixels,
+                    stripMetadata: stripEXIF
+                )
+                let out = try await convertSingle(url: url, options: opts, suffixOverride: "_compressed")
+                outputs.append(out)
             }
-            let opts = ImageConvertOptions(
-                format: targetFormat,
-                quality: preset.quality,
-                maxWidth: maxWidth.pixels,
-                stripMetadata: stripEXIF
-            )
-            let out = try await convertSingle(url: url, options: opts, suffixOverride: "_compressed")
-            outputs.append(out)
+            return outputs
+        } catch {
+            for out in outputs { try? FileManager.default.removeItem(at: out) }
+            throw error
         }
-        return outputs
     }
 
     nonisolated private static func imageHasAlpha(at url: URL) -> Bool {
@@ -196,6 +205,7 @@ enum ImageProcessor {
     }
 
     nonisolated static func convertSingleSync(url: URL, options: ImageConvertOptions, outputURL: URL? = nil) throws -> URL {
+        let sourceProps = options.stripMetadata ? nil : loadSourceProperties(from: url)
         guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
             throw FileProcessError.imageLoadFailed(url.lastPathComponent)
         }
@@ -207,7 +217,15 @@ enum ImageProcessor {
             let suffix = options.maxWidth.map { "_w\($0)" } ?? "_converted"
             outURL = FileProcessorCache.uniqueURL(baseName: stem + suffix, ext: options.format.rawValue)
         }
-        try writeCGImage(cgImage, to: outURL, format: options.format, quality: options.quality, stripMetadata: options.stripMetadata)
+        try writeCGImage(
+            cgImage,
+            to: outURL,
+            format: options.format,
+            quality: options.quality,
+            stripMetadata: options.stripMetadata,
+            sourceProperties: sourceProps,
+            resized: options.maxWidth != nil
+        )
         return outURL
     }
 
@@ -226,50 +244,72 @@ enum ImageProcessor {
             }
             let tempPNG = FileProcessorCache.uniqueURL(baseName: ".tmp_\(UUID().uuidString)", ext: "png")
             defer { try? FileManager.default.removeItem(at: tempPNG) }
-            try autoreleasepool {
-                guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
-                    throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+            do {
+                try autoreleasepool {
+                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
+                        throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+                    }
+                    try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0, stripMetadata: options.stripMetadata)
                 }
-                try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0, stripMetadata: options.stripMetadata)
+                try await MediaProcessor.encodeWebP(from: tempPNG, to: outURL, quality: options.quality)
+                return outURL
+            } catch {
+                try? FileManager.default.removeItem(at: outURL)
+                throw error
             }
-            try await MediaProcessor.encodeWebP(from: tempPNG, to: outURL, quality: options.quality)
-            return outURL
         }
 
-        return try autoreleasepool {
-            try convertSingleSync(url: url, options: options, outputURL: outURL)
+        do {
+            return try autoreleasepool {
+                try convertSingleSync(url: url, options: options, outputURL: outURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
         }
     }
 
     nonisolated static func stripEXIFSync(urls: [URL], outputDirectory: URL? = nil) throws -> [URL] {
         var outputs: [URL] = []
-        for url in urls {
-            try Task.checkCancellation()
-            let out = try autoreleasepool { () -> URL in
-                guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
-                    throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                let out = try autoreleasepool { () -> URL in
+                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
+                        throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+                    }
+                    let ext = url.pathExtension.lowercased()
+                    let format: ImageOutputFormat
+                    switch ext {
+                    case "png": format = .png
+                    case "heic", "heif": format = .heic
+                    case "webp": format = supportsNativeWebPEncode ? .webp : .png
+                    default: format = .jpeg
+                    }
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    let outURL: URL
+                    if let outputDirectory {
+                        let base = "\(FileProcessorCache.sanitizeBaseName(stem))_noexif"
+                        var candidate = outputDirectory.appendingPathComponent("\(base).\(format.rawValue)")
+                        var counter = 1
+                        while FileManager.default.fileExists(atPath: candidate.path) {
+                            candidate = outputDirectory.appendingPathComponent("\(base)_\(counter).\(format.rawValue)")
+                            counter += 1
+                        }
+                        outURL = candidate
+                    } else {
+                        outURL = FileProcessorCache.uniqueURL(baseName: stem + "_noexif", ext: format.rawValue)
+                    }
+                    try writeCGImage(cgImage, to: outURL, format: format, quality: 0.92, stripMetadata: true)
+                    return outURL
                 }
-                let ext = url.pathExtension.lowercased()
-                let format: ImageOutputFormat
-                switch ext {
-                case "png": format = .png
-                case "heic", "heif": format = .heic
-                case "webp": format = supportsNativeWebPEncode ? .webp : .png
-                default: format = .jpeg
-                }
-                let stem = url.deletingPathExtension().lastPathComponent
-                let outURL: URL
-                if let outputDirectory {
-                    outURL = outputDirectory.appendingPathComponent("\(FileProcessorCache.sanitizeBaseName(stem))_noexif.\(format.rawValue)")
-                } else {
-                    outURL = FileProcessorCache.uniqueURL(baseName: stem + "_noexif", ext: format.rawValue)
-                }
-                try writeCGImage(cgImage, to: outURL, format: format, quality: 0.92, stripMetadata: true)
-                return outURL
+                outputs.append(out)
             }
-            outputs.append(out)
+            return outputs
+        } catch {
+            for out in outputs { try? FileManager.default.removeItem(at: out) }
+            throw error
         }
-        return outputs
     }
 
     nonisolated static func stripEXIF(urls: [URL]) async throws -> [URL] {
@@ -299,77 +339,96 @@ enum ImageProcessor {
     }
 
     nonisolated static func removeBackground(url: URL) async throws -> URL {
-        guard #available(macOS 14.0, *) else {
-            throw FileProcessError.requiresMacOS14
-        }
-        guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
-            throw FileProcessError.imageLoadFailed(url.lastPathComponent)
-        }
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            throw FileProcessError.visionFailed(error.localizedDescription)
-        }
-        guard let observation = request.results?.first else {
-            throw FileProcessError.visionFailed("未检测到明显主体。")
-        }
-        let maskBuffer: CVPixelBuffer
-        do {
-            maskBuffer = try observation.generateScaledMaskForImage(
-                forInstances: observation.allInstances,
-                from: handler
-            )
-        } catch {
-            throw FileProcessError.visionFailed(error.localizedDescription)
-        }
-
-        let inputCI = CIImage(cgImage: cgImage)
-        let maskCI = CIImage(cvPixelBuffer: maskBuffer)
-        guard let blend = CIFilter(name: "CIBlendWithMask") else {
-            throw FileProcessError.visionFailed("无法创建透明遮罩滤镜。")
-        }
-        blend.setValue(inputCI, forKey: kCIInputImageKey)
-        blend.setValue(CIImage.empty(), forKey: kCIInputBackgroundImageKey)
-        blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
-
-        guard let outputCI = blend.outputImage else {
-            throw FileProcessError.visionFailed("抠图结果生成失败。")
-        }
-        guard let rendered = ciContext.createCGImage(outputCI, from: inputCI.extent) else {
-            throw FileProcessError.visionFailed("无法渲染透明 PNG。")
-        }
-
+        try Task.checkCancellation()
         let stem = url.deletingPathExtension().lastPathComponent
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_cutout", ext: "png")
-        try writeCGImage(rendered, to: outURL, format: .png, quality: 1.0, stripMetadata: true)
-        return outURL
-    }
-
-    nonisolated static func mergeImagesToPDF(urls: [URL]) async throws -> URL {
-        let document = PDFDocument()
-        for url in urls {
-            try Task.checkCancellation()
+        do {
             try autoreleasepool {
                 guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
                     throw FileProcessError.imageLoadFailed(url.lastPathComponent)
                 }
-                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                guard let page = PDFPage(image: nsImage) else {
-                    throw FileProcessError.pdfFailed("无法将 \(url.lastPathComponent) 转为 PDF 页面。")
+                try Task.checkCancellation()
+                let request = VNGenerateForegroundInstanceMaskRequest()
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    throw FileProcessError.visionFailed(error.localizedDescription)
                 }
-                document.insert(page, at: document.pageCount)
+                try Task.checkCancellation()
+                guard let observation = request.results?.first else {
+                    throw FileProcessError.visionFailed("未检测到明显主体。")
+                }
+                let maskBuffer: CVPixelBuffer
+                do {
+                    maskBuffer = try observation.generateScaledMaskForImage(
+                        forInstances: observation.allInstances,
+                        from: handler
+                    )
+                } catch {
+                    throw FileProcessError.visionFailed(error.localizedDescription)
+                }
+
+                let inputCI = CIImage(cgImage: cgImage)
+                let maskCI = CIImage(cvPixelBuffer: maskBuffer)
+                guard let blend = CIFilter(name: "CIBlendWithMask") else {
+                    throw FileProcessError.visionFailed("无法创建透明遮罩滤镜。")
+                }
+                blend.setValue(inputCI, forKey: kCIInputImageKey)
+                blend.setValue(CIImage.empty(), forKey: kCIInputBackgroundImageKey)
+                blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
+
+                guard let outputCI = blend.outputImage else {
+                    throw FileProcessError.visionFailed("抠图结果生成失败。")
+                }
+                let localContext = CIContext(options: [.cacheIntermediates: false])
+                guard let rendered = localContext.createCGImage(outputCI, from: inputCI.extent) else {
+                    throw FileProcessError.visionFailed("无法渲染透明 PNG。")
+                }
+                try Task.checkCancellation()
+                try writeCGImage(rendered, to: outURL, format: .png, quality: 1.0, stripMetadata: true)
             }
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
         }
-        guard document.pageCount > 0 else {
+    }
+
+    nonisolated static func mergeImagesToPDF(urls: [URL]) async throws -> URL {
+        guard !urls.isEmpty else {
             throw FileProcessError.unsupportedInput("没有可合并的图片。")
         }
         let outURL = FileProcessorCache.uniqueURL(baseName: "合并图片_\(urls.count)张", ext: "pdf")
-        guard document.write(to: outURL) else {
-            throw FileProcessError.pdfFailed("写入 PDF 文件失败。")
+        guard let pdfContext = CGContext(outURL as CFURL, mediaBox: nil, nil) else {
+            throw FileProcessError.pdfFailed("创建 PDF 输出文件失败。")
         }
-        return outURL
+        var pageCount = 0
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                try autoreleasepool {
+                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
+                        throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+                    }
+                    var mediaBox = CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
+                    pdfContext.beginPDFPage([kCGPDFContextMediaBox as String: Data(bytes: &mediaBox, count: MemoryLayout<CGRect>.size)] as CFDictionary)
+                    pdfContext.draw(cgImage, in: mediaBox)
+                    pdfContext.endPDFPage()
+                    pageCount += 1
+                }
+            }
+            pdfContext.closePDF()
+            guard pageCount > 0 else {
+                try? FileManager.default.removeItem(at: outURL)
+                throw FileProcessError.unsupportedInput("没有可合并的图片。")
+            }
+            return outURL
+        } catch {
+            pdfContext.closePDF()
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func stitchVertically(urls: [URL]) async throws -> URL {
@@ -459,6 +518,11 @@ enum ImageProcessor {
         return rotated ? (rawH, rawW) : (rawW, rawH)
     }
 
+    nonisolated private static func loadSourceProperties(from url: URL) -> [CFString: Any]? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    }
+
     nonisolated private static func loadNormalizedCGImage(from url: URL, maxWidth: Int?) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -471,6 +535,12 @@ enum ImageProcessor {
         let rotated = (5...8).contains(orientation)
         let orientedW = rotated ? rawH : rawW
         let orientedH = rotated ? rawW : rawH
+
+        if orientation == 1 && (maxWidth == nil || maxWidth! <= 0 || orientedW <= maxWidth!) {
+            if let direct = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                return direct
+            }
+        }
 
         var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -488,26 +558,64 @@ enum ImageProcessor {
             ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
+    nonisolated private static func flattenOntoWhite(_ image: CGImage) -> CGImage {
+        let alpha = image.alphaInfo
+        guard alpha != .none && alpha != .noneSkipFirst && alpha != .noneSkipLast else {
+            return image
+        }
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return image
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage() ?? image
+    }
+
     nonisolated private static func writeCGImage(
         _ image: CGImage,
         to url: URL,
         format: ImageOutputFormat,
         quality: Double,
-        stripMetadata: Bool = false
+        stripMetadata: Bool = false,
+        sourceProperties: [CFString: Any]? = nil,
+        resized: Bool = false
     ) throws {
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, format.utTypeIdentifier, 1, nil) else {
             throw FileProcessError.imageExportFailed("当前系统不支持导出 \(format.displayName) 格式。")
         }
         var props: [CFString: Any] = [:]
+        if !stripMetadata, let sourceProperties {
+            props = sourceProperties
+            props[kCGImagePropertyOrientation] = 1
+            if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFOrientation] = 1
+                props[kCGImagePropertyTIFFDictionary] = tiff
+            }
+            if resized {
+                props.removeValue(forKey: kCGImagePropertyPixelWidth)
+                props.removeValue(forKey: kCGImagePropertyPixelHeight)
+                if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                    exif.removeValue(forKey: kCGImagePropertyExifPixelXDimension)
+                    exif.removeValue(forKey: kCGImagePropertyExifPixelYDimension)
+                    props[kCGImagePropertyExifDictionary] = exif
+                }
+            }
+        }
         if format.supportsQuality {
             props[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.05, quality))
         }
-        // NOTE: Do NOT pass kCFNull for Exif/TIFF dictionaries to CGImageDestinationAddImage;
-        // on macOS ImageIO it causes CGImageDestinationFinalize to return false for PNG and HEIC.
-        // Because callers pass a freshly decoded CGImage (no source properties), all source
-        // EXIF/GPS/IPTC/TIFF metadata are already excluded.
-        _ = stripMetadata
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        let finalImage = (format == .jpeg) ? flattenOntoWhite(image) : image
+        CGImageDestinationAddImage(dest, finalImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw FileProcessError.imageExportFailed("写入 \(url.lastPathComponent) 失败。")
         }

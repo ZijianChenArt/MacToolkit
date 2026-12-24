@@ -22,8 +22,8 @@ extension AIProviderID {
         switch self {
         case .codex:       return URL(string: "https://chatgpt.com/codex/settings/usage")!
         case .claude:      return URL(string: "https://claude.ai/settings/usage")!
-        case .gemini:      return URL(string: "https://aistudio.google.com/apikey")!
         case .antigravity: return URL(string: "https://antigravity.google")!
+        case .gemini:      return URL(string: "https://github.com/google-gemini/gemini-cli")!
         }
     }
 
@@ -31,8 +31,8 @@ extension AIProviderID {
         switch self {
         case .codex:       return "打开 Codex 用量页 ↗"
         case .claude:      return "打开 Claude 用量页 ↗"
-        case .gemini:      return "打开 Google AI Studio ↗"
         case .antigravity: return "打开 Antigravity 官网 ↗"
+        case .gemini:      return "打开 Gemini CLI 文档 ↗"
         }
     }
 
@@ -48,15 +48,15 @@ extension AIProviderID {
                 "点击下方按钮在浏览器打开并登录 Claude 用量页。",
                 "按 ⌘⌥I 打开开发者工具 → Network，任意请求中复制 Cookie 或会话 Token，回到此处点击「从剪贴板粘贴」。"
             ]
-        case .gemini:
-            return [
-                "点击下方按钮打开 Google AI Studio，点击「Create API key」并复制密钥。",
-                "回到此处点击「从剪贴板粘贴」即可安全保存至 macOS 钥匙串。"
-            ]
         case .antigravity:
             return [
-                "Antigravity 在桌面端运行时会自动探测运行状态，官方目前暂未公开第三方额度接口。",
-                "如遇无法读取，可打开官网确认版本与登录状态；如有私有代理端点可在下方「高级」中填写。"
+                "新电脑无需手动改 PATH，直接点击下方「一键安装 agy CLI」。",
+                "安装后会自动复用 Antigravity App 登录态，实时读取 Gemini 与 Claude/GPT 额度。"
+            ]
+        case .gemini:
+            return [
+                "此项监控 Gemini CLI / Code Assist 配额（不是 gemini.google.com 网页版）。",
+                "点击下方按钮打开终端安装并完成一次 Google OAuth 登录，随后自动同步。"
             ]
         }
     }
@@ -68,6 +68,7 @@ struct AIQuotaSettingsView: View {
     @State private var configuringProvider: AIProviderID?
     @State private var endpointInput = ""
     @State private var credentialInput = ""
+    @State private var hasSavedCredential = false
 
     init(m: IsletModel) {
         self.m = m
@@ -140,9 +141,9 @@ struct AIQuotaSettingsView: View {
                     title: "AI 额度胶囊说明",
                     items: [
                         "AI 额度胶囊显示在暂存盘与剪贴板刘海面板的右下角；无已连接平台时自动隐藏。",
-                        "Antigravity 与 Gemini 为彼此独立的平台，均在各自运行或配置后独立探测。",
-                        "Codex / Claude 会优先探测本机登录目录；如需读取云端额度，可在「配置…」中填入自己的接口与会话凭证（安全保存在系统钥匙串）。",
-                        "所有凭证仅保存在本机钥匙串，不上传至任何第三方服务器。"
+                        "Antigravity 通过官方 agy CLI（agy usage --json）实时读取，0 token 消耗；新电脑可在「配置…」中一键安装并共享 App 登录态。",
+                        "Codex 自动读取 ~/.codex/auth.json；Claude 自动读取 ~/.claude/.credentials.json（也可粘贴会话凭证）。",
+                        "Gemini 读取 Gemini CLI 登录态（~/.gemini/oauth_creds.json）；可在「配置…」中一键打开终端完成安装与登录。"
                     ]
                 )
             }
@@ -154,15 +155,18 @@ struct AIQuotaSettingsView: View {
                 provider: provider,
                 endpoint: $endpointInput,
                 credential: $credentialInput,
-                hasSavedCredential: AIQuotaProviders.hasStoredCredential(for: provider),
+                hasSavedCredential: hasSavedCredential,
                 onSave: {
-                    UserDefaults.standard.set(
-                        endpointInput.trimmingCharacters(in: .whitespacesAndNewlines),
-                        forKey: "aiQuota.endpoint.\(provider.rawValue)"
-                    )
-                    let trimmedCred = credentialInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedCred.isEmpty {
-                        quota.saveCredential(trimmedCred, for: provider)
+                    let trimmedEndpoint = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = "aiQuota.endpoint.\(provider.rawValue)"
+                    if trimmedEndpoint.isEmpty {
+                        UserDefaults.standard.removeObject(forKey: key)
+                    } else if AIQuotaProviders.isValidEndpoint(trimmedEndpoint) {
+                        UserDefaults.standard.set(trimmedEndpoint, forKey: key)
+                    }
+                    let cleanedCred = AIQuotaProviders.sanitizeCredential(credentialInput)
+                    if !cleanedCred.isEmpty {
+                        quota.saveCredential(cleanedCred, for: provider)
                     } else {
                         quota.refreshNow(force: true)
                     }
@@ -183,6 +187,7 @@ struct AIQuotaSettingsView: View {
     private func openConfig(for provider: AIProviderID) {
         endpointInput = UserDefaults.standard.string(forKey: "aiQuota.endpoint.\(provider.rawValue)") ?? ""
         credentialInput = ""
+        hasSavedCredential = AIQuotaProviders.hasStoredCredential(for: provider)
         configuringProvider = provider
     }
 
@@ -200,7 +205,9 @@ struct AIQuotaSettingsView: View {
     private func statusColor(for snap: AIQuotaSnapshot) -> Color {
         switch snap.state {
         case .connected:
-            if let f = snap.displayFraction, f * 100 <= Double(quota.lowThresholdPercent) {
+            let pLow = snap.primaryWindow.map { $0.remainingFraction * 100 <= Double(quota.lowThresholdPercent) } ?? false
+            let sLow = snap.secondaryWindow.map { $0.remainingFraction * 100 <= Double(quota.lowThresholdPercent) } ?? false
+            if pLow || sLow {
                 return Color(red: 1.0, green: 0.38, blue: 0.34)
             }
             return .secondary
@@ -226,17 +233,14 @@ private struct AIQuotaSettingsProviderRow: View {
 
     var body: some View {
         let dark = scheme == .dark
-        let activeTint = (moduleEnabled && isOn) ? provider.badgeColor : Color.secondary
 
         HStack(spacing: 10) {
-            AIProviderIconView(provider: provider, size: 14.5, color: (moduleEnabled && isOn) ? .white : .secondary)
-                .frame(width: 24, height: 24)
-                .background(
-                    (moduleEnabled && isOn)
-                        ? AnyShapeStyle(activeTint.gradient)
-                        : AnyShapeStyle(Color.primary.opacity(dark ? 0.10 : 0.08)),
-                    in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                )
+            AIProviderBadgeView(
+                provider: provider,
+                size: 24,
+                cornerRadius: 6.5,
+                dimmed: !(moduleEnabled && isOn)
+            )
 
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
@@ -260,7 +264,13 @@ private struct AIQuotaSettingsProviderRow: View {
 
             Spacer(minLength: 8)
 
-            if snap.state == .connected, let f = snap.displayFraction, let pct = snap.displayPercent {
+            if snap.state == .connected, let primary = snap.primaryWindow, let secondary = snap.secondaryWindow {
+                VStack(spacing: 3) {
+                    settingsMiniBarRow(window: primary, dark: dark, barOpacity: 1.0)
+                    settingsMiniBarRow(window: secondary, dark: dark, barOpacity: 0.80)
+                }
+                .opacity((moduleEnabled && isOn) ? 1.0 : 0.5)
+            } else if snap.state == .connected, let f = snap.displayFraction, let pct = snap.displayPercent {
                 let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThresholdPercent)
                 HStack(spacing: 6) {
                     GeometryReader { geo in
@@ -295,6 +305,33 @@ private struct AIQuotaSettingsProviderRow: View {
         }
         .padding(.vertical, 3)
     }
+
+    private func settingsMiniBarRow(window: AIQuotaWindow, dark: Bool, barOpacity: Double) -> some View {
+        let f = min(1.0, max(0.0, window.remainingFraction))
+        let level = AIQuotaLevel.classify(fraction: f, lowThresholdPercent: lowThresholdPercent)
+        return HStack(spacing: 5) {
+            Text(window.shortTag)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(minWidth: 16, maxWidth: 34, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(dark ? 0.16 : 0.10))
+                    Capsule()
+                        .fill(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : provider.barTint(darkSurface: dark).opacity(barOpacity))
+                        .frame(width: max(3, geo.size.width * f))
+                }
+            }
+            .frame(width: 48, height: 4)
+            Text("\(window.remainingPercent)%")
+                .font(.system(size: 10.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(level == .low ? Color(red: 1.0, green: 0.38, blue: 0.34) : .secondary)
+                .frame(width: 30, alignment: .trailing)
+        }
+    }
 }
 
 struct AIQuotaConfigSheet: View {
@@ -309,7 +346,23 @@ struct AIQuotaConfigSheet: View {
     @State private var showAdvanced = false
     @State private var pasteFeedback: String?
     @State private var pasteSucceeded = false
+    @State private var cliInstalled = false
+    @State private var cliPathDisplay: String?
+    @State private var geminiCredExists = false
+    @State private var cliBusy = false
+    @State private var cliStatusMessage: String?
+    @State private var cliStatusOK = false
+    @State private var cliTask: Task<Void, Never>?
+    @State private var feedbackTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
+
+    private var subtitleText: String {
+        switch provider {
+        case .antigravity: return "官方 agy CLI 实时读取（0 token 消耗），适合新电脑一键配置。"
+        case .gemini:      return "读取 Gemini CLI / Code Assist 独立配额（非网页聊天版）。"
+        case .codex, .claude: return "按两步完成授权，凭证仅保存在本机 macOS 钥匙串。"
+        }
+    }
 
     var body: some View {
         let dark = scheme == .dark
@@ -317,18 +370,292 @@ struct AIQuotaConfigSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             // Header
             HStack(spacing: 11) {
-                AIProviderIconView(provider: provider, size: 17, color: .white)
-                    .frame(width: 28, height: 28)
-                    .background(provider.badgeColor.gradient, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                AIProviderBadgeView(provider: provider, size: 28, cornerRadius: 7.5)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("连接 \(provider.displayName)")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("按两步完成授权，凭证仅保存在本机 macOS 钥匙串。")
+                    Text(subtitleText)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
             }
 
+            if provider == .antigravity {
+                antigravitySetupCard(dark: dark)
+            } else if provider == .gemini {
+                geminiSetupCard(dark: dark)
+            } else {
+                browserCredentialSetup(dark: dark)
+            }
+
+            // Collapsed advanced endpoint
+            DisclosureGroup("高级：自定义接口地址", isExpanded: $showAdvanced) {
+                let trimmedEP = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                let epInvalid = !trimmedEP.isEmpty && !AIQuotaProviders.isValidEndpoint(trimmedEP)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("仅在使用自建代理或私有端点时需要填写（需 HTTPS 或 127.0.0.1 / localhost）。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("https://…", text: $endpoint)
+                        .textFieldStyle(.roundedBorder)
+                    if epInvalid {
+                        Text("地址格式无效，将不会保存（需 https:// 或 http://127.0.0.1）。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+
+            Divider()
+
+            // Footer
+            HStack(spacing: 8) {
+                if hasSavedCredential || !endpoint.isEmpty {
+                    Button("清除", role: .destructive, action: onClear)
+                        .buttonStyle(.bordered)
+                        .foregroundStyle(.red)
+                }
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                    .buttonStyle(.bordered)
+                Button(provider == .antigravity || provider == .gemini ? "刷新并关闭" : "保存并刷新", action: onSave)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.regular)
+        }
+        .padding(20)
+        .frame(width: 450)
+        .onAppear {
+            if !endpoint.isEmpty {
+                showAdvanced = true
+            }
+            refreshCLIState()
+        }
+        .onDisappear {
+            cliTask?.cancel()
+            cliTask = nil
+            feedbackTask?.cancel()
+            feedbackTask = nil
+        }
+    }
+
+    private func refreshCLIState() {
+        switch provider {
+        case .antigravity:
+            let resolved = AIQuotaProviders.resolveBinary("agy")
+            cliInstalled = resolved != nil
+            cliPathDisplay = resolved.map { ($0 as NSString).abbreviatingWithTildeInPath }
+        case .gemini:
+            let resolved = AIQuotaProviders.resolveBinary("gemini")
+            cliInstalled = resolved != nil
+            cliPathDisplay = resolved.map { ($0 as NSString).abbreviatingWithTildeInPath }
+            let oauthURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gemini/oauth_creds.json")
+            geminiCredExists = FileManager.default.fileExists(atPath: oauthURL.path)
+        case .codex, .claude:
+            break
+        }
+    }
+
+    private func antigravitySetupCard(dark: Bool) -> some View {
+        let installCmd = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 7) {
+                Image(systemName: cliInstalled ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(cliInstalled ? Color.green : provider.badgeColor)
+                Text(cliInstalled ? "已检测到 agy CLI（\(cliPathDisplay ?? "agy")）" : "未安装 agy CLI")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(provider.guideSteps.enumerated()), id: \.offset) { idx, step in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("\(idx + 1).")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .frame(width: 14, alignment: .leading)
+                        Text(step)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                if !cliInstalled {
+                    Button {
+                        cliTask?.cancel()
+                        cliBusy = true
+                        cliStatusMessage = "正在安装 agy CLI…"
+                        cliTask = Task {
+                            let res = await AIQuotaProviders.installAntigravityCLI()
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run {
+                                cliBusy = false
+                                refreshCLIState()
+                                cliStatusOK = res.ok
+                                cliStatusMessage = res.detail
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if cliBusy {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(cliBusy ? "安装中…" : "一键安装 agy CLI")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(provider.badgeColor)
+                    .disabled(cliBusy)
+                } else {
+                    Button {
+                        cliTask?.cancel()
+                        cliBusy = true
+                        cliStatusMessage = "正在打开浏览器授权…"
+                        cliTask = Task {
+                            let ok = await AIQuotaProviders.triggerAntigravityLogin()
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run {
+                                cliBusy = false
+                                cliStatusOK = ok
+                                cliStatusMessage = ok ? "授权完成，点击「刷新并关闭」即可同步" : "未完成授权，或可直接复用桌面 App 登录态"
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if cliBusy {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(cliBusy ? "等待授权…" : "一键登录 / 重新授权")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(provider.badgeColor)
+                    .disabled(cliBusy)
+                }
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(installCmd, forType: .string)
+                    cliStatusOK = true
+                    cliStatusMessage = "已复制安装命令"
+                } label: {
+                    Label("复制命令", systemImage: "doc.on.doc")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.regular)
+
+            if let msg = cliStatusMessage {
+                Text(msg)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(cliStatusOK ? Color.green : Color.orange)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.primary.opacity(dark ? 0.055 : 0.035),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(dark ? 0.10 : 0.08), lineWidth: 0.5)
+        )
+    }
+
+    private func geminiSetupCard(dark: Bool) -> some View {
+        let setupCmd = "command -v gemini >/dev/null || npm install -g @google/gemini-cli; gemini"
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 7) {
+                Image(systemName: geminiCredExists ? "checkmark.circle.fill" : "terminal.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(geminiCredExists ? Color.green : provider.badgeColor)
+                Text(geminiCredExists ? "已检测到 Gemini CLI 登录态" : (cliInstalled ? "已安装 Gemini CLI，待完成登录" : "未安装 Gemini CLI"))
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(provider.guideSteps.enumerated()), id: \.offset) { idx, step in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("\(idx + 1).")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .frame(width: 14, alignment: .leading)
+                        Text(step)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    cliTask?.cancel()
+                    cliTask = Task {
+                        let executed = await openTerminalWithCommand(setupCmd)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            cliStatusOK = true
+                            cliStatusMessage = executed
+                                ? "已在终端打开，完成 Google 登录后点击「刷新并关闭」"
+                                : "已复制命令并打开终端，请按 ⌘V 粘贴运行完成登录"
+                        }
+                    }
+                } label: {
+                    Text("在终端一键安装并登录")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(provider.badgeColor)
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(setupCmd, forType: .string)
+                    cliStatusOK = true
+                    cliStatusMessage = "已复制命令"
+                } label: {
+                    Label("复制命令", systemImage: "doc.on.doc")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.regular)
+
+            if let msg = cliStatusMessage {
+                Text(msg)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(cliStatusOK ? Color.green : Color.orange)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.primary.opacity(dark ? 0.055 : 0.035),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(dark ? 0.10 : 0.08), lineWidth: 0.5)
+        )
+    }
+
+    private func browserCredentialSetup(dark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             // Step 1: Guided webpage jump
             VStack(alignment: .leading, spacing: 10) {
                 Text("第 1 步 · 前往官方页面获取凭证")
@@ -399,46 +726,25 @@ struct AIQuotaConfigSheet: View {
                     .controlSize(.regular)
                 }
             }
-
-            // Collapsed advanced endpoint
-            DisclosureGroup("高级：自定义接口地址", isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("仅在使用自建代理或私有端点时需要填写（需 HTTPS 或 127.0.0.1）。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    TextField("https://…", text: $endpoint)
-                        .textFieldStyle(.roundedBorder)
-                }
-                .padding(.top, 6)
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
-
-            Divider()
-
-            // Footer
-            HStack(spacing: 8) {
-                if hasSavedCredential || !endpoint.isEmpty {
-                    Button("清除", role: .destructive, action: onClear)
-                        .buttonStyle(.bordered)
-                        .foregroundStyle(.red)
-                }
-                Spacer()
-                Button("取消", role: .cancel, action: onCancel)
-                    .buttonStyle(.bordered)
-                Button("保存并刷新", action: onSave)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .controlSize(.regular)
         }
-        .padding(20)
-        .frame(width: 440)
-        .onAppear {
-            if !endpoint.isEmpty {
-                showAdvanced = true
-            }
-        }
+    }
+
+    private func openTerminalWithCommand(_ cmd: String) async -> Bool {
+        let escaped = cmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
+        let ran = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let apple = NSAppleScript(source: script) else { return false }
+            var err: NSDictionary?
+            apple.executeAndReturnError(&err)
+            return err == nil
+        }.value
+        if ran { return true }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+        return false
     }
 
     private func pasteFromClipboard() {
@@ -467,9 +773,14 @@ struct AIQuotaConfigSheet: View {
     }
 
     private func scheduleFeedbackReset() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                pasteFeedback = nil
+        feedbackTask?.cancel()
+        feedbackTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    pasteFeedback = nil
+                }
             }
         }
     }

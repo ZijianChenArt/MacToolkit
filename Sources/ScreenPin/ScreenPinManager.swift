@@ -83,13 +83,28 @@ final class ScreenPinManager: ObservableObject {
     private final class CaptureProcessHolder: @unchecked Sendable {
         let lock = NSLock()
         var process: Process?
-        func set(_ proc: Process?) {
+        var cancelled = false
+        func reset() {
             lock.lock()
+            cancelled = false
+            process = nil
+            lock.unlock()
+        }
+        func setIfNotCancelled(_ proc: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
             process = proc
+            return true
+        }
+        func clear() {
+            lock.lock()
+            process = nil
             lock.unlock()
         }
         func terminate() {
             lock.lock()
+            cancelled = true
             let proc = process
             lock.unlock()
             if let proc, proc.isRunning {
@@ -101,6 +116,8 @@ final class ScreenPinManager: ObservableObject {
     private var enabled = false
     private var windows: [UUID: PinWindow] = [:]
     private let captureHolder = CaptureProcessHolder()
+    private var activePollTimer: Timer?
+    private var activeMonitors: [Any] = []
 
     init() {
         let defaults = UserDefaults.standard
@@ -115,11 +132,20 @@ final class ScreenPinManager: ObservableObject {
         self.sendToShelfAfterCapture = defaults.bool(forKey: Self.shelfAfterKey)
     }
 
+    private func cleanupCaptureMonitors() {
+        activePollTimer?.invalidate()
+        activePollTimer = nil
+        for m in activeMonitors { NSEvent.removeMonitor(m) }
+        activeMonitors.removeAll()
+    }
+
     func setEnabled(_ on: Bool) {
         enabled = on
         if on {
             registerHotkey()
         } else {
+            captureHolder.terminate()
+            cleanupCaptureMonitors()
             hotkeyRegistered = true
             GlobalHotkeyCenter.shared.unregister(id: Self.hotkeyID)
             closeAllPins()
@@ -129,6 +155,7 @@ final class ScreenPinManager: ObservableObject {
     func stop() {
         enabled = false
         captureHolder.terminate()
+        cleanupCaptureMonitors()
         hotkeyRegistered = true
         GlobalHotkeyCenter.shared.unregister(id: Self.hotkeyID)
         closeAllPins()
@@ -148,19 +175,22 @@ final class ScreenPinManager: ObservableObject {
             ext: "png"
         )
         let holder = captureHolder
+        holder.reset()
 
-        // Track drag start/end during interactive capture via 120Hz HID button/location polling
+        // Track drag start/end during interactive capture via 60Hz HID button/location polling
         // because WindowServer's `screencapture -i` overlay swallows global NSEvent mouse monitors.
         let isLeftButtonDown: @MainActor @Sendable () -> Bool = {
             ((NSEvent.pressedMouseButtons & 1) != 0) || CGEventSource.buttonState(.hidSystemState, button: .left)
         }
         var tracker = CaptureDragTracker(initialPoint: NSEvent.mouseLocation, initiallyDown: isLeftButtonDown())
-        let pollTimer = Timer(timeInterval: 0.008, repeats: true) { _ in
+        let pollTimer = Timer(timeInterval: 0.016, repeats: true) { _ in
             MainActor.assumeIsolated {
                 tracker.sample(point: NSEvent.mouseLocation, isDown: isLeftButtonDown())
             }
         }
+        pollTimer.tolerance = 0.004
         RunLoop.main.add(pollTimer, forMode: .common)
+        activePollTimer = pollTimer
 
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         var monitors: [Any] = []
@@ -180,14 +210,15 @@ final class ScreenPinManager: ObservableObject {
             MainActor.assumeIsolated { recordEvent(event) }
             return event
         }) { monitors.append(l) }
+        activeMonitors = monitors
 
         Task { [weak self] in
             let exists = await Task.detached(priority: .userInitiated) { () -> Bool in
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                 process.arguments = ["-i", "-x", tempURL.path]
-                holder.set(process)
-                defer { holder.set(nil) }
+                guard holder.setIfNotCancelled(process) else { return false }
+                defer { holder.clear() }
                 do {
                     try process.run()
                     process.waitUntilExit()
@@ -198,23 +229,26 @@ final class ScreenPinManager: ObservableObject {
             }.value
 
             tracker.sample(point: NSEvent.mouseLocation, isDown: isLeftButtonDown())
-            pollTimer.invalidate()
-            for m in monitors { NSEvent.removeMonitor(m) }
-            monitors.removeAll()
+            self?.cleanupCaptureMonitors()
 
             guard let self else { return }
             self.isCapturing = false
+            guard self.enabled else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return
+            }
             guard exists, let image = NSImage(contentsOf: tempURL) else { return }
 
             let pixelSize = PinWindow.bestPixelSize(of: image)
             let origin: NSPoint?
+            let resolvedScreen: NSScreen?
             if tracker.didDrag, let start = tracker.completedStart {
                 let end = tracker.completedEnd ?? tracker.lastKnownPoint
                 let mid = NSPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
-                let targetScreen = NSScreen.screens.first { $0.frame.contains(mid) }
+                resolvedScreen = NSScreen.screens.first { $0.frame.contains(mid) }
                     ?? NSScreen.screens.first { $0.frame.insetBy(dx: -2, dy: -2).contains(end) }
                     ?? NSScreen.main
-                if let screen = targetScreen {
+                if let screen = resolvedScreen {
                     origin = Self.computeInPlaceOrigin(
                         dragStart: start,
                         dragEnd: end,
@@ -229,8 +263,8 @@ final class ScreenPinManager: ObservableObject {
                 }
             } else {
                 let clickPoint = tracker.completedEnd ?? tracker.lastKnownPoint
-                let targetScreen = NSScreen.screens.first { $0.frame.contains(clickPoint) } ?? NSScreen.main
-                if let screen = targetScreen {
+                resolvedScreen = NSScreen.screens.first { $0.frame.contains(clickPoint) } ?? NSScreen.main
+                if let screen = resolvedScreen {
                     let fitted = PinWindow.fittedSize(
                         forPixelSize: pixelSize,
                         screenScale: screen.backingScaleFactor,
@@ -258,8 +292,8 @@ final class ScreenPinManager: ObservableObject {
                 self.onSendToShelf?([tempURL])
             }
             if shouldPin {
-                self.pinImage(image, sourceURL: tempURL, origin: origin)
-            } else if self.copyToClipboardAfterCapture {
+                self.pinImage(image, sourceURL: tempURL, origin: origin, screen: resolvedScreen)
+            } else if self.copyToClipboardAfterCapture && !self.sendToShelfAfterCapture {
                 try? FileManager.default.removeItem(at: tempURL)
             }
         }
@@ -302,15 +336,16 @@ final class ScreenPinManager: ObservableObject {
             return nil
         }
         let cgPoint = CGPoint(x: point.x, y: primaryMaxY - point.y)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let bx = bounds["X"], let by = bounds["Y"],
-                  let bw = bounds["Width"], let bh = bounds["Height"],
-                  bw >= 32, bh >= 32 else { continue }
-            let cgRect = CGRect(x: bx, y: by, width: bw, height: bh)
+                  (info[kCGWindowOwnerPID as String] as? pid_t) != ownPID,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1.0) > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  cgRect.width >= 32, cgRect.height >= 32 else { continue }
             guard cgRect.contains(cgPoint) else { continue }
-            let appKitRect = NSRect(x: bx, y: primaryMaxY - by - bh, width: bw, height: bh)
+            let appKitRect = NSRect(x: cgRect.origin.x, y: primaryMaxY - cgRect.origin.y - cgRect.height, width: cgRect.width, height: cgRect.height)
             let rawX = appKitRect.midX - imageSize.width / 2
             let rawY = appKitRect.midY - imageSize.height / 2
             let clampedX = min(max(screen.frame.minX, rawX), max(screen.frame.minX, screen.frame.maxX - imageSize.width))
@@ -325,8 +360,8 @@ final class ScreenPinManager: ObservableObject {
         pinImage(image, sourceURL: url)
     }
 
-    func pinImage(_ image: NSImage, sourceURL: URL? = nil, origin: NSPoint? = nil) {
-        let win = PinWindow(image: image, sourceURL: sourceURL, origin: origin)
+    func pinImage(_ image: NSImage, sourceURL: URL? = nil, origin: NSPoint? = nil, screen: NSScreen? = nil) {
+        let win = PinWindow(image: image, sourceURL: sourceURL, origin: origin, screen: screen)
         win.onClosePin = { [weak self] id in
             self?.windows.removeValue(forKey: id)
             self?.activeCount = self?.windows.count ?? 0
@@ -352,7 +387,7 @@ final class ScreenPinManager: ObservableObject {
         ShelfTooltipPanel.shared.hide()
         for win in current {
             win.onClosePin = nil
-            win.orderOut(nil)
+            win.dismissPin()
         }
     }
 

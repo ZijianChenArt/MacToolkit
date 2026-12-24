@@ -17,6 +17,7 @@ final class ClipboardPopupState: ObservableObject {
     @Published var selectedIndex = 0
     @Published var focusTrigger = 0
     @Published var shelfEnabled = true
+    @Published var screenPinEnabled = true
 
     func filtered(from items: [ClipboardItem]) -> [ClipboardItem] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,13 +30,13 @@ final class ClipboardPopupState: ObservableObject {
             case .pinned: if !item.isPinned { return false }
             }
             if needle.isEmpty { return true }
-            return item.searchableText.localizedCaseInsensitiveContains(needle)
+            return item.matches(query: needle)
         }
     }
 
     func moveSelection(delta: Int, count: Int) {
         guard count > 0 else { selectedIndex = 0; return }
-        selectedIndex = (selectedIndex + delta + count) % count
+        selectedIndex = ((selectedIndex + delta) % count + count) % count
     }
 }
 
@@ -49,11 +50,8 @@ struct NotchClipboardView: View {
     @State private var clearHovering = false
     @Namespace private var filterNS
 
-    private var filtered: [ClipboardItem] {
-        state.filtered(from: manager.items)
-    }
-
     var body: some View {
+        let filtered = state.filtered(from: manager.items)
         VStack(spacing: 10) {
             // Search capsule and filter pills use native macOS 26 Liquid Glass.
             HStack(alignment: .center, spacing: 10) {
@@ -78,9 +76,9 @@ struct NotchClipboardView: View {
                                 .animation(.easeOut(duration: 0.12), value: clearHovering)
                         }
                         .buttonStyle(.plain)
-                        .help("清除搜索")
+                        .notchTooltip("清除搜索", preferAbove: true)
                         .accessibilityLabel("清除搜索")
-                        .onHover { clearHovering = $0 }
+                        .alwaysHover { clearHovering = $0 }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -131,6 +129,7 @@ struct NotchClipboardView: View {
                                     store: manager.store,
                                     selected: idx == state.selectedIndex,
                                     shelfEnabled: state.shelfEnabled,
+                                    screenPinEnabled: state.screenPinEnabled,
                                     onPaste: { plain in manager.pasteItem(item, plainTextOnly: plain) },
                                     onTogglePin: { manager.togglePin(item.id) },
                                     onPinImage: { manager.pinClipboardImage(item) },
@@ -203,6 +202,13 @@ struct NotchClipboardView: View {
         .onChange(of: state.query) { _, _ in
             state.selectedIndex = 0
         }
+        .onChange(of: filtered.count) { _, newCount in
+            if newCount == 0 {
+                state.selectedIndex = 0
+            } else if state.selectedIndex >= newCount {
+                state.selectedIndex = newCount - 1
+            }
+        }
     }
 }
 
@@ -269,6 +275,7 @@ private struct ClipboardRowView: View {
     let store: ClipboardStore
     let selected: Bool
     let shelfEnabled: Bool
+    let screenPinEnabled: Bool
     let onPaste: (Bool) -> Void
     let onTogglePin: () -> Void
     let onPinImage: () -> Void
@@ -307,10 +314,10 @@ private struct ClipboardRowView: View {
             if hovering || selected {
                 GlassEffectContainer(spacing: 0) {
                     HStack(alignment: .center, spacing: 6) {
-                        if item.kind == .image {
+                        if screenPinEnabled && item.kind == .image {
                             NotchRowIconButton(symbol: "pip.enter", help: "悬浮贴图", action: onPinImage)
                         }
-                        if shelfEnabled && (item.kind == .image || item.kind == .file) {
+                        if shelfEnabled {
                             NotchRowIconButton(symbol: "tray.and.arrow.down", help: "发送到暂存盘", action: onSendToShelf)
                         }
                         NotchRowIconButton(
@@ -355,11 +362,11 @@ private struct ClipboardRowView: View {
     @ViewBuilder
     private var rowContextMenu: some View {
         Button("粘贴") { onPaste(false) }
-        if item.kind == .text {
-            Button("纯文本粘贴") { onPaste(true) }
+        if item.kind == .image || item.kind == .file {
+            Button("粘贴路径") { onPaste(true) }
         }
         Divider()
-        if item.kind == .image {
+        if screenPinEnabled && item.kind == .image {
             Button("悬浮贴图") { onPinImage() }
         }
         if shelfEnabled {

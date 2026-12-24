@@ -19,9 +19,6 @@ final class AIQuotaStatusItem: NSObject {
             .sink { [weak self] _ in
                 self?.sync()
             }
-        manager.onVisibilityChange = { [weak self] in
-            self?.sync()
-        }
     }
 
     func start() {
@@ -29,6 +26,8 @@ final class AIQuotaStatusItem: NSObject {
     }
 
     func stop() {
+        sub?.cancel()
+        sub = nil
         popover?.performClose(nil)
         popover = nil
         if let item = statusItem {
@@ -220,9 +219,7 @@ private struct AIQuotaPopoverRow: View {
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
-                AIProviderIconView(provider: snap.provider, size: 12.5, color: .white)
-                    .frame(width: 20, height: 20)
-                    .background(snap.provider.badgeColor.gradient, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                AIProviderBadgeView(provider: snap.provider, size: 20, cornerRadius: 5.5)
 
                 Text(snap.provider.displayName)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -266,7 +263,7 @@ private struct AIQuotaPopoverRow: View {
                 .frame(height: 5)
             }
 
-            if let secondary = snap.secondaryWindow {
+            if snap.primaryWindow != nil, let secondary = snap.secondaryWindow {
                 let secLevel = AIQuotaLevel.classify(fraction: secondary.remainingFraction, lowThresholdPercent: lowThreshold)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {

@@ -259,21 +259,28 @@ struct ShortcutRecording {
         RelayModifier.allCases.filter { modifiers.contains($0) }
     }
 
+    private static let namedKeyLabels: [Int: String] = [
+        kVK_Return: "回车", kVK_Tab: "Tab", kVK_Space: "空格",
+        kVK_Delete: "⌫", kVK_Escape: "Esc", kVK_ForwardDelete: "⌦",
+        kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
+        kVK_Home: "Home", kVK_End: "End", kVK_PageUp: "Page Up", kVK_PageDown: "Page Down"
+    ]
+    private static let numberKeyCodes: [Int] = [
+        kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+        kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9
+    ]
+    private static let functionKeyCodes: [Int] = [
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8,
+        kVK_F9, kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15,
+        kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    ]
+
     static func keyLabel(_ event: NSEvent) -> String? {
-        let code = event.keyCode
-        let named = [kVK_Return: "回车", kVK_Tab: "Tab", kVK_Space: "空格",
-                     kVK_Delete: "⌫", kVK_Escape: "Esc", kVK_ForwardDelete: "⌦",
-                     kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
-                     kVK_Home: "Home", kVK_End: "End", kVK_PageUp: "Page Up", kVK_PageDown: "Page Down"]
-        if let name = named[Int(code)] { return name }
-        let numberKeys = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
-                          kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
-        if let index = numberKeys.firstIndex(of: Int(code)) { return String(index) }
-        let functionKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8,
-                            kVK_F9, kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15,
-                            kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
-        if let index = functionKeys.firstIndex(of: Int(code)) { return "F\(index + 1)" }
-        guard code != UInt16.max else { return nil }
+        let code = Int(event.keyCode)
+        if let name = namedKeyLabels[code] { return name }
+        if let index = numberKeyCodes.firstIndex(of: code) { return String(index) }
+        if let index = functionKeyCodes.firstIndex(of: code) { return "F\(index + 1)" }
+        guard event.keyCode != UInt16.max else { return nil }
         if let characters = event.charactersIgnoringModifiers,
            !characters.isEmpty, characters.unicodeScalars.allSatisfy({
                !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value)

@@ -92,7 +92,7 @@ enum ShelfLayout {
     static let activityWing: CGFloat = 40
     static let topGap: CGFloat = 4
     static let sidePause: TimeInterval = 0.055
-    static let idleNotchDwell: TimeInterval = 0.20
+    static let idleNotchDwell: TimeInterval = 0.14
     static let pageSize = 5
 }
 
@@ -125,7 +125,13 @@ struct ShelfAnchor {
 
         // NSEvent.mouseLocation.y can equal screen.frame.maxY at the very top edge,
         // so pure hit-test rects extend slightly past maxY (NSRect.contains is half-open).
-        let topOverhang: CGFloat = 4
+        let hasScreenAbove = NSScreen.screens.contains { other in
+            other !== screen
+                && abs(other.frame.minY - screen.frame.maxY) < 1
+                && other.frame.minX < screen.frame.maxX
+                && other.frame.maxX > screen.frame.minX
+        }
+        let topOverhang: CGFloat = hasScreenAbove ? 0 : 4
         let topEdge = screen.frame.maxY + topOverhang
 
         // The count occupies only the right side, never a row below the camera.
@@ -258,6 +264,7 @@ final class ShelfController: NSObject, ObservableObject {
             display.canvas.clipboardEnabled = clipboardEnabled
             display.canvas.aiQuotaEnabled = aiQuotaEnabled
             display.canvas.clipboardState.shelfEnabled = filesEnabled
+            display.canvas.clipboardState.screenPinEnabled = screenPinEnabled
             display.canvas.screenPinEnabled = screenPinEnabled
             display.canvas.screenPinHotkeyText = screenPinHotkey
             display.canvas.clipboardHotkeyText = clipboardHotkey
@@ -265,15 +272,39 @@ final class ShelfController: NSObject, ObservableObject {
         if !filesEnabled && armed {
             endTargets()
         }
-        if !filesEnabled, let active, active.canvas.activeTab == .files {
-            if clipboardEnabled {
-                switchTab(.clipboard, on: active, focusClipboard: true)
-            } else {
-                collapse()
-            }
+        guard let active else { return }
+        if !filesEnabled && !clipboardEnabled && !aiQuotaEnabled {
+            collapse()
+            return
         }
-        if !aiQuotaEnabled, let active, active.canvas.activeDrawer == .aiQuota {
-            setDrawer(nil, on: active)
+        if !aiQuotaEnabled && active.canvas.activeDrawer == .aiQuota {
+            active.canvas.activeDrawer = nil
+        }
+        if !filesEnabled && active.canvas.activeTab == .files && clipboardEnabled {
+            switchTab(.clipboard, on: active, focusClipboard: true)
+            return
+        }
+        if !clipboardEnabled && active.canvas.activeTab == .clipboard && filesEnabled {
+            switchTab(.files, on: active, focusClipboard: false)
+            return
+        }
+        let targetHeight = active.targetHeight(files: list.files, incoming: false, tab: active.canvas.activeTab, drawer: active.canvas.activeDrawer)
+        let targetFrame = active.anchor.frame(height: targetHeight)
+        let currentHeight = active.anchor.logicalHeight(forWindowHeight: active.panel.frame.height)
+        let maxHeight = max(currentHeight, targetHeight)
+        let workingFrame = active.anchor.frame(height: maxHeight)
+        if active.panel.frame != workingFrame {
+            active.panel.setFrame(workingFrame, display: false, animate: false)
+        }
+        active.canvas.refreshLayoutForModuleChange(targetWindowHeight: targetFrame.height) { [weak active] in
+            guard let active, active.panel.isVisible, !active.closing else { return }
+            if active.panel.frame != targetFrame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                defer { CATransaction.commit() }
+                active.panel.setFrame(targetFrame, display: false, animate: false)
+                active.canvas.settleAfterTrim()
+            }
         }
     }
 
@@ -391,22 +422,28 @@ final class ShelfController: NSObject, ObservableObject {
         }
     }
 
+    fileprivate var filesEnabledFlag: Bool { filesEnabled }
+    fileprivate var clipboardEnabledFlag: Bool { clipboardEnabled }
+    fileprivate var aiQuotaEnabledFlag: Bool { aiQuotaEnabled }
+
     func openShelfWithAIQuotaDrawer() {
         guard enabled, aiQuotaEnabled else { return }
         if displays.isEmpty { configureDisplays() }
-        if let active, active.canvas.activeTab == .files, active.canvas.activeDrawer == .aiQuota {
+        let aiQuotaOnly = !filesEnabled && !clipboardEnabled
+        if let active, (aiQuotaOnly || active.canvas.activeDrawer == .aiQuota) {
             collapse()
             return
         }
         let target = active ?? displays.first { $0.screen.frame.contains(pointerLocation()) } ?? displays.first
         guard let target else { return }
         if active === target {
-            if target.canvas.activeTab != .files {
-                switchTab(.files, on: target, focusClipboard: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak target] in
-                    guard let self, let target, self.active === target else { return }
-                    self.setDrawer(.aiQuota, on: target)
-                }
+            if aiQuotaOnly {
+                collapse()
+                return
+            }
+            if target.canvas.activeTab != .files && filesEnabled {
+                aiQuotaManager?.drawerPinnedOpen = true
+                switchTab(.files, on: target, focusClipboard: false, drawerOverride: .aiQuota)
             } else {
                 setDrawer(.aiQuota, on: target)
             }
@@ -414,19 +451,25 @@ final class ShelfController: NSObject, ObservableObject {
             cancelDismiss()
             return
         }
-        target.canvas.activeTab = .files
+        aiQuotaManager?.drawerPinnedOpen = true
+        target.canvas.activeTab = (filesEnabled || !clipboardEnabled) ? .files : .clipboard
         target.canvas.activeDrawer = .aiQuota
         show(target, incoming: false, requestFocus: true)
         pinnedOpen = !target.contains(pointerLocation())
         cancelDismiss()
     }
 
-    fileprivate func switchTab(_ tab: ShelfTab, on display: ShelfDisplay, focusClipboard: Bool = false) {
+    fileprivate var shouldRestoreAIQuotaDrawer: Bool {
+        aiQuotaEnabled && (aiQuotaManager?.drawerPinnedOpen ?? false) && !(aiQuotaManager?.visibleSnapshots.isEmpty ?? true)
+    }
+
+    fileprivate func switchTab(_ tab: ShelfTab, on display: ShelfDisplay, focusClipboard: Bool = false, drawerOverride: NotchDrawerMode? = nil) {
         guard displays.contains(where: { $0 === display }) else { return }
         if tab == .clipboard {
             display.canvas.clipboardState.focusTrigger &+= 1
         }
-        let targetHeight = display.targetHeight(files: list.files, incoming: false, tab: tab, drawer: nil)
+        let preservedDrawer: NotchDrawerMode? = drawerOverride ?? (shouldRestoreAIQuotaDrawer ? .aiQuota : nil)
+        let targetHeight = display.targetHeight(files: list.files, incoming: false, tab: tab, drawer: preservedDrawer)
         let targetFrame = display.anchor.frame(height: targetHeight)
         let currentHeight = display.anchor.logicalHeight(forWindowHeight: display.panel.frame.height)
         let maxHeight = max(currentHeight, targetHeight)
@@ -436,9 +479,12 @@ final class ShelfController: NSObject, ObservableObject {
         if display.panel.frame != workingFrame {
             display.panel.setFrame(workingFrame, display: false, animate: false)
         }
-        display.canvas.switchTabAnimated(to: tab, files: list.files, targetWindowHeight: targetFrame.height) { [weak display] in
+        display.canvas.switchTabAnimated(to: tab, files: list.files, drawer: preservedDrawer, targetWindowHeight: targetFrame.height) { [weak display] in
             guard let display, display.panel.isVisible, !display.closing, display.canvas.activeTab == tab else { return }
             if display.panel.frame != targetFrame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                defer { CATransaction.commit() }
                 display.panel.setFrame(targetFrame, display: false, animate: false)
                 display.canvas.settleAfterTrim()
             }
@@ -451,7 +497,15 @@ final class ShelfController: NSObject, ObservableObject {
     fileprivate func setDrawer(_ drawer: NotchDrawerMode?, on display: ShelfDisplay) {
         guard displays.contains(where: { $0 === display }), display === active, !display.closing else { return }
         guard display.canvas.activeDrawer != drawer else { return }
-        if drawer != nil {
+        if drawer == .aiQuota {
+            aiQuotaManager?.drawerPinnedOpen = true
+        } else if drawer == nil && display.canvas.activeDrawer == .aiQuota {
+            aiQuotaManager?.drawerPinnedOpen = false
+        }
+        if let drawer, drawer != .aiQuota {
+            cancelDismiss()
+            display.panel.focusForInteraction()
+        } else if drawer == .aiQuota {
             cancelDismiss()
             display.panel.focusForInteraction()
         }
@@ -508,6 +562,7 @@ final class ShelfController: NSObject, ObservableObject {
             d.canvas.clipboardEnabled = clipboardEnabled
             d.canvas.aiQuotaEnabled = aiQuotaEnabled
             d.canvas.clipboardState.shelfEnabled = filesEnabled
+            d.canvas.clipboardState.screenPinEnabled = screenPinEnabled
             d.canvas.screenPinEnabled = screenPinEnabled
             d.canvas.screenPinHotkeyText = screenPinHotkeyText
             d.canvas.clipboardHotkeyText = clipboardHotkeyText
@@ -539,7 +594,15 @@ final class ShelfController: NSObject, ObservableObject {
             stopDetectionRetry()
             if armed { endTargets() }
             dragOriginWindow = event.type == .leftMouseDown ? event.windowNumber : nil
-            if let active, !active.contains(pointerLocation()) { collapse() }
+            if let active {
+                let loc = pointerLocation()
+                let isPopupClick = (event.window?.level.rawValue ?? 0) >= NSWindow.Level.popUpMenu.rawValue
+                let winUnderPointer = NSWindow.windowNumber(at: loc, belowWindowWithWindowNumber: 0)
+                let isUnderPopup = NSApp.windows.contains { $0.windowNumber == winUnderPointer && $0.level.rawValue >= NSWindow.Level.popUpMenu.rawValue }
+                if !isPopupClick && !isUnderPopup && !active.contains(loc) {
+                    collapse()
+                }
+            }
         case .leftMouseDragged:
             guard filesEnabled, !armed else { return }
             // Dock stacks use a per-drag pasteboard, leaving .drag unchanged.
@@ -664,7 +727,8 @@ final class ShelfController: NSObject, ObservableObject {
         if count != list.files.count { count = list.files.count }
         let activity = currentActivity
         lastActivity = activity
-        if enabled { startHover() } else { stopHover() }
+        let shouldMonitorHover = enabled && (count > 0 || activity != .none || filesEnabled || clipboardEnabled || aiQuotaEnabled)
+        if shouldMonitorHover { startHover() } else { stopHover() }
         let showRight = count > 0
         let showLeft = activity != .none
         let folder = count == 1 && list.files.first?.url.hasDirectoryPath == true
@@ -748,6 +812,10 @@ final class ShelfController: NSObject, ObservableObject {
         }
 
         // Idle notch hub: dwell on the notch / top-center edge for ~0.2s to open tabs.
+        guard filesEnabled || clipboardEnabled || aiQuotaEnabled else {
+            clearHover()
+            return
+        }
         guard let idleTarget = displays.first(where: {
             $0 !== active && !$0.awaitExit && $0.anchor.idleHoverRect.contains(point)
         }) else {
@@ -838,7 +906,9 @@ final class ShelfController: NSObject, ObservableObject {
     fileprivate func collapse(automatic: Bool = false) {
         ShelfTooltipPanel.shared.hide()
         guard let current = active, exporting.isEmpty else { return }
-        current.canvas.activeDrawer = nil
+        if current.canvas.activeDrawer != .aiQuota {
+            current.canvas.activeDrawer = nil
+        }
         cancelDismiss()
         if hoverDisplay === current { clearHover() }
         closeAfterPreview = false
@@ -857,7 +927,7 @@ final class ShelfController: NSObject, ObservableObject {
     // The current screen position, not that stale event's direction, owns dismissal.
     fileprivate func trackPointer(_ display: ShelfDisplay) {
         guard display === active, !display.incoming, exporting.isEmpty, !closeAfterPreview else { return }
-        if display.canvas.activeDrawer != nil {
+        if let d = display.canvas.activeDrawer, d != .aiQuota {
             cancelDismiss()
             return
         }
@@ -865,19 +935,20 @@ final class ShelfController: NSObject, ObservableObject {
             pinnedOpen = false
             cancelDismiss()
         } else if !pinnedOpen && dismissWork == nil {
-            dismiss(after: 0.35)
+            dismiss(after: 0.24)
         }
     }
 
     fileprivate func leaveDrop(_ display: ShelfDisplay) {
         guard display === active, display.incoming else { return }
-        dismiss(after: 0.35)
+        dismiss(after: 0.24)
     }
 
     fileprivate func cancelPanel(_ display: ShelfDisplay) {
         guard display === active, exporting.isEmpty, !preparingDrop else { return }
-        if display.canvas.activeDrawer != nil {
-            setDrawer(nil, on: display)
+        if let d = display.canvas.activeDrawer, d != .aiQuota {
+            let fallback: NotchDrawerMode? = shouldRestoreAIQuotaDrawer ? .aiQuota : nil
+            setDrawer(fallback, on: display)
             return
         }
         if display.incoming, let sequence = receivingSequence {
@@ -945,6 +1016,14 @@ final class ShelfController: NSObject, ObservableObject {
                 }
             }
         } else if let active {
+            let targetHeight = active.targetHeight(files: list.files, incoming: false, tab: .files, drawer: active.canvas.activeDrawer)
+            let targetFrame = active.anchor.frame(height: targetHeight)
+            if active.panel.frame != targetFrame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                active.panel.setFrame(targetFrame, display: false, animate: false)
+                CATransaction.commit()
+            }
             active.canvas.present(files: list.files, incoming: false, dropped: true)
         }
     }
@@ -1065,12 +1144,15 @@ private final class ShelfPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, isKeyWindow, let canvas = contentView as? ShelfCanvas {
-            if canvas.activeTab == .clipboard, canvas.handleClipboardKeyEvent(event) {
-                return
-            }
-            if event.keyCode == 53 {
-                cancelOperation(nil)
-                return
+            let isComposing = (firstResponder as? NSTextView)?.hasMarkedText() == true
+            if !isComposing {
+                if canvas.activeTab == .clipboard, canvas.handleClipboardKeyEvent(event) {
+                    return
+                }
+                if event.keyCode == 53 {
+                    cancelOperation(nil)
+                    return
+                }
             }
         }
         if event.type == .leftMouseDown && !ignoresMouseEvents { focusForInteraction() }
@@ -1106,9 +1188,13 @@ private final class ShelfDisplay {
     var completedDrag: Int?
 
     func contains(_ point: NSPoint) -> Bool {
+        let topOverhang: CGFloat = anchor.idleHoverRect.maxY > screen.frame.maxY ? 4 : 0
         let inPanel = point.x >= panel.frame.minX && point.x <= panel.frame.maxX &&
-                      point.y >= panel.frame.minY && point.y <= panel.frame.maxY + 4
-        return inPanel || anchor.hover.contains(point) ||
+                      point.y >= panel.frame.minY && point.y <= panel.frame.maxY + topOverhang
+        let liveBadge = badge.frame
+        let inLiveBadge = point.x >= liveBadge.minX && point.x <= liveBadge.maxX &&
+                          point.y >= liveBadge.minY - 6 && point.y <= liveBadge.maxY + topOverhang
+        return inPanel || inLiveBadge || anchor.hover.contains(point) ||
                anchor.badgeHitRect.contains(point) || anchor.trigger.contains(point)
     }
 
@@ -1184,19 +1270,31 @@ private final class ShelfDisplay {
 
     func targetHeight(files: [ShelfFile], incoming: Bool, tab: ShelfTab, drawer: NotchDrawerMode? = nil) -> CGFloat {
         if incoming { return ShelfLayout.previewHeight }
+        let filesOn = owner?.filesEnabledFlag ?? true
+        let clipOn = owner?.clipboardEnabledFlag ?? true
+        let quotaOn = owner?.aiQuotaEnabledFlag ?? true
+        if !filesOn && !clipOn && quotaOn {
+            return anchor.hasNotch ? 114 : 138
+        }
         if tab == .clipboard {
             let base = anchor.hasNotch ? ShelfLayout.notchClipboardHeight : ShelfLayout.clipboardHeight
-            let extra: CGFloat = (drawer == .aiQuota) ? (NotchDrawerMode.aiQuota.height + 8) : 0
+            let extra: CGFloat = (drawer == .aiQuota && quotaOn) ? (NotchDrawerMode.aiQuota.height + 8) : 0
             return base + extra
         }
         if files.isEmpty {
-            let hasQuota = owner?.aiQuotaManager.map { !$0.visibleSnapshots.isEmpty } ?? false
+            let hasQuota = quotaOn && (owner?.aiQuotaManager.map { !$0.visibleSnapshots.isEmpty } ?? false)
             let base = anchor.hasNotch ? ShelfLayout.notchEmptyHeight : ShelfLayout.emptyHeight
-            let extra = (drawer == .aiQuota ? NotchDrawerMode.aiQuota.height + 8 : 0) + (hasQuota ? 24 : 0)
+            let extra = ((drawer == .aiQuota && quotaOn) ? NotchDrawerMode.aiQuota.height + 8 : 0) + (hasQuota ? 24 : 0)
             return base + extra
         }
         let base = anchor.hasNotch ? ShelfLayout.notchContentHeight : ShelfLayout.contentHeight
-        let extra = drawer.map { $0.height + 8 } ?? 0
+        let hasQuota = quotaOn && (owner?.aiQuotaManager.map { !$0.visibleSnapshots.isEmpty } ?? false)
+        let extra: CGFloat
+        if let drawer {
+            extra = (drawer == .aiQuota && !hasQuota) ? 0 : (drawer.height + 8)
+        } else {
+            extra = 0
+        }
         return base + extra
     }
 
@@ -1241,7 +1339,20 @@ private final class ShelfDisplay {
             canvas.compactRight = retrieving && anchor.hasNotch ? ShelfLayout.countWing : 0
             canvas.neck = anchor.hasNotch || incoming ? anchor.neck : anchor.badge.width
         }
-        if dropped || incoming { canvas.activeDrawer = nil }
+        if !canvas.filesEnabled && canvas.clipboardEnabled {
+            canvas.activeTab = .clipboard
+        } else if canvas.filesEnabled && !canvas.clipboardEnabled {
+            canvas.activeTab = .files
+        }
+        if incoming {
+            canvas.activeDrawer = nil
+        } else if dropped {
+            canvas.activeDrawer = (owner?.shouldRestoreAIQuotaDrawer ?? false) ? .aiQuota : nil
+        } else if canvas.activeDrawer != .aiQuota {
+            canvas.activeDrawer = (owner?.shouldRestoreAIQuotaDrawer ?? false) ? .aiQuota : nil
+        } else if let owner, !owner.shouldRestoreAIQuotaDrawer && !expanded {
+            canvas.activeDrawer = nil
+        }
         let height = targetHeight(files: files, incoming: incoming, tab: canvas.activeTab, drawer: canvas.activeDrawer)
         let frame = anchor.frame(height: height)
         let routed = incoming && target.isVisible
@@ -1254,6 +1365,7 @@ private final class ShelfDisplay {
         // Complete the key transition at compact size, before the first
         // expansion tick. Never put the glass on top of the drag receiver.
         panel.orderFrontRegardless()
+        AlwaysHoverTracker.shared.refreshMonitorState()
         if incoming || requestFocus { panel.focusForInteraction() }
         badge.orderOut(nil)
         if !expanded { canvas.expand(retrieving: retrieving) }
@@ -1273,6 +1385,7 @@ private final class ShelfDisplay {
             guard let self else { return }
             ShelfTooltipPanel.shared.hide()
             self.panel.orderOut(nil)
+            AlwaysHoverTracker.shared.refreshMonitorState()
             self.cue?.isHidden = self.target.isVisible && self.completedDrag != nil
             // refreshBadges discards the page when its file IDs change.
             if !returningToBadge { self.canvas.releaseContent() }
@@ -1344,6 +1457,9 @@ class ShelfDropView: NSView {
             let raw = items.compactMap { item -> URL? in
                 guard let value = item.string(forType: .fileURL), let url = URL(string: value),
                       url.isFileURL else { return nil }
+                if !ShelfFile.usesPathOnly(url), let resolved = (url as NSURL).filePathURL {
+                    return resolved
+                }
                 return url
             }
             files = raw + urls
@@ -1378,6 +1494,8 @@ private final class ShelfCapsule: NSView {
     private let attached: Bool
     private let surface = NSView()
     private var spinning = false
+    private var lastLayoutWidth: CGFloat = 0
+    private var lastSymbolName: String = ""
 
     init(frame: NSRect, hint: Bool, attached: Bool = false, captionOnly: Bool = false) {
         self.hint = hint
@@ -1551,10 +1669,14 @@ private final class ShelfCapsule: NSView {
                 newText = folder ? "1 个文件夹" : quantity + " 个文件"
             }
         }
-        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight: .medium))
+        if lastSymbolName != symbolName {
+            lastSymbolName = symbolName
+            icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: hint ? 14 : 12, weight: .medium))
+        }
         icon.contentTintColor = activity == .none ? .white : .systemCyan
-        if label.stringValue != newText || surface.bounds.width != bounds.width {
+        if label.stringValue != newText || lastLayoutWidth != bounds.width {
+            lastLayoutWidth = bounds.width
             label.stringValue = newText
             label.sizeToFit()
             let w: CGFloat = hint ? 18 : 16

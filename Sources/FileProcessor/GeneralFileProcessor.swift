@@ -59,36 +59,49 @@ enum GeneralFileProcessor {
         guard !urls.isEmpty else {
             throw FileProcessError.unsupportedInput("没有可打包的文件。")
         }
-        let archiveName = urls.count == 1
-            ? urls[0].deletingPathExtension().lastPathComponent
-            : "打包文件_\(urls.count)项"
+        let archiveName: String
+        if urls.count == 1 {
+            let first = urls[0]
+            archiveName = first.hasDirectoryPath ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent
+        } else {
+            archiveName = "打包文件_\(urls.count)项"
+        }
         let outURL = FileProcessorCache.uniqueURL(baseName: archiveName, ext: format.fileExtension)
 
         let fm = FileManager.default
         let stagingDir = FileProcessorCache.processedDirectory
             .appendingPathComponent(".archive_stage_\(UUID().uuidString)", isDirectory: true)
+        let stagingPath = stagingDir.standardizedFileURL.path
+        for url in urls where url.hasDirectoryPath {
+            let inputPath = url.standardizedFileURL.path
+            if stagingPath == inputPath || stagingPath.hasPrefix(inputPath + "/") {
+                throw FileProcessError.unsupportedInput("无法打包包含暂存缓存目录的文件夹。")
+            }
+        }
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
         var entryNames: [String] = []
-        var usedNames = Set<String>()
+        var usedLowerNames = Set<String>()
         for url in urls {
+            try Task.checkCancellation()
             var name = url.lastPathComponent
-            if usedNames.contains(name) {
-                let stem = url.deletingPathExtension().lastPathComponent
-                let ext = url.pathExtension
+            if usedLowerNames.contains(name.lowercased()) {
+                let stem = url.hasDirectoryPath ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+                let ext = url.hasDirectoryPath ? "" : url.pathExtension
                 var idx = 2
                 repeat {
                     name = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
                     idx += 1
-                } while usedNames.contains(name)
+                } while usedLowerNames.contains(name.lowercased())
             }
-            usedNames.insert(name)
+            usedLowerNames.insert(name.lowercased())
             let dest = stagingDir.appendingPathComponent(name)
             try fm.copyItem(at: url, to: dest)
             entryNames.append(name)
         }
 
+        let safeEntries = entryNames.map { "./\($0)" }
         let executablePath: String
         let arguments: [String]
         let extraEnv: [String: String]
@@ -96,39 +109,41 @@ enum GeneralFileProcessor {
         switch format {
         case .zip:
             executablePath = "/usr/bin/zip"
-            let safeEntries = entryNames.map { "./\($0)" }
             arguments = ["-r", "-X", "-q", outURL.path] + safeEntries + [
-                "-x", "*.DS_Store", "*/.DS_Store", "__MACOSX/*", "*/__MACOSX/*"
+                "-x", "*.DS_Store", "*/.DS_Store", "*/._*", "./._*", "__MACOSX/*", "*/__MACOSX/*"
             ]
             extraEnv = [:]
         case .sevenZip:
             if let sevenZipBin = ["/opt/homebrew/bin/7zz", "/opt/homebrew/bin/7z", "/usr/local/bin/7zz", "/usr/local/bin/7z"]
-                .first(where: { fm.isExecutableFile(atPath: $0) }) {
+                .first(where: {
+                    var isDir: ObjCBool = false
+                    return fm.fileExists(atPath: $0, isDirectory: &isDir) && !isDir.boolValue && fm.isExecutableFile(atPath: $0)
+                }) {
                 executablePath = sevenZipBin
-                arguments = ["a", "-t7z", "-xr!.DS_Store", "-xr!__MACOSX", outURL.path] + entryNames
+                arguments = ["a", "-t7z", "-xr!.DS_Store", "-xr!__MACOSX", outURL.path, "--"] + safeEntries
                 extraEnv = [:]
             } else {
                 executablePath = "/usr/bin/tar"
                 arguments = [
                     "--format", "7zip",
                     "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
-                    "-cf", outURL.path
-                ] + entryNames
+                    "-cf", outURL.path, "--"
+                ] + safeEntries
                 extraEnv = ["COPYFILE_DISABLE": "1"]
             }
         case .tarGz:
             executablePath = "/usr/bin/tar"
             arguments = [
                 "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
-                "-czf", outURL.path
-            ] + entryNames
+                "-czf", outURL.path, "--"
+            ] + safeEntries
             extraEnv = ["COPYFILE_DISABLE": "1"]
         case .tarXz:
             executablePath = "/usr/bin/tar"
             arguments = [
                 "--exclude=.DS_Store", "--exclude=._*", "--exclude=__MACOSX",
-                "-cJf", outURL.path
-            ] + entryNames
+                "-cJf", outURL.path, "--"
+            ] + safeEntries
             extraEnv = ["COPYFILE_DISABLE": "1"]
         }
 
@@ -137,6 +152,24 @@ enum GeneralFileProcessor {
             var process: Process?
             var cancelled = false
             var resumed = false
+            var errBuffer = Data()
+            static let maxErrBytes = 16_384
+
+            func appendError(_ chunk: Data) {
+                lock.lock()
+                errBuffer.append(chunk)
+                if errBuffer.count > Self.maxErrBytes {
+                    errBuffer.removeFirst(errBuffer.count - Self.maxErrBytes)
+                }
+                lock.unlock()
+            }
+
+            func errorMessage() -> String {
+                lock.lock()
+                let copy = errBuffer
+                lock.unlock()
+                return String(decoding: copy, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
 
             func tryResume() -> Bool {
                 lock.lock()
@@ -152,7 +185,13 @@ enum GeneralFileProcessor {
                 let proc = process
                 lock.unlock()
                 if let proc, proc.isRunning {
+                    let pid = proc.processIdentifier
                     proc.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                        if proc.isRunning && pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
+                    }
                 }
             }
 
@@ -165,61 +204,82 @@ enum GeneralFileProcessor {
 
         let box = ArchiveProcessBox()
         let formatLabel = format.displayName
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if box.isCancelled() || Task.isCancelled {
-                    if box.tryResume() {
-                        continuation.resume(throwing: CancellationError())
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if box.isCancelled() || Task.isCancelled {
+                        if box.tryResume() {
+                            continuation.resume(throwing: CancellationError())
+                        }
+                        return
                     }
-                    return
-                }
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.currentDirectoryURL = stagingDir
-                process.arguments = arguments
-                if !extraEnv.isEmpty {
-                    var env = ProcessInfo.processInfo.environment
-                    for (k, v) in extraEnv { env[k] = v }
-                    process.environment = env
-                }
-                let errPipe = Pipe()
-                process.standardError = errPipe
-                process.standardOutput = FileHandle.nullDevice
-                process.standardInput = FileHandle.nullDevice
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executablePath)
+                    process.currentDirectoryURL = stagingDir
+                    process.arguments = arguments
+                    if !extraEnv.isEmpty {
+                        var env = ProcessInfo.processInfo.environment
+                        for (k, v) in extraEnv { env[k] = v }
+                        process.environment = env
+                    }
+                    let errPipe = Pipe()
+                    process.standardError = errPipe
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardInput = FileHandle.nullDevice
 
-                box.lock.lock()
-                box.process = process
-                box.lock.unlock()
+                    box.lock.lock()
+                    box.process = process
+                    box.lock.unlock()
 
-                process.terminationHandler = { proc in
-                    guard box.tryResume() else { return }
-                    if box.isCancelled() {
-                        continuation.resume(throwing: CancellationError())
-                    } else if proc.terminationStatus == 0 {
-                        continuation.resume()
-                    } else {
-                        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        continuation.resume(throwing: FileProcessError.processFailed(
-                            msg.isEmpty ? "\(formatLabel) 打包失败（退出码 \(proc.terminationStatus)）" : "\(formatLabel) 打包失败：\(msg)"
-                        ))
+                    let errHandle = errPipe.fileHandleForReading
+                    errHandle.readabilityHandler = { h in
+                        let data = h.availableData
+                        if data.isEmpty {
+                            h.readabilityHandler = nil
+                            return
+                        }
+                        box.appendError(data)
+                    }
+
+                    process.terminationHandler = { proc in
+                        errHandle.readabilityHandler = nil
+                        if let tail = try? errHandle.readToEnd(), !tail.isEmpty {
+                            box.appendError(tail)
+                        }
+                        try? errHandle.close()
+                        guard box.tryResume() else { return }
+                        if box.isCancelled() {
+                            continuation.resume(throwing: CancellationError())
+                        } else if proc.terminationStatus == 0 {
+                            continuation.resume()
+                        } else {
+                            let msg = box.errorMessage()
+                            continuation.resume(throwing: FileProcessError.processFailed(
+                                msg.isEmpty ? "\(formatLabel) 打包失败（退出码 \(proc.terminationStatus)）" : "\(formatLabel) 打包失败：\(msg)"
+                            ))
+                        }
+                    }
+                    do {
+                        try process.run()
+                        if box.isCancelled() {
+                            process.terminate()
+                        }
+                    } catch {
+                        errHandle.readabilityHandler = nil
+                        try? errHandle.close()
+                        if box.tryResume() {
+                            continuation.resume(throwing: FileProcessError.processFailed("无法启动压缩工具：\(error.localizedDescription)"))
+                        }
                     }
                 }
-                do {
-                    try process.run()
-                    if box.isCancelled() {
-                        process.terminate()
-                    }
-                } catch {
-                    if box.tryResume() {
-                        continuation.resume(throwing: FileProcessError.processFailed("无法启动压缩工具：\(error.localizedDescription)"))
-                    }
-                }
+            } onCancel: {
+                box.cancel()
             }
-        } onCancel: {
-            box.cancel()
+            return outURL
+        } catch {
+            try? fm.removeItem(at: outURL)
+            throw error
         }
-        return outURL
     }
 
     nonisolated static func batchRename(urls: [URL], options: BatchRenameOptions) async throws -> [URL] {
@@ -268,14 +328,22 @@ final class LANShareServer: ObservableObject {
     private var listener: NWListener?
     private var connections: [NWConnection] = []
     private var servedFileURL: URL?
-    private var encodedPathComponent: String = ""
+    private var shareToken: String = ""
+    private var expectedDecodedPath: String = ""
     private let queue = DispatchQueue(label: "local.chen.mactoolkit.lanshare")
+    private let ioQueue = DispatchQueue(label: "local.chen.mactoolkit.lanshare.io", qos: .utility, attributes: .concurrent)
+    private static let maxConnections = 16
 
     private init() {}
 
     func start(serving fileURL: URL) {
         stop()
         errorMessage = nil
+        var st = stat()
+        guard stat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            errorMessage = "仅支持分享普通文件，请先打包文件夹后再分享。"
+            return
+        }
         guard let ip = Self.localLANIPv4() else {
             errorMessage = "未检测到局域网 Wi-Fi / 以太网 IP 地址，请检查网络连接。"
             return
@@ -285,9 +353,11 @@ final class LANShareServer: ObservableObject {
             self.listener = nwListener
             self.servedFileURL = fileURL
             self.fileName = fileURL.lastPathComponent
+            let token = String(UUID().uuidString.prefix(8)).lowercased()
+            self.shareToken = token
             let encodedName = fileURL.lastPathComponent
                 .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "download"
-            self.encodedPathComponent = "/" + encodedName
+            self.expectedDecodedPath = "/\(token)/\(fileURL.lastPathComponent)"
             self.isActive = true
 
             nwListener.stateUpdateHandler = { [weak self] state in
@@ -296,7 +366,7 @@ final class LANShareServer: ObservableObject {
                     switch state {
                     case .ready:
                         if let port = nwListener.port?.rawValue {
-                            let urlStr = "http://\(ip):\(port)/\(encodedName)"
+                            let urlStr = "http://\(ip):\(port)/\(token)/\(encodedName)"
                             self.shareURL = urlStr
                             self.qrImage = Self.generateQRCode(for: urlStr)
                         }
@@ -311,13 +381,17 @@ final class LANShareServer: ObservableObject {
 
             nwListener.newConnectionHandler = { [weak self] conn in
                 Task { @MainActor [weak self] in
-                    guard let self, let fileURL = self.servedFileURL else {
+                    guard let self, self.listener === nwListener, let fileURL = self.servedFileURL else {
                         conn.cancel()
                         return
                     }
-                    let expectedPath = self.encodedPathComponent
+                    guard self.connections.count < Self.maxConnections else {
+                        conn.cancel()
+                        return
+                    }
+                    let expectedPath = self.expectedDecodedPath
                     self.connections.append(conn)
-                    self.handleConnection(conn, fileURL: fileURL, expectedPath: expectedPath)
+                    self.handleConnection(conn, fileURL: fileURL, expectedDecodedPath: expectedPath)
                 }
             }
 
@@ -338,7 +412,8 @@ final class LANShareServer: ObservableObject {
         }
         connections.removeAll()
         servedFileURL = nil
-        encodedPathComponent = ""
+        shareToken = ""
+        expectedDecodedPath = ""
         shareURL = nil
         qrImage = nil
         isActive = false
@@ -373,7 +448,7 @@ final class LANShareServer: ObservableObject {
         return "Content-Disposition: attachment; filename=\"\(fallback)\"; filename*=UTF-8''\(encoded)"
     }
 
-    private func handleConnection(_ conn: NWConnection, fileURL: URL, expectedPath: String) {
+    private func handleConnection(_ conn: NWConnection, fileURL: URL, expectedDecodedPath: String) {
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             if case .cancelled = state {
                 Task { @MainActor [weak self, weak conn] in
@@ -387,35 +462,64 @@ final class LANShareServer: ObservableObject {
                 }
             }
         }
-        let streamQueue = self.queue
-        conn.start(queue: streamQueue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, error in
+        let streamQueue = self.ioQueue
+        conn.start(queue: self.queue)
+        Self.receiveRequest(on: conn, buffer: Data(), fileURL: fileURL, expectedDecodedPath: expectedDecodedPath, streamQueue: streamQueue)
+    }
+
+    nonisolated private static func finishResponse(on conn: NWConnection, content: Data) {
+        conn.send(content: content, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    nonisolated private static func receiveRequest(
+        on conn: NWConnection,
+        buffer: Data,
+        fileURL: URL,
+        expectedDecodedPath: String,
+        streamQueue: DispatchQueue
+    ) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, error in
             if error != nil {
                 conn.cancel()
                 return
             }
-            guard let data, let req = Self.parseHTTPRequestLine(data) else {
-                let badRequest = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(badRequest.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            var acc = buffer
+            if let data { acc.append(data) }
+            if acc.count > 8192 {
+                finishResponse(on: conn, content: Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 return
             }
-            guard req.path == "/" || req.path == expectedPath else {
-                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            let hasEnd = acc.range(of: Data("\r\n\r\n".utf8)) != nil || acc.range(of: Data("\n\n".utf8)) != nil
+            if !hasEnd && !isComplete {
+                receiveRequest(on: conn, buffer: acc, fileURL: fileURL, expectedDecodedPath: expectedDecodedPath, streamQueue: streamQueue)
+                return
+            }
+            guard !acc.isEmpty, let req = Self.parseHTTPRequestLine(acc) else {
+                finishResponse(on: conn, content: Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+            let decodedPath = req.path.removingPercentEncoding ?? req.path
+            guard decodedPath == expectedDecodedPath else {
+                finishResponse(on: conn, content: Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 return
             }
             guard req.method == "GET" || req.method == "HEAD" else {
-                let notAllowed = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(notAllowed.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                finishResponse(on: conn, content: Data("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 return
             }
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-                  let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
-                  let handle = try? FileHandle(forReadingFrom: fileURL) else {
-                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                finishResponse(on: conn, content: Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 return
             }
+            var st = stat()
+            guard fstat(handle.fileDescriptor, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                try? handle.close()
+                finishResponse(on: conn, content: Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+            let fileSize = st.st_size
             let header = [
                 "HTTP/1.1 200 OK",
                 "Content-Type: application/octet-stream",
@@ -427,9 +531,7 @@ final class LANShareServer: ObservableObject {
 
             if req.method == "HEAD" {
                 try? handle.close()
-                conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
+                finishResponse(on: conn, content: Data(header.utf8))
                 return
             }
 
@@ -454,7 +556,9 @@ final class LANShareServer: ObservableObject {
             }
             guard let data = chunk, !data.isEmpty else {
                 try? handle.close()
-                conn.cancel()
+                conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
                 return
             }
             conn.send(content: data, completion: .contentProcessed { sendError in
@@ -495,7 +599,7 @@ final class LANShareServer: ObservableObject {
         while let current = ptr {
             defer { ptr = current.pointee.ifa_next }
             let flags = Int32(current.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0,
                   let addr = current.pointee.ifa_addr,
                   addr.pointee.sa_family == UInt8(AF_INET) else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))

@@ -19,8 +19,20 @@ final class ScrollEngine: ObservableObject {
     private var mos: MosPreferences?
     private var logitechPIDs = Set<Int64>()
     private var resolver = WheelResolver()
+    private var cachedSystemNatural: Bool = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
+    private var swipeDirObserver: NSObjectProtocol?
 
-    init() {}
+    init() {
+        swipeDirObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleSwipeScrollDirection"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedSystemNatural = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
+            }
+        }
+    }
 
     func configure(enabled: Bool, mouseNatural: Bool, trackpadNatural: Bool) {
         self.mouseNatural = mouseNatural
@@ -136,7 +148,13 @@ final class ScrollEngine: ObservableObject {
         resolver.clear()
     }
 
-    isolated deinit { detach() }
+    isolated deinit {
+        if let swipeDirObserver {
+            DistributedNotificationCenter.default().removeObserver(swipeDirObserver)
+            self.swipeDirObserver = nil
+        }
+        detach()
+    }
 
     private func filter(_ type: CGEventType, _ event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -161,7 +179,7 @@ final class ScrollEngine: ObservableObject {
         // Only a hardware event describes what macOS did to that wheel.
         // A synthetic event may report false even with natural scrolling on.
         let applied = origin.natural(eventFlag: NSEvent(cgEvent: event)?.isDirectionInvertedFromDevice,
-                                     system: UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool)
+                                     system: self.cachedSystemNatural)
         guard let applied else { return }
         if Self.shouldFlip(origin.kind, system: applied,
                            mouse: mouseNatural, trackpad: trackpadNatural) {
@@ -213,14 +231,14 @@ private struct WheelOrigin {
     let kind: WheelKind
     let source: Source
 
-    func natural(eventFlag: Bool?, system: @autoclosure () -> Bool?) -> Bool? {
+    func natural(eventFlag: @autoclosure () -> Bool?, system: @autoclosure () -> Bool?) -> Bool? {
         switch source {
-        case .hardware: return eventFlag ?? system()
+        case .hardware: return eventFlag() ?? system()
         // Options+ on this Mac uses STANDARD. A software-generated event
         // without an HID source has no dependable physical direction bit.
         // Never open the driver's settings database or alter its preferences.
         case .logitech: return false
-        case .inferred: return system() ?? eventFlag
+        case .inferred: return system() ?? eventFlag()
         }
     }
 }

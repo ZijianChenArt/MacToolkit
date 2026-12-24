@@ -11,27 +11,6 @@ extension View {
     func systemSwitch() -> some View {
         labelsHidden().toggleStyle(.switch).fixedSize()
     }
-
-    func systemGroup() -> some View {
-        modifier(SettingsGroupModifier())
-    }
-}
-
-private struct SettingsGroupModifier: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let fill = scheme == .dark
-            ? Color.white.opacity(0.048)
-            : Color(nsColor: NSColor(calibratedWhite: 0.968, alpha: 1.0))
-        let stroke = scheme == .dark
-            ? Color.white.opacity(0.075)
-            : Color.black.opacity(0.055)
-        content
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fill, in: shape)
-            .overlay(shape.strokeBorder(stroke, lineWidth: 0.5))
-    }
 }
 
 struct SettingsHelpButton: View {
@@ -115,15 +94,29 @@ private struct SidebarWidthEnforcer: NSViewRepresentable {
             }
         }
 
+        private weak var cachedSplitView: NSSplitView?
+        private var lastAppliedWidth: CGFloat = 0
+
         func apply() {
-            guard let window, let root = window.contentView,
-                  let splitView = Self.findSplitView(in: root) else { return }
+            guard let window, let root = window.contentView else { return }
+            let splitView: NSSplitView
+            if let cachedSplitView, cachedSplitView.window === window {
+                splitView = cachedSplitView
+            } else if let found = Self.findSplitView(in: root) {
+                cachedSplitView = found
+                splitView = found
+            } else {
+                return
+            }
             if let svc = splitView.delegate as? NSSplitViewController, svc.splitViewItems.count >= 2 {
                 let sidebar = svc.splitViewItems[0]
-                sidebar.minimumThickness = width
-                sidebar.maximumThickness = width
-                sidebar.canCollapse = false
-                let current = splitView.subviews.first(where: { $0.frame.width > 50 && $0.frame.width < splitView.bounds.width })?.frame.width ?? 0
+                if abs(lastAppliedWidth - width) > 0.5 {
+                    sidebar.minimumThickness = width
+                    sidebar.maximumThickness = width
+                    sidebar.canCollapse = false
+                    lastAppliedWidth = width
+                }
+                let current = sidebar.viewController.view.frame.width
                 if abs(current - width) > 0.5 {
                     splitView.setPosition(width, ofDividerAt: 0)
                     splitView.layoutSubtreeIfNeeded()
@@ -177,7 +170,7 @@ struct SettingsRoot: View {
     @ObservedObject var m: IsletModel
     @State private var query = ""
     @State private var ffmpegPathInput = MediaProcessor.customFFmpegPath
-    @State private var detectedFFmpegPath: String? = MediaProcessor.resolveFFmpegPath()
+    @State private var detectedFFmpegPath: String? = nil
     @State private var cacheSizeLabel = "计算中…"
     @State private var clipboardSizeLabel = "计算中…"
     @State private var confirmClearAllClipboard = false
@@ -409,20 +402,20 @@ struct SettingsRoot: View {
         return "当前版本 \(appVersion)"
     }
 
-    @ViewBuilder private func accessSection<Extra: View>(showHelpButton: Bool, @ViewBuilder extraFooter: () -> Extra) -> some View {
-        let listen = !m.needsPost
+    @ViewBuilder private func accessSection<Extra: View>(showHelpButton: Bool, listen: Bool? = nil, @ViewBuilder extraFooter: () -> Extra) -> some View {
+        let isListen = listen ?? !m.needsPost
         Section {
             LabeledContent {
                 HStack(spacing: 8) {
                     Button("刷新") { m.refresh() }
-                    Button("前往设置…") { m.authorize(input: listen) }
+                    Button("前往设置…") { m.authorize(input: isListen) }
                     if showHelpButton {
                         SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
                     }
                 }
             } label: {
-                Text(listen ? "需要输入监控权限" : "需要\(m.accessName)权限")
-                Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(listen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
+                Text(isListen ? "需要输入监控权限" : "需要\(m.accessName)权限")
+                Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(isListen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
             }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
@@ -432,8 +425,8 @@ struct SettingsRoot: View {
         }
     }
 
-    @ViewBuilder private func accessSection(showHelpButton: Bool) -> some View {
-        accessSection(showHelpButton: showHelpButton) { EmptyView() }
+    @ViewBuilder private func accessSection(showHelpButton: Bool, listen: Bool? = nil) -> some View {
+        accessSection(showHelpButton: showHelpButton, listen: listen) { EmptyView() }
     }
 
     private func footerActionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -487,10 +480,11 @@ struct SettingsRoot: View {
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true
                         panel.canChooseDirectories = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            ffmpegPathInput = url.path
-                            MediaProcessor.customFFmpegPath = url.path
-                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        panel.begin { response in
+                            guard response == .OK, let url = panel.url else { return }
+                            Task { @MainActor in
+                                ffmpegPathInput = url.path
+                            }
                         }
                     }
                 }
@@ -549,11 +543,17 @@ struct SettingsRoot: View {
         }
 
         Section {
-            LabeledContent("截图快捷键") {
+            LabeledContent {
                 HotkeyRecorderButton(
                     spec: Binding(get: { m.screenPin.hotkey }, set: { m.screenPin.hotkey = $0 }),
                     defaultSpec: .defaultScreenshot
                 )
+            } label: {
+                Text("截图快捷键")
+                if m.modules.contains(.pin) && !m.screenPin.hotkeyRegistered {
+                    Text("快捷键与系统或其他功能冲突，请重新录制")
+                        .foregroundStyle(.orange)
+                }
             }
             Toggle("截图后悬浮贴图", isOn: Binding(
                 get: { m.screenPin.pinAfterCapture },
@@ -590,7 +590,7 @@ struct SettingsRoot: View {
 
     // MARK: - Pane 3: 剪贴板历史
     @ViewBuilder var clipboardView: some View {
-        let showAccess = m.modules.contains(.clipboard) && needsPermission
+        let showAccess = m.modules.contains(.clipboard) && !m.canPost
 
         Section {
             Toggle(isOn: m.toggle(.clipboard)) {
@@ -602,11 +602,17 @@ struct SettingsRoot: View {
         }
 
         Section {
-            LabeledContent("呼出快捷键") {
+            LabeledContent {
                 HotkeyRecorderButton(
                     spec: Binding(get: { m.clipboard.hotkey }, set: { m.clipboard.hotkey = $0 }),
                     defaultSpec: .defaultClipboard
                 )
+            } label: {
+                Text("呼出快捷键")
+                if m.modules.contains(.clipboard) && !m.clipboard.hotkeyRegistered {
+                    Text("快捷键与系统或其他功能冲突，请重新录制")
+                        .foregroundStyle(.orange)
+                }
             }
             Picker("最大保留条数", selection: Binding(
                 get: { m.clipboard.maxItems },
@@ -655,7 +661,7 @@ struct SettingsRoot: View {
         }
 
         if showAccess {
-            accessSection(showHelpButton: false) {
+            accessSection(showHelpButton: false, listen: false) {
                 clipboardFooterBar
             }
         }
@@ -678,7 +684,7 @@ struct SettingsRoot: View {
 
     // MARK: - Pane 4: 滚动方向
     @ViewBuilder var scrolling: some View {
-        let showAccess = m.modules.contains(.scroll) && needsPermission
+        let showAccess = m.modules.contains(.scroll) && !m.canPost
 
         Section {
             Toggle("启用滚动方向", isOn: m.toggle(.scroll))
@@ -706,7 +712,7 @@ struct SettingsRoot: View {
         }
 
         if showAccess {
-            accessSection(showHelpButton: true) {
+            accessSection(showHelpButton: true, listen: false) {
                 Text("仅调整垂直滚动方向，横向滚动与手势沿用系统设置。")
             }
         }

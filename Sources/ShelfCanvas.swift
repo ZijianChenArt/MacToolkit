@@ -127,8 +127,13 @@ final class ShelfCanvas: ShelfDropView {
     private let emptyView = ShelfFlippedView()
     private let dropHintView = ShelfFlippedView()
     private var clipboardHost: NSHostingView<AnyView>?
-    private var clipboardHostSize: NSSize = .zero
+    private var aiQuotaOnlyHost: NSHostingView<AnyView>?
+    private var tabTransitionGeneration: Int = 0
+    private var cachedFFmpegAvailable: Bool?
+    private var lastHasQuotaEmptyState: Bool?
     private let pageSize = ShelfLayout.pageSize
+
+    var isAIQuotaOnlyMode: Bool { !filesEnabled && !clipboardEnabled && aiQuotaEnabled }
 
     var activeTab: ShelfTab = .files
     var activeDrawer: NotchDrawerMode? = nil
@@ -139,7 +144,7 @@ final class ShelfCanvas: ShelfDropView {
             clipboardSub = clipboardManager?.$items
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
-                    guard let self, self.activeTab == .clipboard else { return }
+                    guard let self, self.window?.isVisible == true, self.activeTab == .clipboard else { return }
                     self.syncChromeModel(animated: true)
                 }
         }
@@ -151,7 +156,12 @@ final class ShelfCanvas: ShelfDropView {
             aiQuotaSub = aiQuotaManager?.objectWillChange
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
-                    guard let self else { return }
+                    guard let self, self.window?.isVisible == true else { return }
+                    let hasQuotaNow = self.aiQuotaEnabled && !(self.aiQuotaManager?.visibleSnapshots.isEmpty ?? true)
+                    if self.activeTab == .files && self.files.isEmpty && self.lastHasQuotaEmptyState != hasQuotaNow {
+                        self.lastHasQuotaEmptyState = hasQuotaNow
+                        self.ensureEmptyView(compact: self.notchHeader, windowHeight: self.settledPanelHeight ?? self.bounds.height)
+                    }
                     self.syncChromeModel(animated: true)
                 }
         }
@@ -329,13 +339,14 @@ final class ShelfCanvas: ShelfDropView {
         chromeModel.onPerformAction = { [weak self] action in
             guard let self else { return }
             let urls = self.targetURLsForProcessing()
+            let fallback: NotchDrawerMode? = self.pinnedAIQuotaFallback
             if let mode = FileTypeDetector.drawerMode(for: action, urls: urls) {
-                let next: NotchDrawerMode? = (self.activeDrawer == mode) ? nil : mode
+                let next: NotchDrawerMode? = (self.activeDrawer == mode) ? fallback : mode
                 self.onDrawerChange?(next)
                 return
             }
-            if self.activeDrawer != nil {
-                self.onDrawerChange?(nil)
+            if let active = self.activeDrawer, active != .aiQuota {
+                self.onDrawerChange?(fallback)
             }
             self.owner?.processor.perform(action: action, urls: urls)
         }
@@ -345,38 +356,43 @@ final class ShelfCanvas: ShelfDropView {
         chromeModel.onConvertImageFormat = { [weak self] target in
             guard let self else { return }
             let urls = self.targetURLsForProcessing()
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.convertImages(urls: urls, to: target)
         }
         chromeModel.onCompressImages = { [weak self] preset, maxWidth, stripEXIF in
             guard let self else { return }
             let urls = self.targetURLsForProcessing()
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.compressImages(urls: urls, preset: preset, maxWidth: maxWidth, stripEXIF: stripEXIF)
         }
         chromeModel.onConvertVideoFormat = { [weak self] target in
             guard let self, let first = self.targetURLsForProcessing().first else { return }
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.convertVideo(url: first, to: target)
         }
         chromeModel.onCompressVideo = { [weak self] preset, mute in
             guard let self, let first = self.targetURLsForProcessing().first else { return }
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.compressVideo(url: first, preset: preset, mute: mute)
         }
         chromeModel.onConvertAudioFormat = { [weak self] format in
             guard let self, let first = self.targetURLsForProcessing().first else { return }
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.convertAudio(url: first, to: format)
         }
         chromeModel.onCreateArchive = { [weak self] format in
             guard let self else { return }
             let urls = self.targetURLsForProcessing()
-            self.onDrawerChange?(nil)
+            self.onDrawerChange?(self.pinnedAIQuotaFallback)
             self.owner?.processor.createArchive(urls: urls, format: format)
         }
         chromeModel.onCloseDrawer = { [weak self] in
-            self?.onDrawerChange?(nil)
+            guard let self else { return }
+            if self.activeDrawer == .aiQuota {
+                self.onDrawerChange?(nil)
+            } else {
+                self.onDrawerChange?(self.pinnedAIQuotaFallback)
+            }
         }
         chromeModel.onToggleAIQuotaDrawer = { [weak self] in
             guard let self else { return }
@@ -434,12 +450,35 @@ final class ShelfCanvas: ShelfDropView {
         animate(to: 0, completion: completion)
     }
 
+    @MainActor
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: ShelfCanvas?
+        init(owner: ShelfCanvas) { self.owner = owner }
+        @objc func step() { owner?.tick() }
+    }
+
     private func ensureDisplayLink() {
         if link == nil {
-            let display = displayLink(target: self, selector: #selector(tick))
+            let proxy = DisplayLinkProxy(owner: self)
+            let display = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.step))
             display.add(to: .main, forMode: .common)
             link = display
         }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            stopAnimation()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func finalizeExpandBeforeMorph() {
+        destination = 1
+        progress = 1
+        phase = 1
+        pose = Pose(breadth: 1, depth: 1, bounce: 0, reveal: 1)
+        animationCompletion = nil
     }
 
     // A display link exists only while the surface is transitioning. All other updates
@@ -452,9 +491,9 @@ final class ShelfCanvas: ShelfDropView {
         destination = target
         reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         start = CACurrentMediaTime()
-        let opening = retrieving ? 0.415 : 0.48
+        let opening = retrieving ? 0.27 : 0.31
         let remaining = target == 1 ? 1 - pose.depth : pose.depth
-        duration = reduceMotion ? 0.105 : (target == 1 ? opening : 0.245) * (0.48 + 0.52 * remaining)
+        duration = reduceMotion ? 0.095 : (target == 1 ? opening : 0.185) * (0.52 + 0.48 * remaining)
         if origin == target {
             phase = 1
             render()
@@ -507,14 +546,19 @@ final class ShelfCanvas: ShelfDropView {
         return t * t * (3 - 2 * t)
     }
 
-    // Damped harmonic spring (ζ = 0.86, ω = 11.5) normalized so f(0)=0, f(1)=1 with subtle Liquid Glass settle.
+    private func easeOutCubic(_ x: CGFloat) -> CGFloat {
+        let u = min(1, max(0, x))
+        return 1 - pow(1 - u, 3)
+    }
+
+    // Lively native macOS damped harmonic spring (ζ = 0.84, ω = 15.0) normalized so f(0)=0, f(1)=1.
     private func springCurve(_ t: CGFloat) -> CGFloat {
         let u = Double(min(1, max(0, t)))
         if u <= 0 { return 0 }
         if u >= 1 { return 1 }
         if reduceMotion { return smooth(CGFloat(u)) }
-        let zeta = 0.86
-        let omega = 11.5
+        let zeta = 0.84
+        let omega = 15.0
         let wd = omega * sqrt(1 - zeta * zeta)
         func raw(_ x: Double) -> Double {
             1.0 - exp(-zeta * omega * x) * (cos(wd * x) + (zeta / sqrt(1 - zeta * zeta)) * sin(wd * x))
@@ -530,24 +574,18 @@ final class ShelfCanvas: ShelfDropView {
         if reduceMotion { return Pose(breadth: 1, depth: 1, reveal: 1) }
         let from = initialPose
         if destination == 0 {
-            return Pose(breadth: from.breadth * (1 - smooth((t - 0.06) / 0.94)),
-                        depth: from.depth * (1 - smooth(t / 0.94)),
-                        bounce: from.bounce * (1 - smooth(t / 0.42)),
-                        reveal: from.reveal * (1 - smooth(t / 0.60)))
+            return Pose(breadth: from.breadth * (1 - easeOutCubic((t - 0.04) / 0.96)),
+                        depth: from.depth * (1 - easeOutCubic(t / 0.96)),
+                        bounce: from.bounce * (1 - easeOutCubic(t / 0.35)),
+                        reveal: from.reveal * (1 - easeOutCubic(t / 0.46)))
         }
-        func extend(_ x: CGFloat) -> CGFloat {
-            let u = min(1, max(0, x))
-            return 1 - pow(1 - u, 3) * (1 + (retrieving ? 0.85 : 2.45) * u)
-        }
-        let side = extend(t / (retrieving ? 0.25 : 0.52))
-        let down = extend((t - (retrieving ? 0 : 0.035)) / (retrieving ? 0.32 : 0.65))
-        let appear = retrieving ? smooth(t / 0.21) : smooth((t - 0.19) / 0.34)
-        let rise: CGFloat = retrieving ? 0.25 : 0.50
-        let peak: CGFloat = retrieving ? 0.46 : 0.68
-        let response = smooth((t - rise) / (peak - rise)) * (1 - smooth((t - peak) / (1 - peak)))
+        let side = springCurve(min(1, t / (retrieving ? 0.72 : 0.82)))
+        let down = springCurve(min(1, max(0, (t - 0.025) / (retrieving ? 0.78 : 0.92))))
+        let appear = easeOutCubic((t - (retrieving ? 0.04 : 0.08)) / 0.32)
+        let response = smooth((t - 0.18) / 0.24) * (1 - smooth((t - 0.42) / 0.34))
         return Pose(breadth: from.breadth + (1 - from.breadth) * side,
                     depth: from.depth + (1 - from.depth) * down,
-                    bounce: from.bounce * (1 - smooth(t / 0.55)) + response * (1 - from.depth),
+                    bounce: from.bounce * (1 - smooth(t / 0.40)) + response * (1 - from.depth) * 0.65,
                     reveal: from.reveal + (1 - from.reveal) * appear)
     }
 
@@ -767,7 +805,8 @@ final class ShelfCanvas: ShelfDropView {
         dropHintView.isHidden = true
         clipboardHost?.removeFromSuperview()
         clipboardHost = nil
-        clipboardHostSize = .zero
+        aiQuotaOnlyHost?.removeFromSuperview()
+        aiQuotaOnlyHost = nil
         headerHost?.removeFromSuperview()
         headerHost = nil
         headerBuiltCompact = nil
@@ -822,6 +861,7 @@ final class ShelfCanvas: ShelfDropView {
     }
 
     private func bodyView(for tab: ShelfTab) -> NSView? {
+        if isAIQuotaOnlyMode { return aiQuotaOnlyHost }
         switch tab {
         case .clipboard: return clipboardHost
         case .files: return files.isEmpty ? emptyView : filesBodyView
@@ -886,6 +926,8 @@ final class ShelfCanvas: ShelfDropView {
         let pillW: CGFloat = 200
         let pillH: CGFloat = 68
         let pill = dropHintView.subviews.first as? NSGlassEffectView
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        pill?.isHidden = opaque
         pill?.style = appearance.nsGlassStyle
         pill?.tintColor = appearance.nsCardTint()
         pill?.frame = NSRect(x: ((contentArea.width - pillW) / 2).rounded(), y: ((contentArea.height - ShelfLayout.shadowPadBottom - pillH) / 2).rounded(), width: pillW, height: pillH)
@@ -926,6 +968,7 @@ final class ShelfCanvas: ShelfDropView {
         }
         let headerBottom: CGFloat = compact ? cameraHeight + 4 : 38
         let hasQuota = aiQuotaEnabled && !(aiQuotaManager?.visibleSnapshots.isEmpty ?? true)
+        lastHasQuotaEmptyState = hasQuota
         let baseEmptyWindowH: CGFloat = (compact ? (ShelfLayout.notchEmptyHeight + cameraHeight) : ShelfLayout.emptyHeight) + (hasQuota ? 24 : 0)
         let baseEmptyBodyH: CGFloat = max(60, baseEmptyWindowH - headerBottom)
         let drawerExtra: CGFloat = activeDrawer == .aiQuota ? (NotchDrawerMode.aiQuota.height + 6) : 0
@@ -934,6 +977,8 @@ final class ShelfCanvas: ShelfDropView {
         let pillW: CGFloat = 224
         let pillH: CGFloat = 56
         let pill = emptyView.subviews.first as? NSGlassEffectView
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        pill?.isHidden = opaque
         pill?.style = appearance.nsGlassStyle
         pill?.tintColor = appearance.nsCardTint()
         pill?.frame = NSRect(
@@ -966,6 +1011,25 @@ final class ShelfCanvas: ShelfDropView {
         }
     }
 
+    private func ensureAIQuotaOnlyHost(compact: Bool, windowHeight: CGFloat) {
+        let topY: CGFloat = compact ? cameraHeight + 10 : 44
+        let bottomPad: CGFloat = 14
+        let sidePad: CGFloat = edgeInset
+        let targetH = max(84, windowHeight - ShelfLayout.shadowExtraBottom - topY - bottomPad)
+        let targetFrame = NSRect(x: sidePad, y: topY, width: bounds.width - sidePad * 2, height: targetH)
+        if let existing = aiQuotaOnlyHost {
+            existing.frame = targetFrame
+            return
+        }
+        let host = FirstMouseHostingView(rootView: AnyView(NotchAIQuotaOnlyView(model: chromeModel)))
+        host.appearance = NSAppearance(named: .darkAqua)
+        host.wantsLayer = true
+        host.layer?.masksToBounds = false
+        host.frame = targetFrame
+        content.addSubview(host)
+        aiQuotaOnlyHost = host
+    }
+
     private func ensureClipboardHost(compact: Bool, windowHeight: CGFloat) {
         guard let clipboardManager else { return }
         let topY: CGFloat = compact ? cameraHeight + 12 : 44
@@ -977,7 +1041,6 @@ final class ShelfCanvas: ShelfDropView {
         let targetSize = NSSize(width: bounds.width - sidePad * 2, height: max(baseHostH, windowHeight - ShelfLayout.shadowExtraBottom - topY - bottomPad))
         if let existing = clipboardHost {
             existing.frame = NSRect(x: sidePad, y: topY, width: targetSize.width, height: targetSize.height)
-            clipboardHostSize = targetSize
             return
         }
         let view = NotchClipboardView(
@@ -994,7 +1057,6 @@ final class ShelfCanvas: ShelfDropView {
         host.frame = NSRect(x: sidePad, y: topY, width: targetSize.width, height: targetSize.height)
         content.addSubview(host)
         clipboardHost = host
-        clipboardHostSize = targetSize
     }
 
     private func ensureFilesBody(compact: Bool, windowHeight: CGFloat) {
@@ -1085,6 +1147,7 @@ final class ShelfCanvas: ShelfDropView {
             if existingBar.superview !== filesBodyView {
                 filesBodyView.addSubview(existingBar)
             }
+            existingBar.isHidden = false
         } else {
             let host = FirstMouseHostingView(rootView: AnyView(NotchActionBarGlassView(model: chromeModel)))
             host.appearance = NSAppearance(named: .darkAqua)
@@ -1106,6 +1169,20 @@ final class ShelfCanvas: ShelfDropView {
         dropActive = incoming
         files = incomingFiles
         if dropped || incoming {
+            cachedFFmpegAvailable = nil
+            if morphing {
+                morphing = false
+                morphCompletion = nil
+                settledPanelHeight = bounds.height
+                if animationCompletion == nil {
+                    link?.invalidate()
+                    link = nil
+                }
+            }
+        }
+        if incoming {
+            activeDrawer = nil
+        } else if dropped && activeDrawer != .aiQuota {
             activeDrawer = nil
         }
         if dropped {
@@ -1120,6 +1197,12 @@ final class ShelfCanvas: ShelfDropView {
             activeTab = .clipboard
         }
         selected.formIntersection(Set(files.map(\.id)))
+        if let drawer = activeDrawer, let drawerAction = drawer.action {
+            let urls = targetURLsForProcessing()
+            if FileTypeDetector.drawerMode(for: drawerAction, urls: urls) != drawer {
+                activeDrawer = pinnedAIQuotaFallback
+            }
+        }
         page = min(page, max(0, (files.count - 1) / pageSize))
         opaqueBackdrop = opaque
         mediaPreviews = previews
@@ -1142,6 +1225,7 @@ final class ShelfCanvas: ShelfDropView {
             filesBodyView.isHidden = true
             emptyView.isHidden = true
             clipboardHost?.isHidden = true
+            aiQuotaOnlyHost?.isHidden = true
             ensureDropHint()
             dropHintView.alphaValue = 1
             dropHintView.isHidden = false
@@ -1149,21 +1233,31 @@ final class ShelfCanvas: ShelfDropView {
             dropHintView.isHidden = true
             ensureHeader(compact: compact)
             let winH = settledPanelHeight ?? bounds.height
-            if activeTab == .clipboard {
+            if isAIQuotaOnlyMode {
                 filesBodyView.isHidden = true
                 emptyView.isHidden = true
+                clipboardHost?.isHidden = true
+                ensureAIQuotaOnlyHost(compact: compact, windowHeight: winH)
+                aiQuotaOnlyHost?.alphaValue = 1
+                aiQuotaOnlyHost?.isHidden = false
+            } else if activeTab == .clipboard {
+                filesBodyView.isHidden = true
+                emptyView.isHidden = true
+                aiQuotaOnlyHost?.isHidden = true
                 ensureClipboardHost(compact: compact, windowHeight: winH)
                 clipboardHost?.alphaValue = 1
                 clipboardHost?.isHidden = false
             } else if files.isEmpty {
                 filesBodyView.isHidden = true
                 clipboardHost?.isHidden = true
+                aiQuotaOnlyHost?.isHidden = true
                 ensureEmptyView(compact: compact, windowHeight: winH)
                 emptyView.alphaValue = 1
                 emptyView.isHidden = false
             } else {
                 emptyView.isHidden = true
                 clipboardHost?.isHidden = true
+                aiQuotaOnlyHost?.isHidden = true
                 ensureFilesBody(compact: compact, windowHeight: winH)
                 filesBodyView.alphaValue = 1
                 filesBodyView.isHidden = false
@@ -1173,13 +1267,24 @@ final class ShelfCanvas: ShelfDropView {
         if quickDrop { tick() } else { render() }
     }
 
-    func switchTabAnimated(to tab: ShelfTab, files incomingFiles: [ShelfFile], targetWindowHeight: CGFloat, completion: @escaping () -> Void) {
+    private var pinnedAIQuotaFallback: NotchDrawerMode? {
+        guard aiQuotaEnabled,
+              (aiQuotaManager?.drawerPinnedOpen ?? false),
+              !(aiQuotaManager?.visibleSnapshots.isEmpty ?? true) else {
+            return nil
+        }
+        return .aiQuota
+    }
+
+    func switchTabAnimated(to tab: ShelfTab, files incomingFiles: [ShelfFile], drawer: NotchDrawerMode? = nil, targetWindowHeight: CGFloat, completion: @escaping () -> Void) {
         ShelfTooltipPanel.shared.hide()
-        let outgoingView = bodyView(for: activeTab)
+        tabTransitionGeneration &+= 1
+        let gen = tabTransitionGeneration
+        let outgoingView = (aiQuotaOnlyHost != nil && aiQuotaOnlyHost?.isHidden == false) ? aiQuotaOnlyHost : bodyView(for: activeTab)
         let compact = !floating && !dropActive
         dropActive = false
         activeTab = tab
-        activeDrawer = nil
+        activeDrawer = drawer
         files = incomingFiles
         selected.formIntersection(Set(files.map(\.id)))
         page = min(page, max(0, (files.count - 1) / pageSize))
@@ -1199,38 +1304,49 @@ final class ShelfCanvas: ShelfDropView {
             incomingView = filesBodyView
         }
 
+        // Explicitly hide all non-active body views so stale hosts (e.g. aiQuotaOnlyHost) never linger.
+        let candidates: [NSView?] = [filesBodyView, emptyView, clipboardHost, aiQuotaOnlyHost]
+        for view in candidates {
+            if let view, view !== incomingView && view !== outgoingView {
+                view.isHidden = true
+            }
+        }
+
         // Trigger official macOS 26 Liquid Glass metaball fusion on header pills (tabs & 清空).
         syncChromeModel(animated: true)
 
         // Start 120Hz spring morph from current visible glass height to targetWindowHeight.
+        finalizeExpandBeforeMorph()
         let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
         morphFromHeight = startTotal
         morphToHeight = targetWindowHeight
         morphStart = CACurrentMediaTime()
-        morphDuration = reduceMotion ? 0.11 : 0.38
+        morphDuration = reduceMotion ? 0.095 : 0.27
         morphing = true
         morphCompletion = completion
         ensureDisplayLink()
 
         // Crossfade + subtle vertical slide inside the lens clip.
         if let out = outgoingView, out !== incomingView, !out.isHidden {
-            let outOrigin = out.frame.origin
+            let outY: CGFloat = compact ? (out === clipboardHost ? cameraHeight + 12 : (out === emptyView ? cameraHeight + 4 : (out === aiQuotaOnlyHost ? cameraHeight + 10 : cameraHeight))) : (out === filesBodyView ? 36 : (out === emptyView ? 38 : 44))
+            let canonicalOutOrigin = NSPoint(x: out.frame.origin.x, y: outY)
             if reduceMotion {
                 out.isHidden = true
                 out.alphaValue = 1
+                out.setFrameOrigin(canonicalOutOrigin)
             } else {
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.10
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     out.animator().alphaValue = 0
-                    out.animator().setFrameOrigin(NSPoint(x: outOrigin.x, y: outOrigin.y - 6))
+                    out.animator().setFrameOrigin(NSPoint(x: canonicalOutOrigin.x, y: canonicalOutOrigin.y - 6))
                 }, completionHandler: { [weak self, weak out] in
                     MainActor.assumeIsolated {
-                        guard let self, let out else { return }
+                        guard let self, let out, self.tabTransitionGeneration == gen else { return }
                         if self.bodyView(for: self.activeTab) !== out {
                             out.isHidden = true
                         }
-                        out.setFrameOrigin(outOrigin)
+                        out.setFrameOrigin(canonicalOutOrigin)
                         out.alphaValue = 1
                     }
                 })
@@ -1246,8 +1362,8 @@ final class ShelfCanvas: ShelfDropView {
             } else {
                 incoming.alphaValue = 0
                 incoming.setFrameOrigin(NSPoint(x: finalOrigin.x, y: finalOrigin.y + 8))
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak incoming] in
-                    guard let incoming, !incoming.isHidden else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self, weak incoming] in
+                    guard let self, let incoming, self.tabTransitionGeneration == gen, !incoming.isHidden else { return }
                     NSAnimationContext.runAnimationGroup { ctx in
                         ctx.duration = 0.22
                         ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -1261,8 +1377,60 @@ final class ShelfCanvas: ShelfDropView {
         render()
     }
 
+    func refreshLayoutForModuleChange(targetWindowHeight: CGFloat, completion: @escaping () -> Void) {
+        ShelfTooltipPanel.shared.hide()
+        tabTransitionGeneration &+= 1
+        let compact = !floating && !dropActive
+        let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
+        let collapsing = targetWindowHeight < startTotal
+        reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let hostH = max(startTotal, targetWindowHeight)
+        ensureHeader(compact: compact)
+        if isAIQuotaOnlyMode {
+            filesBodyView.isHidden = true
+            emptyView.isHidden = true
+            clipboardHost?.isHidden = true
+            ensureAIQuotaOnlyHost(compact: compact, windowHeight: hostH)
+            aiQuotaOnlyHost?.alphaValue = 1
+            aiQuotaOnlyHost?.isHidden = false
+        } else if activeTab == .clipboard {
+            filesBodyView.isHidden = true
+            emptyView.isHidden = true
+            aiQuotaOnlyHost?.isHidden = true
+            ensureClipboardHost(compact: compact, windowHeight: hostH)
+            clipboardHost?.alphaValue = 1
+            clipboardHost?.isHidden = false
+        } else if files.isEmpty {
+            filesBodyView.isHidden = true
+            clipboardHost?.isHidden = true
+            aiQuotaOnlyHost?.isHidden = true
+            ensureEmptyView(compact: compact, windowHeight: hostH)
+            emptyView.alphaValue = 1
+            emptyView.isHidden = false
+        } else {
+            emptyView.isHidden = true
+            clipboardHost?.isHidden = true
+            aiQuotaOnlyHost?.isHidden = true
+            ensureFilesBody(compact: compact, windowHeight: hostH)
+            filesBodyView.alphaValue = 1
+            filesBodyView.isHidden = false
+        }
+        syncChromeModel(animated: true)
+
+        finalizeExpandBeforeMorph()
+        morphFromHeight = startTotal
+        morphToHeight = targetWindowHeight
+        morphStart = CACurrentMediaTime()
+        morphDuration = reduceMotion ? 0.095 : (collapsing ? 0.19 : 0.26)
+        morphing = true
+        morphCompletion = completion
+        ensureDisplayLink()
+        render()
+    }
+
     func morphDrawerAnimated(to drawer: NotchDrawerMode?, targetWindowHeight: CGFloat, completion: @escaping () -> Void) {
         ShelfTooltipPanel.shared.hide()
+        cachedFFmpegAvailable = nil
         let compact = !floating && !dropActive
         let startTotal = currentRenderedHeight > 0 ? currentRenderedHeight + ShelfLayout.shadowPadBottom : bounds.height
         let collapsing = targetWindowHeight < startTotal
@@ -1278,10 +1446,11 @@ final class ShelfCanvas: ShelfDropView {
         }
         syncChromeModel(animated: true)
 
+        finalizeExpandBeforeMorph()
         morphFromHeight = startTotal
         morphToHeight = targetWindowHeight
         morphStart = CACurrentMediaTime()
-        morphDuration = reduceMotion ? 0.11 : (collapsing ? 0.24 : 0.34)
+        morphDuration = reduceMotion ? 0.095 : (collapsing ? 0.19 : 0.26)
         morphing = true
         morphCompletion = completion
         ensureDisplayLink()
@@ -1317,7 +1486,10 @@ final class ShelfCanvas: ShelfDropView {
     func syncChromeModel(animated: Bool) {
         let showClear: Bool
         let clearHint: String
-        if activeTab == .files && filesEnabled && !files.isEmpty {
+        if isAIQuotaOnlyMode {
+            showClear = false
+            clearHint = ""
+        } else if activeTab == .files && filesEnabled && !files.isEmpty {
             showClear = true
             clearHint = "清空暂存区列表（不会删除磁盘原文件）"
         } else if activeTab == .clipboard, let cm = clipboardManager, cm.items.contains(where: { !$0.isPinned }) {
@@ -1348,38 +1520,50 @@ final class ShelfCanvas: ShelfDropView {
         let isErr = processor?.isError ?? false
         let canCopy = (processor != nil && !processor!.isBusy && !processor!.isError && !processor!.lastProcessedURLs.isEmpty)
         let singleExt = urls.count == 1 ? urls[0].pathExtension.lowercased() : ""
-        let hasFFmpeg = MediaProcessor.resolveFFmpegPath() != nil
+        let hasFFmpeg: Bool
+        if let cachedFFmpegAvailable {
+            hasFFmpeg = cachedFFmpegAvailable
+        } else {
+            let resolved = MediaProcessor.resolveFFmpegPath() != nil
+            cachedFFmpegAvailable = resolved
+            hasFFmpeg = resolved
+        }
+
+        let quotaLow = aiQuotaManager?.lowThresholdPercent ?? 15
+        let quotaUpdated = aiQuotaManager?.lastUpdatedLabel ?? ""
+        let quotaRefreshing = aiQuotaManager?.isRefreshing ?? false
 
         let apply = { [self] in
-            chromeModel.activeTab = activeTab
-            chromeModel.fileCount = files.count
-            chromeModel.selectedCount = selected.count
-            chromeModel.filesEnabled = filesEnabled
-            chromeModel.clipboardEnabled = clipboardEnabled
-            chromeModel.aiQuotaEnabled = aiQuotaEnabled
-            chromeModel.aiQuotaSnapshots = quotaSnaps
-            chromeModel.aiQuotaLowThreshold = aiQuotaManager?.lowThresholdPercent ?? 15
-            chromeModel.aiQuotaLastUpdated = aiQuotaManager?.lastUpdatedLabel ?? ""
-            chromeModel.aiQuotaRefreshing = aiQuotaManager?.isRefreshing ?? false
-            chromeModel.screenPinEnabled = screenPinEnabled
-            chromeModel.screenPinHotkey = screenPinHotkeyText
-            chromeModel.clipboardHotkey = clipboardHotkeyText
-            clipboardState.shelfEnabled = filesEnabled
-            chromeModel.showClear = showClear
-            chromeModel.clearHint = clearHint
-            chromeModel.primaryActions = primary
-            chromeModel.overflowActions = overflow
-            chromeModel.activeDrawer = activeDrawer
-            chromeModel.currentFileExtension = singleExt
-            chromeModel.ffmpegAvailable = hasFFmpeg
-            chromeModel.statusMessage = msg
-            chromeModel.statusProgress = prog
-            chromeModel.statusIsError = isErr
-            chromeModel.canCopyResult = canCopy
+            if chromeModel.activeTab != activeTab { chromeModel.activeTab = activeTab }
+            if chromeModel.fileCount != files.count { chromeModel.fileCount = files.count }
+            if chromeModel.selectedCount != selected.count { chromeModel.selectedCount = selected.count }
+            if chromeModel.filesEnabled != filesEnabled { chromeModel.filesEnabled = filesEnabled }
+            if chromeModel.clipboardEnabled != clipboardEnabled { chromeModel.clipboardEnabled = clipboardEnabled }
+            if chromeModel.aiQuotaEnabled != aiQuotaEnabled { chromeModel.aiQuotaEnabled = aiQuotaEnabled }
+            if chromeModel.aiQuotaSnapshots != quotaSnaps { chromeModel.aiQuotaSnapshots = quotaSnaps }
+            if chromeModel.aiQuotaLowThreshold != quotaLow { chromeModel.aiQuotaLowThreshold = quotaLow }
+            if chromeModel.aiQuotaLastUpdated != quotaUpdated { chromeModel.aiQuotaLastUpdated = quotaUpdated }
+            if chromeModel.aiQuotaRefreshing != quotaRefreshing { chromeModel.aiQuotaRefreshing = quotaRefreshing }
+            if chromeModel.screenPinEnabled != screenPinEnabled { chromeModel.screenPinEnabled = screenPinEnabled }
+            if chromeModel.screenPinHotkey != screenPinHotkeyText { chromeModel.screenPinHotkey = screenPinHotkeyText }
+            if chromeModel.clipboardHotkey != clipboardHotkeyText { chromeModel.clipboardHotkey = clipboardHotkeyText }
+            if clipboardState.shelfEnabled != filesEnabled { clipboardState.shelfEnabled = filesEnabled }
+            if clipboardState.screenPinEnabled != screenPinEnabled { clipboardState.screenPinEnabled = screenPinEnabled }
+            if chromeModel.showClear != showClear { chromeModel.showClear = showClear }
+            if chromeModel.clearHint != clearHint { chromeModel.clearHint = clearHint }
+            if chromeModel.primaryActions != primary { chromeModel.primaryActions = primary }
+            if chromeModel.overflowActions != overflow { chromeModel.overflowActions = overflow }
+            if chromeModel.activeDrawer != activeDrawer { chromeModel.activeDrawer = activeDrawer }
+            if chromeModel.currentFileExtension != singleExt { chromeModel.currentFileExtension = singleExt }
+            if chromeModel.ffmpegAvailable != hasFFmpeg { chromeModel.ffmpegAvailable = hasFFmpeg }
+            if chromeModel.statusMessage != msg { chromeModel.statusMessage = msg }
+            if chromeModel.statusProgress != prog { chromeModel.statusProgress = prog }
+            if chromeModel.statusIsError != isErr { chromeModel.statusIsError = isErr }
+            if chromeModel.canCopyResult != canCopy { chromeModel.canCopyResult = canCopy }
         }
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let anim: Animation = activeDrawer == nil ? .easeOut(duration: 0.24) : .spring(duration: 0.36, bounce: 0.18)
+            let anim: Animation = activeDrawer == nil ? .easeOut(duration: 0.19) : .spring(duration: 0.26, bounce: 0.14)
             withAnimation(anim) {
                 apply()
             }
@@ -1404,7 +1588,7 @@ final class ShelfCanvas: ShelfDropView {
         if let drawer = activeDrawer,
            let drawerAction = drawer.action,
            FileTypeDetector.drawerMode(for: drawerAction, urls: targetURLsForProcessing()) != drawer {
-            onDrawerChange?(nil)
+            onDrawerChange?(pinnedAIQuotaFallback)
         }
         refreshSelection()
     }
@@ -1456,11 +1640,15 @@ private final class ShelfTile: NSView, NSDraggingSource {
 
     private var mediaTask: Task<Void, Never>?
 
+    private static var iconCache: [UTType: NSImage] = [:]
+
     private static func icon(for url: URL) -> NSImage {
         let type: UTType = url.hasDirectoryPath ? .folder : (UTType(filenameExtension: url.pathExtension) ?? .data)
+        if let cached = iconCache[type] { return cached }
         let icon = NSWorkspace.shared.icon(for: type).copy() as! NSImage
         // Let IconServices render a large representation before scaling down.
         icon.size = NSSize(width: 128, height: 128)
+        iconCache[type] = icon
         return icon
     }
 
@@ -1548,6 +1736,10 @@ private final class ShelfTile: NSView, NSDraggingSource {
                 if let frame = file.preview.frame { image.image = NSImage(cgImage: frame, size: .zero) }
                 return
             }
+            if let frame = file.preview.frame {
+                image.image = NSImage(cgImage: frame, size: .zero)
+                return
+            }
             let movie = type.conforms(to: .movie)
             mediaTask = Task { [weak self] in
                 guard let frame = await Self.preview(url, movie: movie), !Task.isCancelled else { return }
@@ -1562,9 +1754,9 @@ private final class ShelfTile: NSView, NSDraggingSource {
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] item, _ in
             let img = item?.nsImage
             Task { @MainActor [weak self] in
-                guard let self, self.thumbnail != nil, let img else { return }
-                self.image.image = img
+                guard let self, self.thumbnail != nil else { return }
                 self.thumbnail = nil
+                if let img { self.image.image = img }
             }
         }
     }
@@ -1641,9 +1833,9 @@ private final class ShelfTile: NSView, NSDraggingSource {
     }
     override func mouseDragged(with event: NSEvent) {
         guard let down, hypot(event.locationInWindow.x - down.locationInWindow.x,
-                             event.locationInWindow.y - down.locationInWindow.y) >= 3,
-              let values = shelf?.export(file.id), !values.isEmpty else { return }
+                             event.locationInWindow.y - down.locationInWindow.y) >= 3 else { return }
         self.down = nil
+        guard let values = shelf?.export(file.id), !values.isEmpty else { return }
         let center = convert(event.locationInWindow, from: nil)
         let items = values.map { id, url -> NSDraggingItem in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)

@@ -162,6 +162,11 @@ private final class KeyRecorder: ObservableObject {
     private var recorder = ShortcutRecording()
     private var monitor: Any?
     private var start: TimeInterval?
+    private var suspendedHotkeys = false
+
+    isolated deinit {
+        cancel()
+    }
 
     var activeDuration: TimeInterval? {
         guard target == .trigger, let start else { return nil }
@@ -172,6 +177,10 @@ private final class KeyRecorder: ObservableObject {
         cancel()
         target = slot
         if slot == .trigger { measured = nil }
+        if !suspendedHotkeys {
+            GlobalHotkeyCenter.shared.suspendAll()
+            suspendedHotkeys = true
+        }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
             [weak self] event in
             guard let self, let cg = event.cgEvent, self.target == slot else { return event }
@@ -203,6 +212,10 @@ private final class KeyRecorder: ObservableObject {
     func cancel() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        if suspendedHotkeys {
+            suspendedHotkeys = false
+            GlobalHotkeyCenter.shared.resumeAll()
+        }
         target = nil
         preview = nil
         start = nil
