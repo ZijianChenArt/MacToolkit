@@ -49,6 +49,8 @@ struct HotkeySpec: Codable, Equatable {
         kVK_Escape: "Esc", kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4",
         kVK_F5: "F5", kVK_F6: "F6", kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9",
         kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+        kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16",
+        kVK_F17: "F17", kVK_F18: "F18", kVK_F19: "F19", kVK_F20: "F20",
         kVK_ANSI_Minus: "-", kVK_ANSI_Equal: "=", kVK_ANSI_LeftBracket: "[",
         kVK_ANSI_RightBracket: "]", kVK_ANSI_Semicolon: ";", kVK_ANSI_Quote: "'",
         kVK_ANSI_Comma: ",", kVK_ANSI_Period: ".", kVK_ANSI_Slash: "/", kVK_ANSI_Grave: "`",
@@ -82,8 +84,12 @@ final class GlobalHotkeyCenter {
     static let shared = GlobalHotkeyCenter()
     private static let signature: OSType = 0x4D544B48 // 'MTKH'
     private var refs: [UInt32: EventHotKeyRef] = [:]
-    private var specs: [UInt32: HotkeySpec] = [:]
-    private var handlers: [UInt32: () -> Void] = [:]
+    private struct Registration {
+        let spec: HotkeySpec
+        let onRestore: ((Bool) -> Void)?
+        let handler: () -> Void
+    }
+    private var registrations: [UInt32: Registration] = [:]
     private var eventHandler: EventHandlerRef?
     private var suspendCount = 0
 
@@ -131,27 +137,25 @@ final class GlobalHotkeyCenter {
     }
 
     private func fire(id: UInt32) {
-        handlers[id]?()
+        guard suspendCount == 0, refs[id] != nil else { return }
+        registrations[id]?.handler()
     }
 
     @discardableResult
-    func register(id: UInt32, spec: HotkeySpec, handler: @escaping () -> Void) -> Bool {
+    func register(id: UInt32, spec: HotkeySpec, onRestore: ((Bool) -> Void)? = nil,
+                  handler: @escaping () -> Void) -> Bool {
         unregister(id: id)
-        specs[id] = spec
-        handlers[id] = handler
-        if suspendCount > 0 {
-            return true
-        }
-        return installRef(id: id, spec: spec)
+        // Never queue two shortcuts for the same combination while recording.
+        guard !registrations.values.contains(where: { $0.spec == spec }),
+              suspendCount > 0 || installRef(id: id, spec: spec) else { return false }
+        registrations[id] = Registration(spec: spec, onRestore: onRestore, handler: handler)
+        return true
     }
 
     @discardableResult
     private func installRef(id: UInt32, spec: HotkeySpec) -> Bool {
         installHandlerIfNeeded()
         guard eventHandler != nil else { return false }
-        if specs.contains(where: { $0.key != id && $0.value == spec }) {
-            return false
-        }
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
         let status = RegisterEventHotKey(
@@ -177,11 +181,19 @@ final class GlobalHotkeyCenter {
     }
 
     func resumeAll() {
+        resumeAll(install: installRef)
+    }
+
+    private func resumeAll(install: (UInt32, HotkeySpec) -> Bool) {
         guard suspendCount > 0 else { return }
         suspendCount -= 1
         guard suspendCount == 0 else { return }
-        for (id, spec) in specs.sorted(by: { $0.key < $1.key }) where refs[id] == nil {
-            installRef(id: id, spec: spec)
+        for id in registrations.keys.sorted() where refs[id] == nil {
+            guard let registration = registrations[id] else { continue }
+            // Another app can claim the key during recording. Keep the desired binding
+            // for the next retry but report whether Carbon actually granted it now.
+            let restored = install(id, registration.spec)
+            registration.onRestore?(restored)
         }
     }
 
@@ -189,8 +201,7 @@ final class GlobalHotkeyCenter {
         if let ref = refs.removeValue(forKey: id) {
             UnregisterEventHotKey(ref)
         }
-        specs.removeValue(forKey: id)
-        handlers.removeValue(forKey: id)
+        registrations.removeValue(forKey: id)
     }
 
     func unregisterAll() {
@@ -198,13 +209,42 @@ final class GlobalHotkeyCenter {
             UnregisterEventHotKey(ref)
         }
         refs.removeAll()
-        specs.removeAll()
-        handlers.removeAll()
+        registrations.removeAll()
         suspendCount = 0
         if let eventHandler {
             RemoveEventHandler(eventHandler)
             self.eventHandler = nil
         }
+    }
+
+    static func selfTest() -> Bool {
+        // Simulate Carbon failures without installing a global shortcut or event handler.
+        let center = GlobalHotkeyCenter()
+        center.suspendAll()
+        center.suspendAll()
+        var fired = false
+        var restored: [Bool] = []
+        guard center.register(id: 1, spec: .defaultScreenshot, onRestore: { restored.append($0) },
+                              handler: { fired = true }),
+              !center.register(id: 2, spec: .defaultScreenshot, handler: {}),
+              center.registrations.count == 1, center.registrations[2] == nil else { return false }
+        center.resumeAll { _, _ in true }
+        center.fire(id: 1)
+        guard !fired, restored.isEmpty,
+              center.register(id: 2, spec: .defaultClipboard, handler: {}) else { return false }
+        center.resumeAll { id, _ in id != 1 }
+        center.fire(id: 1)
+        guard !fired, restored == [false] else { return false }
+        center.suspendAll()
+        center.resumeAll { _, _ in true }
+        guard restored == [false, true] else { return false }
+        center.suspendAll()
+        center.unregister(id: 1)
+        guard center.register(id: 2, spec: .defaultScreenshot, handler: {}) else { return false }
+        center.resumeAll { _, _ in false }
+        return restored == [false, true] &&
+            center.refs.isEmpty && center.eventHandler == nil &&
+            HotkeySpec.keyName(for: UInt32(kVK_F13)) == "F13"
     }
 }
 
@@ -229,6 +269,9 @@ struct HotkeyRecorderButton: View {
             }
             .buttonStyle(.bordered)
             .tint(recording ? .accentColor : nil)
+            .accessibilityLabel(recording ? "取消录入快捷键" : "录入快捷键")
+            .accessibilityValue(recording ? "等待按键" : spec.displayString)
+            .help(recording ? "按下带修饰键的快捷键，按 Esc 取消" : "点击更改快捷键")
             if spec != defaultSpec {
                 Button {
                     stopRecording()
@@ -272,6 +315,7 @@ struct HotkeyRecorderButton: View {
             spec = newSpec
             return nil
         }
+        if monitor == nil { stopRecording() }
     }
 
     private func stopRecording() {

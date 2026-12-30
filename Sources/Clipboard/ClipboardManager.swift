@@ -10,7 +10,10 @@ final class ClipboardManager: ObservableObject {
     static let hotkeyDefaultsKey = "clipboard.hotkey"
     static let maxItemsKey = "clipboard.maxItems"
 
-    @Published private(set) var items: [ClipboardItem] = []
+    private(set) var itemsRevision: UInt64 = 0
+    @Published private(set) var items: [ClipboardItem] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
     @Published private(set) var hotkeyRegistered = true
     @Published var hotkey: HotkeySpec {
         didSet {
@@ -20,13 +23,17 @@ final class ClipboardManager: ObservableObject {
     }
     @Published var maxItems: Int {
         didSet {
+            guard oldValue != maxItems else { return }
             UserDefaults.standard.set(maxItems, forKey: Self.maxItemsKey)
             enforceLimit()
-            store.saveIndexAsync(items)
         }
     }
+    var isPinnedLimitReached: Bool {
+        // Pinned records always precede the rest, including on a restored index.
+        maxItems > 0 && items.count >= maxItems && items[maxItems - 1].isPinned
+    }
     var onPinImage: ((NSImage, URL?) -> Void)?
-    var onSendToShelf: (([URL]) -> Void)?
+    var onCollectToShelf: (([URL]) -> Void)?
     var onToggleNotchClipboard: (() -> Void)?
     var onShowNotchClipboard: (() -> Void)?
     var onHideNotchClipboard: (() -> Void)?
@@ -34,25 +41,27 @@ final class ClipboardManager: ObservableObject {
     let store: ClipboardStore
     private var enabled = false
     private var pollTimer: Timer?
-    private var lastChangeCount: Int
+    private var lastChangeCount = 0 // Snapshot the real count only when polling is enabled.
     private var generation: UInt64 = 0
     private var inFlightImageHashes = Set<String>()
     private var pasteWorkItem: DispatchWorkItem?
     private static let maxImageBytes = 50 * 1024 * 1024
     private static let maxTextChars = 2_000_000
 
-    init(store: ClipboardStore = ClipboardStore()) {
-        self.store = store
+    convenience init(store: ClipboardStore = ClipboardStore()) {
         let defaults = UserDefaults.standard
-        defaults.register(defaults: [
-            Self.maxItemsKey: 100
-        ])
-        self.hotkey = HotkeySpec.load(forKey: Self.hotkeyDefaultsKey, fallback: .defaultClipboard)
-        self.maxItems = max(10, defaults.integer(forKey: Self.maxItemsKey))
-        self.lastChangeCount = NSPasteboard.general.changeCount
-        let loaded = store.loadIndex()
-        self.items = loaded
-        store.pruneOrphanedAssets(keeping: loaded)
+        defaults.register(defaults: [Self.maxItemsKey: 100])
+        self.init(store: store,
+                  hotkey: HotkeySpec.load(forKey: Self.hotkeyDefaultsKey, fallback: .defaultClipboard),
+                  maxItems: max(10, defaults.integer(forKey: Self.maxItemsKey)))
+    }
+
+    private init(store: ClipboardStore, hotkey: HotkeySpec, maxItems: Int) {
+        self.store = store
+        self.hotkey = hotkey
+        self.maxItems = maxItems
+        let loaded = store.loadIndex(pruneOrphans: true)
+        self.items = loaded.sorted(by: Self.precedes)
     }
 
     isolated deinit {
@@ -69,8 +78,7 @@ final class ClipboardManager: ObservableObject {
             startPolling()
             registerHotkey()
         } else {
-            generation &+= 1
-            inFlightImageHashes.removeAll()
+            invalidateImageCaptures()
             pasteWorkItem?.cancel()
             pasteWorkItem = nil
             stopPolling()
@@ -82,8 +90,7 @@ final class ClipboardManager: ObservableObject {
 
     func stop() {
         enabled = false
-        generation &+= 1
-        inFlightImageHashes.removeAll()
+        invalidateImageCaptures()
         pasteWorkItem?.cancel()
         pasteWorkItem = nil
         stopPolling()
@@ -94,7 +101,9 @@ final class ClipboardManager: ObservableObject {
     }
 
     private func registerHotkey() {
-        hotkeyRegistered = GlobalHotkeyCenter.shared.register(id: Self.hotkeyID, spec: hotkey) { [weak self] in
+        hotkeyRegistered = GlobalHotkeyCenter.shared.register(id: Self.hotkeyID, spec: hotkey, onRestore: { [weak self] restored in
+            if let self, self.hotkeyRegistered != restored { self.hotkeyRegistered = restored }
+        }) { [weak self] in
             self?.togglePopup()
         }
     }
@@ -116,6 +125,11 @@ final class ClipboardManager: ObservableObject {
         pollTimer = nil
     }
 
+    private func invalidateImageCaptures() {
+        generation &+= 1
+        inFlightImageHashes.removeAll()
+    }
+
     private func checkPasteboard() {
         let pb = NSPasteboard.general
         let current = pb.changeCount
@@ -132,6 +146,7 @@ final class ClipboardManager: ObservableObject {
            !urls.isEmpty {
             let paths = urls.filter(\.isFileURL).map(\.path)
             if !paths.isEmpty {
+                guard pb.changeCount == current else { return }
                 insertOrPromoteFile(paths: paths, appName: appName, bundleID: bundleID)
                 return
             }
@@ -153,7 +168,7 @@ final class ClipboardManager: ObservableObject {
                 rawData = nil
                 isPNG = false
             }
-            if let rawData, rawData.count <= Self.maxImageBytes {
+            if let rawData, rawData.count <= Self.maxImageBytes, pb.changeCount == current {
                 let storeRef = self.store
                 let capturedAt = Date()
                 let expectedGen = self.generation
@@ -163,17 +178,13 @@ final class ClipboardManager: ObservableObject {
                     }.value
                     guard let self, self.enabled, self.generation == expectedGen else { return }
                     if let idx = self.items.firstIndex(where: { $0.kind == .image && $0.contentHash == hash }) {
-                        var existing = self.items.remove(at: idx)
-                        existing.timestamp = capturedAt
-                        existing.sourceAppName = appName ?? existing.sourceAppName
-                        existing.sourceBundleID = bundleID ?? existing.sourceBundleID
-                        self.items.insert(existing, at: 0)
-                        self.sortAndPersist()
+                        self.promote(idx, at: capturedAt, appName: appName, bundleID: bundleID)
                         return
                     }
-                    guard !self.inFlightImageHashes.contains(hash) else { return }
-                    self.inFlightImageHashes.insert(hash)
-                    defer { self.inFlightImageHashes.remove(hash) }
+                    guard !self.isPinnedLimitReached, self.inFlightImageHashes.insert(hash).inserted else { return }
+                    defer {
+                        if self.generation == expectedGen { self.inFlightImageHashes.remove(hash) }
+                    }
                     let id = UUID()
                     let savedResult = await Task.detached(priority: .userInitiated) {
                         storeRef.saveImageData(rawData, isPNG: isPNG, id: id)
@@ -205,21 +216,23 @@ final class ClipboardManager: ObservableObject {
         }
 
         // 3. Text
-        if let text = plainText, !text.isEmpty, text.count <= Self.maxTextChars {
+        if let text = plainText, !text.isEmpty, pb.changeCount == current, Self.fitsTextLimit(text) {
             insertOrPromoteText(text: text, appName: appName, bundleID: bundleID)
         }
     }
 
+    private static func fitsTextLimit(_ text: String) -> Bool {
+        // A character uses at least one byte. Only walk graphemes if the byte count is inconclusive.
+        text.utf8.count <= maxTextChars ||
+            text.index(text.startIndex, offsetBy: maxTextChars + 1, limitedBy: text.endIndex) == nil
+    }
+
     private func insertOrPromoteText(text: String, appName: String?, bundleID: String?) {
         if let idx = items.firstIndex(where: { $0.kind == .text && $0.text == text }) {
-            var existing = items.remove(at: idx)
-            existing.timestamp = Date()
-            existing.sourceAppName = appName ?? existing.sourceAppName
-            existing.sourceBundleID = bundleID ?? existing.sourceBundleID
-            items.insert(existing, at: 0)
-            sortAndPersist()
+            promote(idx, at: Date(), appName: appName, bundleID: bundleID)
             return
         }
+        guard !isPinnedLimitReached else { return }
         let item = ClipboardItem(
             id: UUID(),
             kind: .text,
@@ -239,14 +252,10 @@ final class ClipboardManager: ObservableObject {
 
     private func insertOrPromoteFile(paths: [String], appName: String?, bundleID: String?) {
         if let idx = items.firstIndex(where: { $0.kind == .file && $0.filePaths == paths }) {
-            var existing = items.remove(at: idx)
-            existing.timestamp = Date()
-            existing.sourceAppName = appName ?? existing.sourceAppName
-            existing.sourceBundleID = bundleID ?? existing.sourceBundleID
-            items.insert(existing, at: 0)
-            sortAndPersist()
+            promote(idx, at: Date(), appName: appName, bundleID: bundleID)
             return
         }
+        guard !isPinnedLimitReached else { return }
         let item = ClipboardItem(
             id: UUID(),
             kind: .file,
@@ -264,61 +273,78 @@ final class ClipboardManager: ObservableObject {
         insertItem(item)
     }
 
-    private func insertItem(_ item: ClipboardItem) {
-        items.insert(item, at: 0)
-        enforceLimit()
-        sortAndPersist()
+    nonisolated private static func precedes(_ lhs: ClipboardItem, _ rhs: ClipboardItem) -> Bool {
+        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+        return lhs.timestamp > rhs.timestamp
+    }
+
+    private func promote(_ index: Int, at date: Date, appName: String?, bundleID: String?) {
+        var item = items[index]
+        guard item.timestamp <= date else { return } // A slower image hash can finish out of order.
+        item.timestamp = date
+        item.sourceAppName = appName ?? item.sourceAppName
+        item.sourceBundleID = bundleID ?? item.sourceBundleID
+        insertItem(item, replacing: index)
+    }
+
+    private func insertItem(_ item: ClipboardItem, replacing index: Int? = nil) {
+        // Keep the published list consistent throughout a copy, re-pin or async image completion.
+        var next = items
+        if let index { next.remove(at: index) }
+        let position = next.firstIndex { !Self.precedes($0, item) } ?? next.endIndex
+        next.insert(item, at: position)
+        if index == nil {
+            trimAndPublish(next)
+        } else {
+            // Unpinning a legacy over-limit record should not itself delete the record.
+            items = next
+            store.saveIndexAsync(next)
+        }
     }
 
     private func enforceLimit() {
-        let pinned = items.filter(\.isPinned)
-        var unpinned = items.filter { !$0.isPinned }.sorted { $0.timestamp > $1.timestamp }
-        let allowedUnpinned = max(1, maxItems - pinned.count)
-        if unpinned.count > allowedUnpinned {
-            let dropped = unpinned.suffix(from: allowedUnpinned)
-            for item in dropped {
-                store.deleteAssets(for: item)
-            }
-            unpinned = Array(unpinned.prefix(allowedUnpinned))
-        }
-        items = pinned + unpinned
+        guard items.count > maxItems else { return }
+        trimAndPublish(items)
     }
 
-    private func sortAndPersist() {
-        items.sort { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-            return lhs.timestamp > rhs.timestamp
+    private func trimAndPublish(_ sorted: [ClipboardItem]) {
+        var next = sorted
+        var dropped: [ClipboardItem] = []
+        if sorted.count > maxItems {
+            let firstUnpinned = sorted.firstIndex { !$0.isPinned } ?? sorted.endIndex
+            let limit = max(firstUnpinned, maxItems)
+            dropped = Array(sorted[limit...])
+            next.removeSubrange(limit...)
         }
-        store.saveIndexAsync(items)
+        items = next
+        store.saveIndexAsync(next, discarding: dropped)
     }
 
     func togglePin(_ id: UUID) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].isPinned.toggle()
-        sortAndPersist()
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var item = items[index]
+        item.isPinned.toggle()
+        insertItem(item, replacing: index)
     }
 
     func deleteItem(_ id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         let removed = items.remove(at: idx)
-        store.deleteAssets(for: removed)
-        store.saveIndexAsync(items)
+        store.saveIndexAsync(items, discarding: [removed])
     }
 
     func clearUnpinned() {
-        let toDelete = items.filter { !$0.isPinned }
-        for item in toDelete { store.deleteAssets(for: item) }
-        items.removeAll { !$0.isPinned }
-        store.saveIndexAsync(items)
+        invalidateImageCaptures()
+        guard let first = items.firstIndex(where: { !$0.isPinned }) else { return }
+        let discarded = Array(items[first...])
+        items.removeSubrange(first...)
+        store.saveIndexAsync(items, discarding: discarded)
     }
 
     func clearAll() {
-        generation &+= 1
-        inFlightImageHashes.removeAll()
-        for item in items { store.deleteAssets(for: item) }
+        invalidateImageCaptures()
         items.removeAll()
-        store.saveIndexAsync(items)
-        store.pruneOrphanedAssets(keeping: [])
+        store.saveIndexAsync(items, clearAll: true)
     }
 
     func togglePopup() {
@@ -333,7 +359,23 @@ final class ClipboardManager: ObservableObject {
         onHideNotchClipboard?()
     }
 
+    func cachedPreview(for id: UUID) -> CGImage? {
+        store.cachedPreview(for: id)
+    }
+
+    func preview(for item: ClipboardItem) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        if let image = cachedPreview(for: item.id) { return image }
+        // A delete, history trim or clear may have happened while decoding.
+        guard let image = await store.loadPreview(for: item), !Task.isCancelled,
+              items.contains(where: { $0.id == item.id }) else { return nil }
+        store.cachePreview(image, for: item.id)
+        return image
+    }
+
     func pasteItem(_ item: ClipboardItem, plainTextOnly: Bool = false) {
+        pasteWorkItem?.cancel()
+        pasteWorkItem = nil
         let pb = NSPasteboard.general
         var wrote = false
 
@@ -341,35 +383,30 @@ final class ClipboardManager: ObservableObject {
         case .text:
             if let text = item.text {
                 pb.clearContents()
-                pb.setString(text, forType: .string)
-                wrote = true
+                wrote = pb.setString(text, forType: .string)
             }
         case .image:
             if plainTextOnly, let url = store.imageURL(for: item) {
                 pb.clearContents()
-                pb.setString(url.path, forType: .string)
-                wrote = true
+                wrote = pb.setString(url.path, forType: .string)
             } else if let url = store.imageURL(for: item), let pngData = try? Data(contentsOf: url) {
                 let pbItem = NSPasteboardItem()
-                pbItem.setData(pngData, forType: .png)
+                guard pbItem.setData(pngData, forType: .png) else { return }
                 pb.clearContents()
-                pb.writeObjects([pbItem])
-                wrote = true
+                wrote = pb.writeObjects([pbItem])
             }
         case .file:
             if plainTextOnly {
                 let paths = (item.filePaths ?? []).joined(separator: "\n")
                 if !paths.isEmpty {
                     pb.clearContents()
-                    pb.setString(paths, forType: .string)
-                    wrote = true
+                    wrote = pb.setString(paths, forType: .string)
                 }
             } else {
                 let urls = item.fileURLs
                 if !urls.isEmpty {
                     pb.clearContents()
-                    pb.writeObjects(urls as [NSURL])
-                    wrote = true
+                    wrote = pb.writeObjects(urls as [NSURL])
                 }
             }
         }
@@ -378,21 +415,24 @@ final class ClipboardManager: ObservableObject {
         lastChangeCount = pb.changeCount
         hidePopup()
 
-        guard CGPreflightPostEventAccess() else { return }
-        pasteWorkItem?.cancel()
-        schedulePaste(attempts: 8)
+        guard CGPreflightPostEventAccess(),
+              let target = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        schedulePaste(attempts: 8, expectedChangeCount: lastChangeCount, target: target)
     }
 
-    private func schedulePaste(attempts: Int) {
+    private func schedulePaste(attempts: Int, expectedChangeCount: Int, target: pid_t) {
         let delay: TimeInterval = attempts == 8 ? 0.06 : 0.04
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pasteWorkItem = nil
+            guard NSPasteboard.general.changeCount == expectedChangeCount,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { return }
             let flags = CGEventSource.flagsState(.hidSystemState)
             let blockingMods: CGEventFlags = [.maskShift, .maskAlternate, .maskControl]
-            if !flags.intersection(blockingMods).isEmpty {
+            // The nonactivating shelf can still own keyboard focus during its closing animation.
+            if NSApp.keyWindow?.contentView is ShelfCanvas || !flags.intersection(blockingMods).isEmpty {
                 if attempts > 0 {
-                    self.schedulePaste(attempts: attempts - 1)
+                    self.schedulePaste(attempts: attempts - 1, expectedChangeCount: expectedChangeCount, target: target)
                 }
                 return
             }
@@ -410,28 +450,28 @@ final class ClipboardManager: ObservableObject {
         onPinImage?(image, url)
     }
 
-    func sendClipboardItemToShelf(_ item: ClipboardItem) {
+    func collectClipboardItem(_ item: ClipboardItem) {
         switch item.kind {
         case .image:
             if let url = store.imageURL(for: item) {
                 let out = FileProcessorCache.uniqueURL(baseName: "剪贴板图片_\(Int(Date().timeIntervalSince1970))", ext: "png")
                 if (try? FileManager.default.copyItem(at: url, to: out)) != nil {
                     hidePopup()
-                    onSendToShelf?([out])
+                    onCollectToShelf?([out])
                 }
             }
         case .file:
             let existing = item.fileURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
             if !existing.isEmpty {
                 hidePopup()
-                onSendToShelf?(existing)
+                onCollectToShelf?(existing)
             }
         case .text:
             if let text = item.text {
                 let out = FileProcessorCache.uniqueURL(baseName: "剪贴板文本_\(Int(Date().timeIntervalSince1970))", ext: "txt")
                 if (try? text.write(to: out, atomically: true, encoding: .utf8)) != nil {
                     hidePopup()
-                    onSendToShelf?([out])
+                    onCollectToShelf?([out])
                 }
             }
         }
@@ -474,7 +514,7 @@ final class ClipboardManager: ObservableObject {
             return false
         }
 
-        // Test sha256Hex + saveImageData + cachedThumbnail
+        // Exercise the JPEG-to-bitmap path used by scrolling rows.
         let img = NSImage(size: NSSize(width: 64, height: 32), flipped: false) { rect in
             NSColor.systemTeal.setFill()
             rect.fill()
@@ -502,13 +542,57 @@ final class ClipboardManager: ObservableObject {
             filePaths: nil, sourceAppName: "Test", sourceBundleID: "local.test",
             timestamp: Date(), isPinned: false
         )
-        guard store.cachedThumbnail(for: imgItem) != nil else { return false }
+        guard let thumb = saved.thumbFile,
+              let preview = ClipboardPreviewLoader.decode(store.thumbnailsDirectory.appendingPathComponent(thumb)),
+              preview.width == 64, preview.height == 32, preview.bitsPerPixel == 32 else { return false }
+        store.cachePreview(preview, for: imgID)
+        guard store.cachedPreview(for: imgID) === preview else { return false }
         guard ClipboardPrivacyFilter.shouldIgnore(typeNames: ["com.agilebits.onepassword"]),
               ClipboardPrivacyFilter.shouldIgnore(typeNames: ["org.nspasteboard.ConcealedType"]),
               imgItem.matches(query: "64x32"),
               sample.matches(query: "hello") else {
             return false
         }
-        return true
+
+        // Exercise the real history mutations without touching system preferences or the pasteboard.
+        store.saveIndex([imgItem, sample])
+        let manager = ClipboardManager(store: store, hotkey: .defaultClipboard, maxItems: 2)
+        defer { store.flush() }
+        guard manager.items.map(\.id) == [sample.id, imgItem.id] else { return false }
+        let revision = manager.itemsRevision
+        manager.insertOrPromoteFile(paths: ["/tmp/样本.TXT"], appName: nil, bundleID: nil)
+        guard manager.itemsRevision == revision + 1, manager.items.count == 2,
+              let file = manager.items.last, file.matches(query: "样本.txt") else { return false }
+        manager.togglePin(file.id)
+        manager.insertOrPromoteText(text: "full", appName: nil, bundleID: nil)
+        store.flush()
+        guard manager.isPinnedLimitReached, manager.items.count == 2,
+              store.imageURL(for: imgItem) == nil, store.cachedPreview(for: imgID) == nil,
+              store.loadIndex().map(\.id) == manager.items.map(\.id) else { return false }
+
+        manager.togglePin(file.id)
+        manager.insertOrPromoteText(text: "new", appName: nil, bundleID: nil)
+        let previous = manager.items.last?.id
+        manager.insertOrPromoteText(text: "new", appName: "Test", bundleID: nil)
+        guard manager.items.last?.id == previous, manager.items.last?.sourceAppName == "Test" else { return false }
+        let beforeClear = manager.generation
+        manager.clearUnpinned()
+        store.flush()
+        guard manager.generation != beforeClear, store.loadIndex().map(\.id) == [sample.id] else { return false }
+
+        // A failed decode must not turn a recoverable history into a permanent image deletion.
+        let fixture = store.imagesDirectory.appendingPathComponent(saved.imageFile)
+        do {
+            try pngData.write(to: fixture)
+            try Data("[".utf8).write(to: store.indexURL)
+        } catch { return false }
+        guard store.loadIndex(pruneOrphans: true).isEmpty else { return false }
+        store.saveIndex([sample])
+        _ = store.loadIndex(pruneOrphans: true)
+        store.flush()
+        guard store.imageURL(for: imgItem) != nil else { return false }
+        manager.clearAll()
+        store.flush()
+        return store.imageURL(for: imgItem) == nil && store.loadIndex().isEmpty
     }
 }

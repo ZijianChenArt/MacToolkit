@@ -12,15 +12,18 @@ enum AIQuotaProviders {
         return URLSession(configuration: cfg)
     }()
 
+    // JSON booleans also bridge to NSNumber. Treat them as missing data.
+    private static func number(_ value: Any?) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              n.doubleValue.isFinite else { return nil }
+        return n.doubleValue
+    }
+
     static func parseDate(_ value: Any?) -> Date? {
-        if let num = value as? Double {
-            guard num > 0 && num.isFinite else { return nil }
-            return num > 10_000_000_000 ? Date(timeIntervalSince1970: num / 1000.0) : Date(timeIntervalSince1970: num)
-        }
-        if let num = value as? Int {
-            guard num > 0 else { return nil }
-            let d = Double(num)
-            return d > 10_000_000_000 ? Date(timeIntervalSince1970: d / 1000.0) : Date(timeIntervalSince1970: d)
+        if let num = number(value) {
+            let seconds = num > 10_000_000_000 ? num / 1000.0 : num
+            guard seconds > 0, seconds < Date.distantFuture.timeIntervalSince1970 else { return nil }
+            return Date(timeIntervalSince1970: seconds)
         }
         guard let str = value as? String, !str.isEmpty else { return nil }
         if let d = try? Date(str, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return d }
@@ -29,22 +32,42 @@ enum AIQuotaProviders {
 
     // MARK: - Keychain storage for optional local session keys
 
-    static func loadStoredCredential(for provider: AIProviderID) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.chen.mactoolkit.aiquota",
-            kSecAttrAccount as String: provider.rawValue,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
-              let str = String(data: data, encoding: .utf8),
-              !str.isEmpty else {
-            return nil
+    // Read and write each provider's endpoint and credential as a pair. Keep
+    // synchronous Keychain calls off the UI and Swift's cooperative task pool.
+    private static let configQueues = Dictionary(uniqueKeysWithValues: AIProviderID.allCases.map {
+        ($0, DispatchQueue(label: "local.chen.mactoolkit.aiquota.config.\($0.rawValue)", qos: .userInitiated))
+    })
+
+    private static func withConfiguration<T>(for provider: AIProviderID, _ block: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            configQueues[provider]!.async { continuation.resume(returning: block()) }
         }
-        return str
+    }
+
+    private static func readConfiguration(for provider: AIProviderID) async -> (endpoint: URL?, credential: String?)? {
+        await withConfiguration(for: provider) {
+            let endpoint = usageEndpoint(for: provider)
+            if provider == .gemini && endpoint == nil { return (nil, nil) }
+            var query = credentialQuery(for: provider)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound { return (endpoint, nil) }
+            guard status == errSecSuccess, let data = result as? Data,
+                  let str = String(data: data, encoding: .utf8), !str.isEmpty else {
+                // Never substitute a local login at a custom endpoint on access failure.
+                return endpoint == nil ? (nil, nil) : nil
+            }
+            return (endpoint, str)
+        }
+    }
+
+    private static func credentialUnavailable(_ provider: AIProviderID) -> AIQuotaSnapshot {
+        AIQuotaSnapshot(
+            provider: provider, state: .needsAuth(detail: "无法读取钥匙串，请检查访问权限后重试"),
+            planName: nil, primaryWindow: nil, secondaryWindow: nil, updatedAt: Date(), statusDetail: nil
+        )
     }
 
     static func sanitizeCredential(_ raw: String) -> String {
@@ -83,37 +106,33 @@ enum AIQuotaProviders {
         )
     }
 
-    static func saveStoredCredential(_ value: String, for provider: AIProviderID) {
-        deleteStoredCredential(for: provider)
-        let cleaned = sanitizeCredential(value)
-        guard let data = cleaned.data(using: .utf8), !data.isEmpty else { return }
-        let attrs: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.chen.mactoolkit.aiquota",
-            kSecAttrAccount as String: provider.rawValue,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
-        ]
-        SecItemAdd(attrs as CFDictionary, nil)
-    }
-
-    static func deleteStoredCredential(for provider: AIProviderID) {
-        let query: [String: Any] = [
+    private static func credentialQuery(for provider: AIProviderID) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "local.chen.mactoolkit.aiquota",
             kSecAttrAccount as String: provider.rawValue
         ]
-        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveStoredCredential(_ value: String, for provider: AIProviderID) -> Bool {
+        let data = Data(sanitizeCredential(value).utf8)
+        guard !data.isEmpty else { return false }
+        var query = credentialQuery(for: provider)
+        let changes = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func deleteStoredCredential(for provider: AIProviderID) -> Bool {
+        let status = SecItemDelete(credentialQuery(for: provider) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     static func hasStoredCredential(for provider: AIProviderID) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.chen.mactoolkit.aiquota",
-            kSecAttrAccount as String: provider.rawValue,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        SecItemCopyMatching(credentialQuery(for: provider) as CFDictionary, nil) == errSecSuccess
     }
 
     // MARK: - Optional custom endpoint (configured by user in Settings if desired)
@@ -129,7 +148,33 @@ enum AIQuotaProviders {
         return scheme == "http" && (host == "127.0.0.1" || host == "localhost")
     }
 
-    static func usageEndpoint(for provider: AIProviderID) -> URL? {
+    static func updateConfiguration(for provider: AIProviderID, endpoint: String, credential: String, clear: Bool) async -> String? {
+        guard provider != .antigravity else { return nil }
+        return await withConfiguration(for: provider) {
+            let key = "aiQuota.endpoint.\(provider.rawValue)"
+            if clear {
+                guard deleteStoredCredential(for: provider) else { return "无法清除钥匙串凭证，配置未更改。" }
+                UserDefaults.standard.removeObject(forKey: key)
+                return nil
+            }
+            let address = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard address.isEmpty || isValidEndpoint(address) else { return "请检查接口地址。" }
+            if !credential.isEmpty {
+                guard !sanitizeCredential(credential).isEmpty else { return "请输入有效凭证，或将输入框留空。" }
+                guard saveStoredCredential(credential, for: provider) else { return "无法保存到钥匙串，请检查访问权限后重试。" }
+            } else if provider == .gemini, !address.isEmpty, !hasStoredCredential(for: provider) {
+                return "使用 Gemini 自定义接口时，请填写该接口的凭证。"
+            }
+            if address.isEmpty {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                UserDefaults.standard.set(address, forKey: key)
+            }
+            return nil
+        }
+    }
+
+    private static func usageEndpoint(for provider: AIProviderID) -> URL? {
         let key = "aiQuota.endpoint.\(provider.rawValue)"
         guard let raw = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
               isValidEndpoint(raw),
@@ -145,8 +190,10 @@ enum AIQuotaProviders {
         let defaultURL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
         let authURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/auth.json")
 
-        if let stored = loadStoredCredential(for: .codex), !stored.isEmpty {
-            let url = usageEndpoint(for: .codex) ?? defaultURL
+        guard let config = await readConfiguration(for: .codex) else { return credentialUnavailable(.codex) }
+        guard !Task.isCancelled else { return .notDetected(.codex) }
+        let url = config.endpoint ?? defaultURL
+        if let stored = config.credential {
             let isCookie = looksLikeCookie(stored)
             return await fetchJSONUsage(
                 for: .codex,
@@ -184,7 +231,6 @@ enum AIQuotaProviders {
             )
         }
 
-        let url = usageEndpoint(for: .codex) ?? defaultURL
         return await fetchJSONUsage(
             for: .codex,
             url: url,
@@ -198,28 +244,18 @@ enum AIQuotaProviders {
     // MARK: - Claude
 
     static func fetchClaude() async -> AIQuotaSnapshot {
-        let credURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/.credentials.json")
-        var oauthToken: String?
-        if let data = try? Data(contentsOf: credURL),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let oauth = json["claudeAiOauth"] as? [String: Any],
-           let token = oauth["accessToken"] as? String, !token.isEmpty {
-            oauthToken = token
+        guard let (customURL, storedCredential) = await readConfiguration(for: .claude) else {
+            return credentialUnavailable(.claude)
         }
-
-        let storedCredential = loadStoredCredential(for: .claude)
-
-        if let url = usageEndpoint(for: .claude), (oauthToken != nil || storedCredential != nil) {
-            if let storedCredential, !storedCredential.isEmpty {
-                let isCookie = looksLikeCookie(storedCredential)
-                return await fetchJSONUsage(
-                    for: .claude,
-                    url: url,
-                    bearer: isCookie ? oauthToken : storedCredential,
-                    cookie: isCookie ? storedCredential : nil
-                )
-            }
-            return await fetchJSONUsage(for: .claude, url: url, bearer: oauthToken, cookie: nil)
+        guard !Task.isCancelled else { return .notDetected(.claude) }
+        if let url = customURL, let storedCredential {
+            let isCookie = looksLikeCookie(storedCredential)
+            return await fetchJSONUsage(
+                for: .claude,
+                url: url,
+                bearer: isCookie ? nil : storedCredential,
+                cookie: isCookie ? storedCredential : nil
+            )
         }
 
         if let storedCredential, !storedCredential.isEmpty, !looksLikeCookie(storedCredential) {
@@ -231,6 +267,19 @@ enum AIQuotaProviders {
                 cookie: nil,
                 extraHeader: ("anthropic-beta", "oauth-2025-04-20")
             )
+        }
+
+        let credURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/.credentials.json")
+        var oauthToken: String?
+        if let data = try? Data(contentsOf: credURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let oauth = json["claudeAiOauth"] as? [String: Any],
+           let token = oauth["accessToken"] as? String, !token.isEmpty {
+            oauthToken = token
+        }
+
+        if let url = customURL, let oauthToken {
+            return await fetchJSONUsage(for: .claude, url: url, bearer: oauthToken, cookie: nil)
         }
 
         if let oauthToken, !oauthToken.isEmpty {
@@ -282,161 +331,121 @@ enum AIQuotaProviders {
         }
     }
 
+    /// All process state and pipe reads run on one queue. A descendant can keep
+    /// stdout open after the command exits, so never wait for EOF at termination.
     private final class CommandBox: @unchecked Sendable {
-        let lock = NSLock()
-        var proc: Process?
-        var cancelled = false
-        var finished = false
-        var stdout = Data()
-        var stdoutHandle: FileHandle?
-        var timeoutItem: DispatchWorkItem?
-        var killItem: DispatchWorkItem?
-        var continuation: CheckedContinuation<(status: Int32, stdout: Data)?, Never>?
-        static let maxBytes = 1_048_576
+        typealias Output = (status: Int32, stdout: Data)
+        let queue = DispatchQueue(label: "local.chen.mactoolkit.aiquota.cmd", qos: .utility)
+        private let process = Process()
+        private var source: DispatchSourceRead?
+        private var timeoutItem: DispatchWorkItem?
+        private var continuation: CheckedContinuation<Output?, Never>?
+        private var cancelled = false
+        private var stdout = Data()
+        private static let maxBytes = 1_048_576
 
-        func terminateProcess() {
-            lock.lock()
-            cancelled = true
-            let p = proc
-            lock.unlock()
-            guard let p, p.isRunning else { return }
-            let pid = p.processIdentifier
-            if pid > 0 { kill(-pid, SIGTERM) }
-            p.terminate()
-            let ki = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                let stillRunning = (self.proc?.isRunning == true) && !self.finished
-                self.lock.unlock()
-                if stillRunning, pid > 0 {
-                    kill(-pid, SIGKILL)
-                    kill(pid, SIGKILL)
+        func start(_ path: String, args: [String], timeout: TimeInterval, continuation: CheckedContinuation<Output?, Never>) {
+            guard !cancelled else { continuation.resume(returning: nil); return }
+            self.continuation = continuation
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            process.standardInput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            var env = ProcessInfo.processInfo.environment
+            let home = NSHomeDirectory()
+            let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(home)/.npm-global/bin"
+            env["PATH"] = env["PATH"].map { "\(extraPath):\($0)" } ?? extraPath
+            process.environment = env
+
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            let reader = pipe.fileHandleForReading
+            let fd = reader.fileDescriptor
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+                finish(nil)
+                return
+            }
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            self.source = source
+            source.setEventHandler { [weak self] in self?.drain() }
+            source.setCancelHandler { try? reader.close() }
+            source.resume()
+
+            process.terminationHandler = { [weak self] proc in
+                self?.queue.async { [weak self] in
+                    guard let self, self.continuation != nil else { return }
+                    self.drain()
+                    self.finish((proc.terminationStatus, self.stdout))
                 }
             }
-            lock.lock()
-            killItem?.cancel()
-            killItem = ki
-            lock.unlock()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0, execute: ki)
+            do {
+                try process.run()
+            } catch {
+                finish(nil)
+                return
+            }
+            let deadline = DispatchWorkItem { [weak self] in self?.cancel() }
+            timeoutItem = deadline
+            queue.asyncAfter(deadline: .now() + timeout, execute: deadline)
         }
 
-        func finish(_ result: (status: Int32, stdout: Data)?) {
-            lock.lock()
-            guard !finished else { lock.unlock(); return }
-            finished = true
-            let handle = stdoutHandle
-            stdoutHandle = nil
-            let ti = timeoutItem
+        private func drain() {
+            guard let source else { return }
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            // Bound each turn so a continuous writer cannot starve cancellation.
+            for _ in 0..<64 {
+                let count = read(Int32(source.handle), &buffer, buffer.count)
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 && errno == EAGAIN { return }
+                guard count > 0 else {
+                    source.cancel()
+                    self.source = nil
+                    return
+                }
+                stdout.append(contentsOf: buffer.prefix(min(count, Self.maxBytes - stdout.count)))
+            }
+        }
+
+        func cancel() {
+            cancelled = true
+            guard continuation != nil else { return }
+            if process.isRunning {
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    kill(getpgid(pid) == pid ? -pid : pid, SIGTERM)
+                    queue.asyncAfter(deadline: .now() + 1) { [process] in
+                        guard process.isRunning else { return }
+                        kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+                    }
+                }
+            }
+            finish(nil)
+        }
+
+        private func finish(_ result: Output?) {
+            timeoutItem?.cancel()
             timeoutItem = nil
-            let ki = killItem
-            killItem = nil
-            let cont = continuation
+            source?.cancel()
+            source = nil
+            continuation?.resume(returning: result)
             continuation = nil
-            proc = nil
-            lock.unlock()
-            ti?.cancel()
-            ki?.cancel()
-            handle?.readabilityHandler = nil
-            try? handle?.close()
-            cont?.resume(returning: result)
         }
     }
 
-    private static let commandQueue = DispatchQueue(label: "local.chen.mactoolkit.aiquota.cmd", qos: .utility, attributes: .concurrent)
-
     private static func runLocalCommand(_ launchPath: String, args: [String], timeout: TimeInterval = 8.0) async -> (status: Int32, stdout: Data)? {
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: launchPath, isDirectory: &isDir),
-              !isDir.boolValue,
-              FileManager.default.isExecutableFile(atPath: launchPath) else {
-            return nil
-        }
-
+        guard !Task.isCancelled, FileManager.default.fileExists(atPath: launchPath, isDirectory: &isDir),
+              !isDir.boolValue, FileManager.default.isExecutableFile(atPath: launchPath) else { return nil }
         let box = CommandBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                box.lock.lock()
-                if box.cancelled {
-                    box.lock.unlock()
-                    cont.resume(returning: nil)
-                    return
-                }
-                box.continuation = cont
-                box.lock.unlock()
-
-                commandQueue.async {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: launchPath)
-                    proc.arguments = args
-                    let pipe = Pipe()
-                    proc.standardInput = FileHandle.nullDevice
-                    proc.standardOutput = pipe
-                    proc.standardError = FileHandle.nullDevice
-                    var env = ProcessInfo.processInfo.environment
-                    let home = NSHomeDirectory()
-                    let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(home)/.npm-global/bin"
-                    env["PATH"] = env["PATH"].map { "\(extraPath):\($0)" } ?? extraPath
-                    proc.environment = env
-
-                    let readHandle = pipe.fileHandleForReading
-                    box.lock.lock()
-                    box.stdoutHandle = readHandle
-                    box.proc = proc
-                    let alreadyCancelled = box.cancelled
-                    box.lock.unlock()
-
-                    if alreadyCancelled {
-                        try? pipe.fileHandleForWriting.close()
-                        box.finish(nil)
-                        return
-                    }
-
-                    readHandle.readabilityHandler = { h in
-                        let chunk = h.availableData
-                        guard !chunk.isEmpty else {
-                            h.readabilityHandler = nil
-                            return
-                        }
-                        box.lock.lock()
-                        if box.stdout.count < CommandBox.maxBytes {
-                            let remaining = CommandBox.maxBytes - box.stdout.count
-                            box.stdout.append(chunk.prefix(remaining))
-                        }
-                        box.lock.unlock()
-                    }
-
-                    proc.terminationHandler = { finishedProc in
-                        readHandle.readabilityHandler = nil
-                        let tail = (try? readHandle.readToEnd()) ?? Data()
-                        box.lock.lock()
-                        if !tail.isEmpty && box.stdout.count < CommandBox.maxBytes {
-                            let remaining = CommandBox.maxBytes - box.stdout.count
-                            box.stdout.append(tail.prefix(remaining))
-                        }
-                        let output = box.stdout
-                        box.lock.unlock()
-                        box.finish((finishedProc.terminationStatus, output))
-                    }
-
-                    let ti = DispatchWorkItem { box.terminateProcess() }
-                    box.lock.lock()
-                    box.timeoutItem = ti
-                    box.lock.unlock()
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: ti)
-
-                    do {
-                        try proc.run()
-                        try? pipe.fileHandleForWriting.close()
-                        let pid = proc.processIdentifier
-                        if pid > 0 { _ = setpgid(pid, pid) }
-                    } catch {
-                        try? pipe.fileHandleForWriting.close()
-                        box.finish(nil)
-                    }
+            await withCheckedContinuation { continuation in
+                box.queue.async {
+                    box.start(launchPath, args: args, timeout: timeout, continuation: continuation)
                 }
             }
         } onCancel: {
-            box.terminateProcess()
+            box.queue.async { box.cancel() }
         }
     }
 
@@ -515,7 +524,7 @@ enum AIQuotaProviders {
             var bestIs5h = false
             for b in buckets {
                 if (b["disabled"] as? Bool) == true { continue }
-                guard let frac = (b["remaining_fraction"] as? Double) ?? (b["remaining_fraction"] as? Int).map(Double.init) else { continue }
+                guard let frac = number(b["remaining_fraction"]) else { continue }
                 let clamped = max(0.0, min(1.0, frac))
                 let winType = (b["window"] as? String) ?? ""
                 let is5h = winType == "5h"
@@ -548,17 +557,17 @@ enum AIQuotaProviders {
             if name.localizedCaseInsensitiveContains("gemini") {
                 for b in buckets {
                     if (b["disabled"] as? Bool) == true { continue }
-                    guard let frac = (b["remaining_fraction"] as? Double) ?? (b["remaining_fraction"] as? Int).map(Double.init) else { continue }
+                    guard let frac = number(b["remaining_fraction"]) else { continue }
                     let clamped = max(0.0, min(1.0, frac))
                     let winType = (b["window"] as? String) ?? ""
                     let reset = parseDate(b["reset_time"])
                     if winType == "5h" {
-                        let win = AIQuotaWindow(label: "5 小时", remainingFraction: clamped, resetDate: reset)
+                        let win = AIQuotaWindow(label: "5 小时", remainingFraction: clamped, resetDate: reset, period: .fiveHour)
                         if gemini5h == nil || clamped < gemini5h!.remainingFraction {
                             gemini5h = win
                         }
                     } else if winType == "weekly" {
-                        let win = AIQuotaWindow(label: "本周", remainingFraction: clamped, resetDate: reset)
+                        let win = AIQuotaWindow(label: "本周", remainingFraction: clamped, resetDate: reset, period: .weekly)
                         if geminiWeekly == nil || clamped < geminiWeekly!.remainingFraction {
                             geminiWeekly = win
                         }
@@ -595,8 +604,15 @@ enum AIQuotaProviders {
     // MARK: - Gemini CLI (`~/.gemini/oauth_creds.json` -> `retrieveUserQuota`)
 
     static func fetchGemini() async -> AIQuotaSnapshot {
-        if let customURL = usageEndpoint(for: .gemini),
-           let stored = loadStoredCredential(for: .gemini), !stored.isEmpty {
+        guard let config = await readConfiguration(for: .gemini) else { return credentialUnavailable(.gemini) }
+        guard !Task.isCancelled else { return .notDetected(.gemini) }
+        if let customURL = config.endpoint {
+            guard let stored = config.credential else {
+                return AIQuotaSnapshot(
+                    provider: .gemini, state: .needsAuth(detail: "请在「配置…」中填写自定义接口凭证"),
+                    planName: nil, primaryWindow: nil, secondaryWindow: nil, updatedAt: Date(), statusDetail: nil
+                )
+            }
             let isCookie = looksLikeCookie(stored)
             return await fetchJSONUsage(
                 for: .gemini,
@@ -686,7 +702,7 @@ enum AIQuotaProviders {
         var anyMin: AIQuotaWindow?
 
         for b in buckets {
-            guard let frac = (b["remainingFraction"] as? Double) ?? (b["remainingFraction"] as? Int).map(Double.init) else {
+            guard let frac = number(b["remainingFraction"]) else {
                 continue
             }
             let clamped = max(0.0, min(1.0, frac))
@@ -757,7 +773,7 @@ enum AIQuotaProviders {
             guard code == 200 else {
                 return AIQuotaSnapshot(
                     provider: provider,
-                    state: .detectedOffline(detail: "\(provider.displayName) 已登录（接口返回 HTTP \(code)）"),
+                    state: .detectedOffline(detail: "\(provider.displayName) 接口返回 HTTP \(code)"),
                     planName: nil, primaryWindow: nil, secondaryWindow: nil,
                     updatedAt: Date(), statusDetail: nil
                 )
@@ -810,8 +826,21 @@ enum AIQuotaProviders {
     static func parseCodexUsage(_ obj: [String: Any]) -> AIQuotaSnapshot {
         let plan = (obj["plan_type"] as? String)?.capitalized
         let rateLimit = obj["rate_limit"] as? [String: Any]
-        let primary = parseUsedPercentWindow(rateLimit?["primary_window"] as? [String: Any], key: "used_percent", resetKey: "reset_at", label: "5 小时")
-        let secondary = parseUsedPercentWindow(rateLimit?["secondary_window"] as? [String: Any], key: "used_percent", resetKey: "reset_at", label: "本周")
+        // Weekly-only plans can put the seven-day window in the primary slot.
+        // Keep positional defaults only for older responses without a duration.
+        func window(_ key: String, fallback: AIQuotaWindow.Period) -> AIQuotaWindow? {
+            guard let data = rateLimit?[key] as? [String: Any] else { return nil }
+            let period: AIQuotaWindow.Period?
+            switch number(data["limit_window_seconds"]) {
+            case 18_000: period = .fiveHour
+            case 604_800: period = .weekly
+            case nil: period = fallback
+            default: period = nil
+            }
+            return parseUsedPercentWindow(data, key: "used_percent", resetKey: "reset_at", period: period)
+        }
+        let primary = window("primary_window", fallback: .fiveHour)
+        let secondary = window("secondary_window", fallback: .weekly)
         let hasData = primary != nil || secondary != nil
         return AIQuotaSnapshot(
             provider: .codex,
@@ -825,8 +854,8 @@ enum AIQuotaProviders {
     }
 
     static func parseClaudeUsage(_ obj: [String: Any]) -> AIQuotaSnapshot {
-        let fiveHour = parseUsedPercentWindow(obj["five_hour"] as? [String: Any], key: "utilization", resetKey: "resets_at", label: "5 小时")
-        let sevenDay = parseUsedPercentWindow(obj["seven_day"] as? [String: Any], key: "utilization", resetKey: "resets_at", label: "本周")
+        let fiveHour = parseUsedPercentWindow(obj["five_hour"] as? [String: Any], key: "utilization", resetKey: "resets_at", period: .fiveHour)
+        let sevenDay = parseUsedPercentWindow(obj["seven_day"] as? [String: Any], key: "utilization", resetKey: "resets_at", period: .weekly)
         let hasData = fiveHour != nil || sevenDay != nil
         return AIQuotaSnapshot(
             provider: .claude,
@@ -839,12 +868,13 @@ enum AIQuotaProviders {
         )
     }
 
-    private static func parseUsedPercentWindow(_ dict: [String: Any]?, key: String, resetKey: String, label: String) -> AIQuotaWindow? {
+    private static func parseUsedPercentWindow(_ dict: [String: Any]?, key: String, resetKey: String, period: AIQuotaWindow.Period?) -> AIQuotaWindow? {
         guard let dict,
-              let usedPct = (dict[key] as? Double) ?? (dict[key] as? Int).map(Double.init) else {
+              let usedPct = number(dict[key]) else {
             return nil
         }
-        let remaining = max(0.0, min(1.0, 1.0 - (usedPct / 100.0)))
-        return AIQuotaWindow(label: label, remainingFraction: remaining, resetDate: parseDate(dict[resetKey]))
+        let remaining = max(0.0, min(1.0, (100.0 - usedPct) / 100.0))
+        return AIQuotaWindow(label: period?.rawValue ?? "额度", remainingFraction: remaining,
+                             resetDate: parseDate(dict[resetKey]), period: period)
     }
 }

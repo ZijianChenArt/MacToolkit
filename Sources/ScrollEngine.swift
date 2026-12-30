@@ -14,12 +14,11 @@ final class ScrollEngine: ObservableObject {
     private var mouseNatural = false
     private var trackpadNatural = true
     private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private var worker: WheelWorker?
     private var applications: NSKeyValueObservation?
     private var mos: MosPreferences?
     private var logitechPIDs = Set<Int64>()
-    private var resolver = WheelResolver()
-    private var cachedSystemNatural: Bool = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
+    private var cachedSystemNatural = true
     private var swipeDirObserver: NSObjectProtocol?
 
     init() {
@@ -29,7 +28,7 @@ final class ScrollEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.cachedSystemNatural = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
+                self?.updateSystemNatural()
             }
         }
     }
@@ -68,7 +67,10 @@ final class ScrollEngine: ObservableObject {
                 continue
             }
         }
-        logitechPIDs = drivers
+        if logitechPIDs != drivers {
+            logitechPIDs = drivers
+            worker?.configure(wheelSettings)
+        }
         if !hasMos {
             mos = nil
         } else if mos == nil {
@@ -76,33 +78,49 @@ final class ScrollEngine: ObservableObject {
         }
     }
 
+    private var wheelSettings: WheelWorker.Settings {
+        .init(mouse: mouseNatural, trackpad: trackpadNatural,
+              system: cachedSystemNatural, logitechPIDs: logitechPIDs)
+    }
+
+    private func updateSystemNatural() {
+        cachedSystemNatural = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
+        worker?.configure(wheelSettings)
+    }
+
     func refresh() {
         guard enabled else { return }
+        // Pick up changes made while the app was asleep, even if it missed the notification.
+        updateSystemNatural()
         updateCompanions()
         reconcile()
+    }
+
+    private func updateStatus(_ message: String) {
+        if status != message { status = message }
     }
 
     private func reconcile() {
         if let mos, mos.reversing {
             detach()
-            status = mos.preferencesKnown
+            updateStatus(mos.preferencesKnown
                 ? "Mos 正在反转滚轮。退出 Mos 或关闭它的纵向反转后自动接管。"
-                : "无法确认 Mos 的滚动设置。退出 Mos 后自动接管。"
+                : "无法确认 Mos 的滚动设置。退出 Mos 后自动接管。")
             return
         }
         guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
             detach()
-            status = "需要辅助功能权限才能调整滚动方向"
+            updateStatus("需要辅助功能权限才能调整滚动方向")
             return
         }
         if !isRunning {
             detach()
             guard attach() else {
-                status = "未能启用滚动控制，请检查辅助功能权限后重试"
+                updateStatus("未能启用滚动控制，请检查辅助功能权限后重试")
                 return
             }
         }
-        status = "已接管鼠标和触控板的纵向滚动"
+        updateStatus("已接管鼠标和触控板的纵向滚动")
     }
 
     func stop() {
@@ -111,41 +129,42 @@ final class ScrollEngine: ObservableObject {
         mos = nil
         logitechPIDs.removeAll()
         detach()
-        status = "已关闭滚动控制"
+        updateStatus("已关闭滚动控制")
     }
 
     private func attach() -> Bool {
+        let worker = WheelWorker(settings: wheelSettings) { [weak self] worker, reason in
+            guard let self, self.worker === worker else { return }
+            if reason == .tapDisabledByTimeout {
+                self.refresh()
+            } else {
+                self.detach()
+                self.updateStatus("系统已暂停滚动控制，请检查权限后重新开启")
+            }
+        }
         let eventMask = CGEventMask(1) << CGEventType.scrollWheel.rawValue
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: eventMask,
-            callback: { _, type, event, info in
-                if let info {
-                    // This source is installed exclusively on the main run loop.
-                    let engine = Unmanaged<ScrollEngine>.fromOpaque(info).takeUnretainedValue()
-                    MainActor.assumeIsolated { engine.filter(type, event) }
-                }
-                return Unmanaged.passUnretained(event)
-            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+            eventsOfInterest: eventMask, callback: WheelWorker.callback,
+            userInfo: Unmanaged.passUnretained(worker).toOpaque()
         ) else { return false }
         guard let runLoopSource = CFMachPortCreateRunLoopSource(nil, port, 0) else {
             CFMachPortInvalidate(port)
             return false
         }
         tap = port
-        source = runLoopSource
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        self.worker = worker
+        worker.start(runLoopSource)
         CGEvent.tapEnable(tap: port, enable: true)
         if !isRunning { detach(); return false }
         return true
     }
 
     private func detach() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
-        source = nil
+        worker?.stop()
+        worker = nil
         tap = nil
-        resolver.clear()
     }
 
     isolated deinit {
@@ -156,42 +175,103 @@ final class ScrollEngine: ObservableObject {
         detach()
     }
 
-    private func filter(_ type: CGEventType, _ event: CGEvent) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            guard let current = tap else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.tap === current else { return }
-                if type == .tapDisabledByTimeout {
-                    self.refresh()
-                } else {
-                    self.detach()
-                    self.status = "系统已暂停滚动控制，请检查权限后重新开启"
-                }
-            }
-            return
-        }
-        guard type == .scrollWheel, enabled else { return }
-        let motion = VerticalMotion(event)
-        guard !motion.isZero else { return }
-        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
-        let origin = resolver.resolve(event, pid: pid, fromLogitech: logitechPIDs.contains(pid))
-        guard origin.kind != .unknown else { return }
-        // Only a hardware event describes what macOS did to that wheel.
-        // A synthetic event may report false even with natural scrolling on.
-        let applied = origin.natural(eventFlag: NSEvent(cgEvent: event)?.isDirectionInvertedFromDevice,
-                                     system: self.cachedSystemNatural)
-        guard let applied else { return }
-        if Self.shouldFlip(origin.kind, system: applied,
-                           mouse: mouseNatural, trackpad: trackpadNatural) {
-            motion.reverse(in: event)
-        }
-    }
-
-    private static func shouldFlip(_ kind: WheelKind, system: Bool, mouse: Bool, trackpad: Bool) -> Bool {
+    nonisolated fileprivate static func shouldFlip(_ kind: WheelKind, system: Bool, mouse: Bool, trackpad: Bool) -> Bool {
         switch kind {
         case .mouse: return system != mouse
         case .trackpad: return system != trackpad
         case .unknown: return false
+        }
+    }
+}
+
+// A session tap is synchronous: making the event wait for AppKit layout
+// stalls scrolling in the receiving application too. Each tap owns one
+// sleeping run loop and its own device cache. Only settings and shutdown
+// cross threads, never an event or an AppKit view.
+private final class WheelWorker: @unchecked Sendable {
+    // Define the C callback outside ScrollEngine's main-actor context.
+    static let callback: CGEventTapCallBack = { _, type, event, info in
+        if let info {
+            let worker = Unmanaged<WheelWorker>.fromOpaque(info).takeUnretainedValue()
+            autoreleasepool { worker.filter(type, event) }
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    struct Settings: Sendable {
+        let mouse, trackpad, system: Bool
+        let logitechPIDs: Set<Int64>
+    }
+
+    private let lock = NSLock()
+    private var settings: Settings?
+    private var loop: CFRunLoop?
+    private let disabled: @MainActor @Sendable (WheelWorker, CGEventType) -> Void
+    private var resolver = WheelResolver() // accessed only on the tap thread
+
+    init(settings: Settings, disabled: @escaping @MainActor @Sendable (WheelWorker, CGEventType) -> Void) {
+        self.settings = settings
+        self.disabled = disabled
+    }
+
+    func configure(_ newValue: Settings) {
+        lock.withLock { settings = newValue }
+    }
+
+    func start(_ source: CFRunLoopSource) {
+        // The thread retains the unowned tap context until its final callback
+        // returns. A rapid stop before startup must leave no run loop behind.
+        let thread = Thread { [self] in
+            let current = CFRunLoopGetCurrent()!
+            let active = lock.withLock {
+                guard settings != nil else { return false }
+                loop = current
+                return true
+            }
+            guard active else { return }
+            CFRunLoopAddSource(current, source, .defaultMode)
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(current, source, .defaultMode)
+            lock.withLock { loop = nil }
+        }
+        thread.name = "MacToolkit.Scroll"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    func stop() {
+        let current = lock.withLock {
+            settings = nil
+            return loop
+        }
+        if let current {
+            // Queue the stop even when the thread is about to enter run().
+            CFRunLoopPerformBlock(current, CFRunLoopMode.defaultMode.rawValue) {
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+            CFRunLoopWakeUp(current)
+        }
+    }
+
+    func filter(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            DispatchQueue.main.async { [self] in disabled(self, type) }
+            return
+        }
+        guard type == .scrollWheel, let options = lock.withLock({ settings }) else { return }
+        let motion = VerticalMotion(event)
+        guard !motion.isZero else { return }
+        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let origin = resolver.resolve(event, pid: pid, fromLogitech: options.logitechPIDs.contains(pid))
+        guard origin.kind != .unknown else { return }
+        // Only a hardware event describes what macOS did to that wheel.
+        // A synthetic event may report false even with natural scrolling on.
+        let applied = origin.natural(eventFlag: NSEvent(cgEvent: event)?.isDirectionInvertedFromDevice,
+                                     system: options.system)
+        guard let applied else { return }
+        if ScrollEngine.shouldFlip(origin.kind, system: applied,
+                                   mouse: options.mouse, trackpad: options.trackpad) {
+            motion.reverse(in: event)
         }
     }
 }
@@ -370,6 +450,9 @@ extension ScrollEngine {
               WheelResolver.fallback(continuous: true, phase: 0, momentum: 0) == .unknown
         else { return false }
         for unit in [CGScrollEventUnit.pixel, .line] {
+            guard let horizontal = CGEvent(scrollWheelEvent2Source: nil, units: unit,
+                                           wheelCount: 2, wheel1: 0, wheel2: 9, wheel3: 0),
+                  VerticalMotion(horizontal).isZero else { return false }
             guard let e = CGEvent(scrollWheelEvent2Source: nil, units: unit,
                                   wheelCount: 2, wheel1: -13, wheel2: 9, wheel3: 0) else { return false }
             e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)

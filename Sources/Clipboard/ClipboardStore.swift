@@ -10,8 +10,9 @@ final class ClipboardStore: @unchecked Sendable {
     let thumbnailsDirectory: URL
     let indexURL: URL
     private let ioQueue = DispatchQueue(label: "local.chen.mactoolkit.clipboard.io", qos: .utility)
-    private let thumbnailCache = NSCache<NSString, NSImage>()
-    private let iconCache = NSCache<NSString, NSImage>()
+    private let previewCache = NSCache<NSUUID, CGImage>()
+    private let thumbnails = ClipboardPreviewLoader("thumbnails")
+    private let icons = ClipboardPreviewLoader("icons")
 
     init(baseDirectory: URL? = nil) {
         let fm = FileManager.default
@@ -26,43 +27,83 @@ final class ClipboardStore: @unchecked Sendable {
         self.thumbnailsDirectory = self.baseDirectory.appendingPathComponent("thumbs", isDirectory: true)
         self.indexURL = self.baseDirectory.appendingPathComponent("index.json")
 
-        self.thumbnailCache.countLimit = 200
-        self.thumbnailCache.totalCostLimit = 25 * 1024 * 1024
-        self.iconCache.countLimit = 200
+        previewCache.countLimit = 200
+        previewCache.totalCostLimit = 25 * 1024 * 1024
 
         try? fm.createDirectory(at: self.imagesDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: self.thumbnailsDirectory, withIntermediateDirectories: true)
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.baseDirectory.path)
     }
 
-    func loadIndex() -> [ClipboardItem] {
-        guard let data = try? Data(contentsOf: indexURL) else {
-            return []
-        }
+    func loadIndex(pruneOrphans: Bool = false) -> [ClipboardItem] {
+        guard let data = try? Data(contentsOf: indexURL) else { return [] }
         do {
-            return try JSONDecoder().decode([ClipboardItem].self, from: data)
+            let loaded = try JSONDecoder().decode([ClipboardItem].self, from: data)
+            if pruneOrphans {
+                ioQueue.async { [self] in
+                    // An unreadable prior index may still be the only reference to these images.
+                    guard let names = try? FileManager.default.contentsOfDirectory(atPath: baseDirectory.path),
+                          !names.contains(where: { $0.hasPrefix("index.corrupt.") }) else { return }
+                    pruneOrphanedAssets(keeping: loaded)
+                }
+            }
+            return loaded
         } catch {
-            let backup = baseDirectory.appendingPathComponent("index.corrupt.\(Int(Date().timeIntervalSince1970)).json")
+            let backup = baseDirectory.appendingPathComponent("index.corrupt.\(UUID().uuidString).json")
             try? FileManager.default.moveItem(at: indexURL, to: backup)
             return []
         }
     }
 
+    private struct PendingIndex {
+        var items: [ClipboardItem]
+        var discardedImages: [ClipboardItem] = []
+        var clearAll = false
+    }
+    private let pendingLock = NSLock()
+    private var pendingIndex: PendingIndex?
+
     func saveIndex(_ items: [ClipboardItem]) {
-        let snapshot = items
-        let targetURL = indexURL
-        ioQueue.sync {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: targetURL, options: .atomic)
+        saveIndexAsync(items)
+        flush()
+    }
+
+    func saveIndexAsync(_ items: [ClipboardItem], discarding removed: [ClipboardItem] = [], clearAll: Bool = false) {
+        let discardedImages = removed.filter { $0.kind == .image }
+        for item in removed where item.kind != .text { previewCache.removeObject(forKey: item.id as NSUUID) }
+        if clearAll {
+            previewCache.removeAllObjects()
+        }
+        // Keep only the newest waiting snapshot while the disk queue is busy.
+        // Scheduling under the lock ensures flush() observes every accepted write.
+        pendingLock.withLock {
+            if pendingIndex == nil {
+                pendingIndex = PendingIndex(items: items)
+                ioQueue.async { [self] in writePendingIndex() }
+            } else {
+                pendingIndex?.items = items
+            }
+            pendingIndex?.discardedImages.append(contentsOf: discardedImages)
+            if clearAll { pendingIndex?.clearAll = true }
         }
     }
 
-    func saveIndexAsync(_ items: [ClipboardItem]) {
-        let snapshot = items
-        let targetURL = indexURL
-        ioQueue.async {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: targetURL, options: .atomic)
+    private func writePendingIndex() {
+        let request = pendingLock.withLock {
+            defer { pendingIndex = nil }
+            return pendingIndex
+        }
+        guard let request, let data = try? JSONEncoder().encode(request.items) else { return }
+        do {
+            try data.write(to: indexURL, options: .atomic)
+        } catch {
+            // The previous on-disk index still needs its assets.
+            return
+        }
+        if request.clearAll {
+            pruneOrphanedAssets(keeping: request.items)
+        } else {
+            for item in request.discardedImages { removeAssets(for: item) }
         }
     }
 
@@ -75,6 +116,11 @@ final class ClipboardStore: @unchecked Sendable {
     }
 
     nonisolated func saveImageData(_ rawData: Data, isPNG: Bool, id: UUID) -> (imageFile: String, thumbFile: String?, width: Int, height: Int)? {
+        // Serialize with startup cleanup and clear-all, never racing a new capture against an old index.
+        ioQueue.sync { writeImageData(rawData, isPNG: isPNG, id: id) }
+    }
+
+    private func writeImageData(_ rawData: Data, isPNG: Bool, id: UUID) -> (imageFile: String, thumbFile: String?, width: Int, height: Int)? {
         let imageName = "\(id.uuidString).png"
         let thumbName = "\(id.uuidString).jpg"
         let imageURL = imagesDirectory.appendingPathComponent(imageName)
@@ -125,78 +171,59 @@ final class ClipboardStore: @unchecked Sendable {
         return saveImageData(tiff, isPNG: false, id: id)
     }
 
-    func cachedThumbnail(for item: ClipboardItem) -> NSImage? {
-        let key = item.id.uuidString as NSString
-        if let cached = thumbnailCache.object(forKey: key) {
-            return cached
-        }
-        guard let url = thumbnailURL(for: item), let image = NSImage(contentsOf: url) else {
-            return nil
-        }
-        let cost = Int(image.size.width * image.size.height * 4)
-        thumbnailCache.setObject(image, forKey: key, cost: max(1, cost))
-        return image
+    func cachedPreview(for id: UUID) -> CGImage? {
+        previewCache.object(forKey: id as NSUUID)
     }
 
-    func cachedFileIcon(forPath path: String) -> NSImage {
-        let key = path as NSString
-        if let cached = iconCache.object(forKey: key) {
-            return cached
+    func cachePreview(_ image: CGImage, for id: UUID) {
+        previewCache.setObject(image, forKey: id as NSUUID, cost: image.bytesPerRow * image.height)
+    }
+
+    func loadPreview(for item: ClipboardItem) async -> CGImage? {
+        switch item.kind {
+        case .image:
+            let thumbnail = assetURL(item.thumbnailFilename, in: thumbnailsDirectory)
+            let original = assetURL(item.imageFilename, in: imagesDirectory)
+            return await thumbnails.thumbnail(thumbnail, fallback: original)
+        case .file:
+            guard let path = item.filePaths?.first else { return nil }
+            return await icons.icon(forPath: path)
+        case .text:
+            return nil
         }
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        iconCache.setObject(icon, forKey: key)
-        return icon
+    }
+
+    private func assetURL(_ name: String?, in directory: URL) -> URL? {
+        guard let name, !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
+        return directory.appendingPathComponent(name, isDirectory: false)
     }
 
     func imageURL(for item: ClipboardItem) -> URL? {
-        guard let name = item.imageFilename else { return nil }
-        let url = imagesDirectory.appendingPathComponent(name)
+        guard let url = assetURL(item.imageFilename, in: imagesDirectory) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func thumbnailURL(for item: ClipboardItem) -> URL? {
-        if let name = item.thumbnailFilename {
-            let url = thumbnailsDirectory.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        return imageURL(for: item)
-    }
-
     func deleteAssets(for item: ClipboardItem) {
-        thumbnailCache.removeObject(forKey: item.id.uuidString as NSString)
-        let imgName = item.imageFilename
-        let thumbName = item.thumbnailFilename
-        let imgDir = imagesDirectory
-        let thumbDir = thumbnailsDirectory
-        ioQueue.async {
-            let fm = FileManager.default
-            if let imgName {
-                try? fm.removeItem(at: imgDir.appendingPathComponent(imgName))
-            }
-            if let thumbName {
-                try? fm.removeItem(at: thumbDir.appendingPathComponent(thumbName))
-            }
+        previewCache.removeObject(forKey: item.id as NSUUID)
+        ioQueue.async { [self] in removeAssets(for: item) }
+    }
+
+    private func removeAssets(for item: ClipboardItem) {
+        if let url = assetURL(item.imageFilename, in: imagesDirectory) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if let url = assetURL(item.thumbnailFilename, in: thumbnailsDirectory) {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
-    func pruneOrphanedAssets(keeping items: [ClipboardItem]) {
-        thumbnailCache.removeAllObjects()
-        iconCache.removeAllObjects()
+    private func pruneOrphanedAssets(keeping items: [ClipboardItem]) {
         let keepImages = Set(items.compactMap(\.imageFilename))
         let keepThumbs = Set(items.compactMap(\.thumbnailFilename))
-        let imgDir = imagesDirectory
-        let thumbDir = thumbnailsDirectory
-        ioQueue.async {
-            let fm = FileManager.default
-            if let files = try? fm.contentsOfDirectory(at: imgDir, includingPropertiesForKeys: nil) {
-                for file in files where !keepImages.contains(file.lastPathComponent) {
-                    try? fm.removeItem(at: file)
-                }
-            }
-            if let files = try? fm.contentsOfDirectory(at: thumbDir, includingPropertiesForKeys: nil) {
-                for file in files where !keepThumbs.contains(file.lastPathComponent) {
-                    try? fm.removeItem(at: file)
-                }
+        for (directory, keeping) in [(imagesDirectory, keepImages), (thumbnailsDirectory, keepThumbs)] {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { continue }
+            for file in files where !keeping.contains(file.lastPathComponent) {
+                try? FileManager.default.removeItem(at: file)
             }
         }
     }
@@ -230,5 +257,58 @@ final class ClipboardStore: @unchecked Sendable {
         let bytes = storageSizeBytes()
         if bytes == 0 { return "0 KB" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+// Keep a slow decoder or an unavailable file volume off both the main thread
+// and the history writer. Each queue runs one request at a time, skipping
+// cancelled SwiftUI row tasks before doing any I/O.
+actor ClipboardPreviewLoader {
+    private let queue: DispatchSerialQueue
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    init(_ name: String) {
+        queue = DispatchSerialQueue(label: "local.chen.mactoolkit.clipboard.\(name)", qos: .userInitiated)
+    }
+
+    func thumbnail(_ url: URL?, fallback: URL?) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        if let url, let image = Self.decode(url) { return image }
+        guard !Task.isCancelled, let fallback else { return nil }
+        return Self.decode(fallback)
+    }
+
+    func icon(forPath path: String) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        var rect = CGRect(x: 0, y: 0, width: 96, height: 96)
+        guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
+        return Self.bitmap(image)
+    }
+
+    static func decode(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 128
+              ] as CFDictionary) else { return nil }
+        return bitmap(image)
+    }
+
+    // Do not let an ImageIO-backed provider reach Core Animation. Otherwise
+    // committing a frame can wait on SwiftUI's background JPEG preparation.
+    private static func bitmap(_ image: CGImage) -> CGImage? {
+        let scale = min(1, 128.0 / Double(max(image.width, image.height)))
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 }

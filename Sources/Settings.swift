@@ -183,14 +183,15 @@ struct SettingsRoot: View {
 
     var filtered: [Pane] {
         let terms = [
-            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 模糊 透明 外观 Liquid Glass",
+            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 清透玻璃 常规玻璃 滚动边缘模糊 透明 外观 Liquid Glass 外接 屏幕 刘海 顶部 胶囊 默认显示 AI 额度 暂存盘 剪贴板 性能档 质量档 档位 动效 托盘效果 最低档 中档 最高档",
             "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
             "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览 背景 亮暗 录屏 权限 自适应",
             "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
-            "截图 贴图 悬浮 置顶 Pin 缩放 透明度 快捷键",
+            "截图 贴图 悬浮 置顶 Pin 缩放 透明度 快捷键 隔空投送 AirDrop",
             "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存",
             "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度",
-            "权限管理 辅助功能 系统与 App 保护覆盖 录屏 输入监控 剪贴板 局域网 自动化 文件与文件夹 登录项"
+            "权限管理 辅助功能 系统与 App 保护覆盖 录屏 输入监控 剪贴板 局域网 自动化 文件与文件夹 登录项",
+            "Duo 开盖 合盖 开合 转轴 角度 折叠 屏幕 模糊 动效 MacBook"
         ]
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ([.home, .permissions] + Pane.modules).filter {
@@ -257,6 +258,7 @@ struct SettingsRoot: View {
                 case .pin: screenPinView
                 case .clipboard: clipboardView
                 case .aiQuota: AIQuotaSettingsView(m: m)
+                case .duo: DuoSettings(m: m, duo: m.duo)
                 }
             }
             .formStyle(.grouped)
@@ -359,7 +361,40 @@ struct SettingsRoot: View {
         }
 
         Section {
-            LiquidGlassSettingsRow()
+            TrayQualitySettings()
+            Picker(selection: Binding(
+                get: { m.shelf.idleDisplay },
+                set: { m.shelf.idleDisplay = $0 }
+            )) {
+                ForEach(TopBarIdleDisplay.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            } label: {
+                Text("外接屏默认显示")
+                Text("未暂存文件时，外接屏顶部胶囊默认显示的内容")
+            }
+            if m.shelf.idleDisplay == .aiQuota {
+                Toggle(isOn: Binding(
+                    get: { m.shelf.showAIQuotaInNotch },
+                    set: { m.shelf.showAIQuotaInNotch = $0 }
+                )) {
+                    Text("在刘海屏收起时显示 AI 额度")
+                    Text("平台图标外圈显示剩余额度，只有一种额度时使用整圈")
+                }
+                if m.shelf.showAIQuotaInNotch {
+                    Picker(selection: Binding(
+                        get: { m.shelf.notchQuotaMode },
+                        set: { m.shelf.notchQuotaMode = $0 }
+                    )) {
+                        ForEach(NotchQuotaMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    } label: {
+                        Text("刘海额度图标")
+                        Text("合并时上弧显示 5 小时额度，下弧显示本周额度")
+                    }
+                }
+            }
         }
 
         Section {
@@ -403,6 +438,7 @@ struct SettingsRoot: View {
         if m.shelf.count > 0 { return "请先取出暂存文件后再检查更新" }
         if m.shelf.processor.isBusy { return "正在处理文件，完成后即可更新" }
         if m.screenPin.isCapturing { return "正在截图，完成后即可更新" }
+        if m.screenPin.activeCount > 0 { return "请先保存并关闭贴图后再检查更新" }
         if LANShareServer.shared.isActive { return "局域网传输进行中" }
         if m.keys.busyForUpdate { return "完成按键操作后即可更新" }
         if let version = m.updates.availableVersion { return "新版本 \(version) 已可用" }
@@ -481,16 +517,21 @@ struct SettingsRoot: View {
             LabeledContent {
                 HStack(spacing: 6) {
                     TextField("", text: $ffmpegPathInput, prompt: Text("自动检测"))
+                        .accessibilityLabel("FFmpeg 可执行文件路径")
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
                         .frame(width: 148)
-                        .onChange(of: ffmpegPathInput) { _, newValue in
-                            MediaProcessor.customFFmpegPath = newValue
-                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        .onChange(of: ffmpegPathInput) { _, value in
+                            MediaProcessor.customFFmpegPath = value
                         }
-                        .onSubmit {
-                            MediaProcessor.customFFmpegPath = ffmpegPathInput
-                            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
+                        .task(id: ffmpegPathInput) {
+                            // Editing a network path must not probe it on every keystroke.
+                            try? await Task.sleep(for: .milliseconds(180))
+                            guard !Task.isCancelled else { return }
+                            let path = await Task.detached(priority: .utility) {
+                                MediaProcessor.resolveFFmpegPath()
+                            }.value
+                            if !Task.isCancelled { detectedFFmpegPath = path }
                         }
                     Button("选择…") {
                         let panel = NSOpenPanel()
@@ -509,19 +550,20 @@ struct SettingsRoot: View {
                 Text(detectedFFmpegPath.map { "已检测：\($0)" } ?? "未检测到，用于视频压缩与转 GIF")
             }
             LabeledContent {
-                Button("清理缓存") {
-                    Task {
-                        await Task.detached(priority: .utility) {
-                            FileProcessorCache.cleanupAll()
-                        }.value
-                        cacheSizeLabel = await Task.detached(priority: .utility) {
-                            FileProcessorCache.formattedCacheSize()
-                        }.value
+                Button(m.shelf.processor.isCleaningCache ? "清理中…" : "清理缓存") {
+                    m.shelf.processor.cleanCache(expiredOnly: false) {
+                        Task {
+                            cacheSizeLabel = await Task.detached(priority: .utility) {
+                                FileProcessorCache.formattedCacheSize()
+                            }.value
+                        }
                     }
                 }
+                .disabled(!m.shelf.processor.canCleanCache)
             } label: {
                 Text("处理缓存")
-                Text("当前占用：\(cacheSizeLabel)")
+                Text(m.shelf.processor.canCleanCache || m.shelf.processor.isCleaningCache
+                     ? "当前占用：\(cacheSizeLabel)" : "暂存、贴图或处理任务结束后可清理")
             }
         } footer: {
             footerActionBar {
@@ -532,15 +574,16 @@ struct SettingsRoot: View {
                     items: [
                         "内建显示屏：将文件拖到刘海处展开，收起时圆圈显示数量，悬停即可重新展开。",
                         "外接显示屏：拖动文件时屏幕顶部中央出现悬浮胶囊，靠近即可展开。",
-                        "拖出文件后自动移出暂存区，取消拖动则保留；手动移除不会删除原文件。",
-                        "所有转换、压缩与打包结果均保存在缓存目录，退出应用后自动清理。"
+                        "按住 ⌘ 多选文件，再点「组成素材组」。把文件拖到组卡片上就能追加。",
+                        "点组卡片查看文件，左上角可选「展开贴图」或「收到暂存盘」，右上角可选「置顶保留」。",
+                        "普通文件拖出成功后移出暂存盘。整组或组内文件拖出后仍保留在组内。",
+                        "退出时清理未置顶的暂存内容和缓存。置顶组保留原文件引用，并保存组内截图和处理结果的副本。"
                     ]
                 )
             }
         }
         .task {
             ffmpegPathInput = MediaProcessor.customFFmpegPath
-            detectedFFmpegPath = MediaProcessor.resolveFFmpegPath()
             cacheSizeLabel = await Task.detached(priority: .utility) {
                 FileProcessorCache.formattedCacheSize()
             }.value
@@ -575,29 +618,32 @@ struct SettingsRoot: View {
                 get: { m.screenPin.pinAfterCapture },
                 set: { m.screenPin.pinAfterCapture = $0 }
             ))
-            Toggle("同时复制到剪贴板", isOn: Binding(
+            Toggle("截图后复制到剪贴板", isOn: Binding(
                 get: { m.screenPin.copyToClipboardAfterCapture },
                 set: { m.screenPin.copyToClipboardAfterCapture = $0 }
             ))
-            Toggle("同时发送到暂存盘", isOn: Binding(
-                get: { m.screenPin.sendToShelfAfterCapture },
-                set: { m.screenPin.sendToShelfAfterCapture = $0 }
-            ))
+            if !m.screenPin.pinAfterCapture && !m.screenPin.copyToClipboardAfterCapture {
+                Text("两个选项均关闭时，截图会临时悬浮，方便另存。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         } footer: {
             footerActionBar {
                 if m.screenPin.activeCount > 0 {
                     Button("关闭全部贴图（\(m.screenPin.activeCount)）") { m.screenPin.closeAllPins() }
                 }
                 Button("立即截图") { m.screenPin.startInteractiveCapture() }
-                    .disabled(!m.modules.contains(.pin))
+                    .disabled(!m.modules.contains(.pin) || m.screenPin.isCapturing)
                 SettingsHelpButton(
                     title: "贴图操作说明",
                     items: [
-                        "同时发送到暂存盘时，固定截图只更新暂存数量，不自动展开面板。",
-                        "拖动贴图可移动位置；滚轮或双指缩放可调整大小。",
+                        "点贴图左上角或右键选择「收到暂存盘」。未分组的贴图一起收，已分组的贴图只收本组。",
+                        "在暂存盘点「展开贴图」，图片会回到上次的位置、大小和透明度。",
+                        "点底栏的画笔「做标注」。点色点或线条，在下方选颜色或粗细。点「复制」或按 ⌘C 复制标注图。",
+                        "⌘Z 撤销一笔，⇧⌘Z 重做。点 ✓ 保留标注，点 × 取消本次修改。Esc 先收起选项，再按可取消标注。",
+                        "底栏还可复制图片、另存为、隔空投送或重置大小与透明度。小贴图可通过右键菜单操作。",
+                        "拖动贴图可移动位置，滚轮或双指缩放可调整大小。",
                         "按住 Option 滚动滚轮可调节贴图透明度。",
-                        "点击右上角关闭按钮、双击贴图或按 Esc 即可关闭。",
-                        "右键菜单支持复制、另存为或发送到暂存盘。",
+                        "退出标注后，点右上角关闭按钮、双击贴图或按 Esc 即可关闭。",
                         "更新后若截图再次弹出录屏授权，请在「隐私与安全性 → 录屏与系统录音」中先点「−」移除旧条目再重新添加。"
                     ]
                 )
@@ -641,21 +687,25 @@ struct SettingsRoot: View {
             }
             LabeledContent {
                 HStack(spacing: 8) {
-                    Button("清空非置顶") {
+                    Button("清空非置顶", role: .destructive) {
                         m.clipboard.clearUnpinned()
                         Task {
                             clipboardSizeLabel = await m.clipboard.store.formattedStorageSizeAsync()
                         }
                     }
-                    Button("清空全部", role: .destructive) {
+                    .disabled(m.clipboard.items.last?.isPinned != false)
+                    Button("清空全部…", role: .destructive) {
                         confirmClearAllClipboard = true
                     }
-                    .foregroundStyle(.red)
                     .disabled(m.clipboard.items.isEmpty)
                 }
             } label: {
                 Text("历史存储")
-                Text("已记录 \(m.clipboard.items.count) 条 · \(clipboardSizeLabel)")
+                if m.clipboard.isPinnedLimitReached {
+                    Text("置顶已占满保留条数，请取消部分置顶或提高上限").foregroundStyle(.orange)
+                } else {
+                    Text("已记录 \(m.clipboard.items.count) 条 · \(clipboardSizeLabel)")
+                }
             }
         } footer: {
             if !showAccess {
@@ -767,53 +817,70 @@ struct SettingsRoot: View {
     }
 }
 
+private struct TrayQualitySettings: View {
+    @ObservedObject private var glass = GlassAppearance.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("托盘效果")
+                Text(glass.quality.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Picker("托盘效果", selection: $glass.quality) {
+                ForEach(GlassAppearance.Quality.allCases, id: \.self) { quality in
+                    Text(quality.title).tag(quality)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 192)
+            .help("仅在这台 Mac 上生效")
+        }
+        if glass.lightweight {
+            Toggle(isOn: $glass.lowTrayGlass) {
+                Text("托盘液态玻璃")
+                Text(reduceTransparency ? "系统已开启「减少透明度」，托盘使用纯黑背景。" : "在展开的托盘背景和按钮上使用液态玻璃。")
+            }
+            .disabled(reduceTransparency)
+        } else {
+            Toggle(isOn: $glass.qualityEdgeBlur) {
+                Text("滚动边缘模糊")
+                Text(reduceTransparency ? "系统已开启「减少透明度」，列表边缘仅渐隐。" : "让剪贴板列表的上下边缘逐渐模糊。关闭后仅渐隐。")
+            }
+            .disabled(reduceTransparency)
+        }
+        LiquidGlassSettingsRow()
+    }
+}
+
 private struct LiquidGlassSettingsRow: View {
     @ObservedObject private var glass = GlassAppearance.shared
 
-    private func select(_ level: GlassAppearance.Level) {
-        guard level != glass.level else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { glass.level = level }
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Liquid Glass")
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("液态玻璃材质")
                     .font(.system(size: 13))
-                Text("面板玻璃效果，内层略通透")
+                Text("贴图、标注和托盘共用。清透保留更多背景细节，常规让背景更柔和。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text(glass.level.title)
-                    .font(.system(size: 12, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
             VStack(spacing: 10) {
-                previewCard
-                VStack(spacing: 2) {
-                    Slider(value: Binding(
-                        get: { Double(glass.level.rawValue) },
-                        set: { select(GlassAppearance.Level(rawValue: Int($0.rounded())) ?? .balanced) }
-                    ), in: 0...4, step: 1) { Text("液态玻璃") }
-                    .labelsHidden()
-                    .accessibilityValue(glass.level.title)
-                    .padding(.horizontal, 18)
-
-                    HStack(spacing: 0) {
-                        ForEach(GlassAppearance.Level.allCases, id: \.rawValue) { level in
-                            Button { select(level) } label: {
-                                Text(level.title)
-                                    .font(.system(size: 11, weight: level == glass.level ? .semibold : .regular))
-                                    .foregroundStyle(level == glass.level ? Color.accentColor : .secondary)
-                                    .frame(maxWidth: .infinity, minHeight: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(level == glass.level ? .isSelected : [])
-                        }
+                if !glass.lightweight { previewCard }
+                Picker("液态玻璃材质", selection: $glass.level) {
+                    ForEach(GlassAppearance.Level.allCases, id: \.self) { level in
+                        Text(level.title).tag(level)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
             .frame(width: 280)
         }
@@ -900,11 +967,12 @@ private struct LiquidGlassSettingsRow: View {
                         Text("暂存盘")
                             .font(.system(size: 10.5, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
                     .padding(.horizontal, 9)
                     .frame(height: 24)
-                    .background(Color.white.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75))
+                    .modifier(GlassChoiceLabel(
+                        selected: true, hovering: false, labelColor: .white,
+                        fillOpacity: 0.14, borderOpacity: 0.32
+                    ))
                     .frostedControlGlass(in: Capsule(), interactive: false)
 
                     Image(systemName: "camera.viewfinder")
@@ -960,7 +1028,7 @@ private struct LiquidGlassSettingsRow: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
             }
-            .glassEffect(glass.outerPanelGlass(), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .glassEffect(glass.material, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .padding(.horizontal, 6)
             .padding(.top, 6)
             .padding(.bottom, 34)

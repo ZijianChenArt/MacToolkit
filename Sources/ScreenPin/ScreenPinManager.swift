@@ -57,7 +57,6 @@ final class ScreenPinManager: ObservableObject {
     static let hotkeyDefaultsKey = "screenpin.hotkey"
     static let pinAfterKey = "screenpin.after.pin"
     static let copyAfterKey = "screenpin.after.copy"
-    static let shelfAfterKey = "screenpin.after.shelf"
 
     @Published private(set) var activeCount = 0
     @Published private(set) var isCapturing = false
@@ -74,11 +73,12 @@ final class ScreenPinManager: ObservableObject {
     @Published var copyToClipboardAfterCapture: Bool {
         didSet { UserDefaults.standard.set(copyToClipboardAfterCapture, forKey: Self.copyAfterKey) }
     }
-    @Published var sendToShelfAfterCapture: Bool {
-        didSet { UserDefaults.standard.set(sendToShelfAfterCapture, forKey: Self.shelfAfterKey) }
-    }
 
-    var onSendToShelf: (([URL], _ showShelf: Bool) -> Void)?
+    var shelfEnabled = true {
+        didSet {
+            if oldValue != shelfEnabled { windows.values.forEach { $0.setShelfEnabled(shelfEnabled) } }
+        }
+    }
 
     private final class CaptureProcessHolder: @unchecked Sendable {
         let lock = NSLock()
@@ -96,6 +96,11 @@ final class ScreenPinManager: ObservableObject {
             if cancelled { return false }
             process = proc
             return true
+        }
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
         }
         func clear() {
             lock.lock()
@@ -115,6 +120,50 @@ final class ScreenPinManager: ObservableObject {
 
     private var enabled = false
     private var windows: [UUID: PinWindow] = [:]
+    weak var groupShelf: ShelfController?
+    private let flight = PinFlight()
+    var animatingGroup: Bool { flight.running }
+    var freePins: [PinWindow] { members(of: nil) }
+    func members(of id: UUID?) -> [PinWindow] {
+        let pins = windows.values.filter { $0.groupID == id }
+        guard pins.count > 1 else { return Array(pins) }
+        // Nonactivating panels can be omitted from NSApp.orderedWindows.
+        let front = NSWindow.windowNumbers(options: [.allSpaces]) ?? []
+        let ranks = Dictionary(uniqueKeysWithValues: front.enumerated().map { ($1.intValue, $0) })
+        return pins.sorted { (ranks[$0.windowNumber] ?? Int.max) > (ranks[$1.windowNumber] ?? Int.max) }
+    }
+    func hasPins(_ id: UUID?) -> Bool { windows.values.contains { $0.groupID == id } }
+    var looseCount: Int { windows.values.filter { $0.groupID == nil }.count }
+    func bindLoosePins(to group: ShelfGroup) {
+        guard looseCount > 0 else { return }
+        let bound = Set(members(of: group.id).compactMap(\.memberID))
+        var available = group.images.filter { !bound.contains($0.id) }
+        for pin in freePins {
+            guard let url = pin.unchangedURL,
+                  let index = available.firstIndex(where: { $0.displayURL.standardizedFileURL == url.standardizedFileURL }) else { continue }
+            pin.groupID = group.id
+            pin.memberID = available.remove(at: index).id
+        }
+        syncGroups()
+    }
+    func unbind(_ id: UUID, members: Set<UUID>? = nil) {
+        for win in windows.values where win.groupID == id {
+            if let members, let member = win.memberID, !members.contains(member) { continue }
+            win.groupID = nil
+            win.memberID = nil
+        }
+        syncGroups()
+    }
+    func syncGroups() {
+        let counts = Dictionary(grouping: windows.values, by: \.groupID).mapValues(\.count)
+        for w in windows.values {
+            let count = counts[w.groupID] ?? 1
+            let scope = w.groupID == nil ? "\(count) 张未分组贴图" : "本组 \(count) 张贴图"
+            w.updateFoldHint(FileProcessAction.collectPins.title + (count > 1 ? " · " + scope : ""))
+        }
+        groupShelf?.pinsChanged()
+    }
+    private var fileLoadGeneration: UInt64 = 0
     private let captureHolder = CaptureProcessHolder()
     private var activePollTimer: Timer?
     private var activeMonitors: [Any] = []
@@ -123,13 +172,11 @@ final class ScreenPinManager: ObservableObject {
         let defaults = UserDefaults.standard
         defaults.register(defaults: [
             Self.pinAfterKey: true,
-            Self.copyAfterKey: false,
-            Self.shelfAfterKey: false
+            Self.copyAfterKey: false
         ])
         self.hotkey = HotkeySpec.load(forKey: Self.hotkeyDefaultsKey, fallback: .defaultScreenshot)
         self.pinAfterCapture = defaults.bool(forKey: Self.pinAfterKey)
         self.copyToClipboardAfterCapture = defaults.bool(forKey: Self.copyAfterKey)
-        self.sendToShelfAfterCapture = defaults.bool(forKey: Self.shelfAfterKey)
     }
 
     private func cleanupCaptureMonitors() {
@@ -162,13 +209,15 @@ final class ScreenPinManager: ObservableObject {
     }
 
     private func registerHotkey() {
-        hotkeyRegistered = GlobalHotkeyCenter.shared.register(id: Self.hotkeyID, spec: hotkey) { [weak self] in
+        hotkeyRegistered = GlobalHotkeyCenter.shared.register(id: Self.hotkeyID, spec: hotkey, onRestore: { [weak self] restored in
+            if let self, self.hotkeyRegistered != restored { self.hotkeyRegistered = restored }
+        }) { [weak self] in
             self?.startInteractiveCapture()
         }
     }
 
     func startInteractiveCapture() {
-        guard !isCapturing else { return }
+        guard enabled, !isCapturing else { return }
         isCapturing = true
         let tempURL = FileProcessorCache.uniqueURL(
             baseName: "Screenshot_\(Int(Date().timeIntervalSince1970))",
@@ -213,19 +262,22 @@ final class ScreenPinManager: ObservableObject {
         activeMonitors = monitors
 
         Task { [weak self] in
-            let exists = await Task.detached(priority: .userInitiated) { () -> Bool in
+            let capture = await Task.detached(priority: .userInitiated) { () -> Data? in
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                process.arguments = ["-i", "-x", tempURL.path]
-                guard holder.setIfNotCancelled(process) else { return false }
+                process.arguments = ["-i", "-x", "-t", "png", tempURL.path]
+                guard holder.setIfNotCancelled(process) else { return nil }
                 defer { holder.clear() }
                 do {
                     try process.run()
+                    // Disabling capture can race the interval before Process.run returns.
+                    if holder.isCancelled, process.isRunning { process.terminate() }
                     process.waitUntilExit()
                 } catch {
-                    return false
+                    return nil
                 }
-                return FileManager.default.fileExists(atPath: tempURL.path)
+                guard process.terminationStatus == 0, !holder.isCancelled else { return nil }
+                return try? Data(contentsOf: tempURL)
             }.value
 
             tracker.sample(point: NSEvent.mouseLocation, isDown: isLeftButtonDown())
@@ -233,11 +285,14 @@ final class ScreenPinManager: ObservableObject {
 
             guard let self else { return }
             self.isCapturing = false
-            guard self.enabled else {
+            guard self.enabled, !holder.isCancelled else {
                 try? FileManager.default.removeItem(at: tempURL)
                 return
             }
-            guard exists, let image = NSImage(contentsOf: tempURL) else { return }
+            guard let capture, let image = NSImage(data: capture) else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return
+            }
 
             let pixelSize = PinWindow.bestPixelSize(of: image)
             let origin: NSPoint?
@@ -276,24 +331,19 @@ final class ScreenPinManager: ObservableObject {
                 }
             }
 
-            let shouldPin = self.pinAfterCapture || (!self.copyToClipboardAfterCapture && !self.sendToShelfAfterCapture)
+            var copied = false
             if self.copyToClipboardAfterCapture {
                 let pb = NSPasteboard.general
-                pb.clearContents()
-                if let pngData = try? Data(contentsOf: tempURL) {
-                    let item = NSPasteboardItem()
-                    item.setData(pngData, forType: .png)
-                    pb.writeObjects([item])
-                } else {
-                    pb.writeObjects([image])
+                let item = NSPasteboardItem()
+                if item.setData(capture, forType: .png) {
+                    pb.clearContents()
+                    copied = pb.writeObjects([item])
                 }
             }
-            if self.sendToShelfAfterCapture {
-                self.onSendToShelf?([tempURL], !shouldPin)
-            }
-            if shouldPin {
-                self.pinImage(image, sourceURL: tempURL, origin: origin, screen: resolvedScreen)
-            } else if self.copyToClipboardAfterCapture && !self.sendToShelfAfterCapture {
+            // Keep the capture accessible when both post-capture options are off.
+            if self.pinAfterCapture || !copied {
+                self.pinImage(image, sourceURL: tempURL, originalPNG: capture, origin: origin, screen: resolvedScreen)
+            } else {
                 try? FileManager.default.removeItem(at: tempURL)
             }
         }
@@ -355,32 +405,60 @@ final class ScreenPinManager: ObservableObject {
         return nil
     }
 
-    func pinFile(_ url: URL) {
-        guard let image = NSImage(contentsOf: url) else { return }
-        pinImage(image, sourceURL: url)
+    func pinFile(_ url: URL, group: ShelfGroup? = nil, member: UUID? = nil) {
+        guard enabled else { return }
+        if let group, let member, let existing = windows.values.first(where: { $0.groupID == group.id && $0.memberID == member }) {
+            existing.orderFrontRegardless()
+            return
+        }
+        let generation = fileLoadGeneration
+        Task { [weak self] in
+            let (version, bytes) = await Task.detached(priority: .userInitiated) {
+                let version = PinWindow.SourceVersion(url)
+                return (version, try? Data(contentsOf: url))
+            }.value
+            guard let self, self.enabled, generation == self.fileLoadGeneration,
+                  let data = bytes, let image = NSImage(data: data) else { return }
+            let isPNG = data.starts(with: Self.pngSignature)
+            let unchanged = version != nil && version == PinWindow.SourceVersion(url)
+            let live = group.flatMap { self.groupShelf?.owns($0) == true && $0.members.contains(where: { $0.id == member }) ? $0 : nil }
+            if let live, self.windows.values.contains(where: { $0.groupID == live.id && $0.memberID == member }) { return }
+            self.pinImage(image, sourceURL: unchanged ? url : nil, originalPNG: isPNG ? data : nil,
+                          group: live?.id, member: live == nil ? nil : member)
+        }
     }
 
-    func pinImage(_ image: NSImage, sourceURL: URL? = nil, origin: NSPoint? = nil, screen: NSScreen? = nil) {
-        let win = PinWindow(image: image, sourceURL: sourceURL, origin: origin, screen: screen)
+    @discardableResult
+    func pinImage(_ image: NSImage, sourceURL: URL? = nil, originalPNG: Data? = nil, origin: NSPoint? = nil, screen: NSScreen? = nil,
+                  group: UUID? = nil, member: UUID? = nil, deferred: Bool = false) -> PinWindow {
+        let win = PinWindow(image: image, sourceURL: sourceURL, originalPNG: originalPNG, origin: origin, screen: screen)
+        win.groupID = group
+        win.memberID = member
+        win.onFold = { [weak self, weak win] in
+            guard let self, let win, self.shelfEnabled, self.windows[win.pinID] === win else { return }
+            self.groupShelf?.collectPins(from: win)
+        }
         win.onClosePin = { [weak self] id in
-            self?.windows.removeValue(forKey: id)
-            self?.activeCount = self?.windows.count ?? 0
+            guard let self else { return }
+            if let w = self.windows[id] { self.groupShelf?.remember(w) }
+            self.windows.removeValue(forKey: id)
+            self.activeCount = self.windows.count
+            self.syncGroups()
         }
-        win.onSendToShelf = { [weak self] img, existingURL in
-            if let existingURL, FileManager.default.fileExists(atPath: existingURL.path) {
-                self?.onSendToShelf?([existingURL], true)
-                return
-            }
-            if let saved = Self.persistTempImage(img) {
-                self?.onSendToShelf?([saved], true)
-            }
-        }
+        win.setShelfEnabled(shelfEnabled)
         windows[win.pinID] = win
-        activeCount = windows.count
-        win.orderFrontRegardless()
+        if !deferred {
+            activeCount = windows.count
+            win.orderFrontRegardless()
+            syncGroups()
+        }
+        return win
     }
 
     func closeAllPins() {
+        fileLoadGeneration &+= 1
+        flight.finish()
+        groupShelf?.snapshotGroupLayouts()
         let current = Array(windows.values)
         windows.removeAll()
         activeCount = 0
@@ -389,15 +467,81 @@ final class ScreenPinManager: ObservableObject {
             win.onClosePin = nil
             win.dismissPin()
         }
+        syncGroups()
     }
 
-    private static func persistTempImage(_ image: NSImage) -> URL? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+    func finishFlight() { flight.finish() }
+
+    func collect(_ pins: [PinWindow]) {
+        ShelfTooltipPanel.shared.hide()
+        flight.play(pins, folding: true) {}
+        for win in pins {
+            win.onClosePin = nil
+            win.dismissPin()
+            windows.removeValue(forKey: win.pinID)
+        }
+        activeCount = windows.count
+        syncGroups()
+    }
+
+    nonisolated private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+    func restore(_ group: ShelfGroup, on screen: NSScreen, complete: @escaping (Int) -> Void) {
+        let generation = fileLoadGeneration
+        let images = group.images.sorted { (group.poses[$0.id]?.order ?? .max) < (group.poses[$1.id]?.order ?? .max) }
+        let files = images.map { ($0.id, $0.displayURL) }
+        let revision = group.revision
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                files.compactMap { id, url -> (UUID, URL, PinWindow.SourceVersion?, NSImage, Data?)? in
+                    let version = PinWindow.SourceVersion(url)
+                    guard let data = try? Data(contentsOf: url), let image = NSImage(data: data),
+                          image.isValid, image.size.width > 0, image.size.height > 0 else { return nil }
+                    return (id, url, version, image, data.starts(with: Self.pngSignature) ? data : nil)
+                }
+            }.value
+            guard let self, generation == self.fileLoadGeneration, self.shelfEnabled,
+                  self.groupShelf?.owns(group) == true, group.revision == revision,
+                  !self.hasPins(group.id) else { complete(-1); return }
+            let fallback = NSScreen.screens.first(where: { $0 === screen }) ?? NSScreen.main ?? screen
+            let area = fallback.visibleFrame.insetBy(dx: 28, dy: 40)
+            let columns = max(1, Int(ceil(sqrt(Double(loaded.count)))))
+            let rows = max(1, (loaded.count+columns-1)/columns)
+            let cell = CGSize(width: area.width/CGFloat(columns), height: area.height/CGFloat(rows))
+            var real = [PinWindow]()
+            for (i, item) in loaded.enumerated() {
+                let (id,url,version,image,png) = item
+                let pose = group.poses[id]
+                let target = NSScreen.screens.first { $0.materialDisplayID == pose?.display } ?? fallback
+                let unchanged = version != nil && version == PinWindow.SourceVersion(url)
+                let win = self.pinImage(image, sourceURL: unchanged ? url : nil, originalPNG: png,
+                                        screen: target, group: group.id, member: id, deferred: true)
+                if let pose, !pose.adjusted(to: target.frame).isEmpty {
+                    win.positionForGroup(pose.adjusted(to: target.frame), opacity: pose.opacity)
+                } else {
+                    let factor = min(1, min(490, cell.width*0.88)/win.baseSize.width, min(355, cell.height*0.88)/win.baseSize.height)
+                    let w = max(1, (win.baseSize.width*factor).rounded()), h = max(1, (win.baseSize.height*factor).rounded())
+                    let x = area.minX + cell.width*(CGFloat(i%columns)+0.5)
+                    let y = area.maxY - cell.height*(CGFloat(i/columns)+0.5)
+                    win.positionForGroup(CGRect(x: (x-w/2).rounded(), y: (y-h/2).rounded(), width: w, height: h))
+                }
+                real.append(win)
+            }
+            self.activeCount = self.windows.count
+            self.flight.play(real, folding: false) { [weak self] in
+                for window in real where self?.windows[window.pinID] === window { window.orderFrontRegardless() }
+            }
+            self.syncGroups()
+            complete(files.count - real.count)
+        }
+    }
+
+    static func persistTempImage(_ image: NSImage, originalPNG: Data? = nil) -> URL? {
+        guard let png = originalPNG ?? image.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?
+            .representation(using: .png, properties: [:]) else { return nil }
         let out = FileProcessorCache.uniqueURL(baseName: "Pin_\(Int(Date().timeIntervalSince1970))", ext: "png")
         do {
-            try png.write(to: out)
+            try png.write(to: out, options: .atomic)
             return out
         } catch {
             return nil

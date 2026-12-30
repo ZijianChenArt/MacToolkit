@@ -32,7 +32,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
                 : ""
             return "图片 \(dims) \(sourceAppName ?? "")"
         case .file:
-            let names = (filePaths ?? []).map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: " ")
+            let names = (filePaths ?? []).map { ($0 as NSString).lastPathComponent }.joined(separator: " ")
             return "\(names) \(sourceAppName ?? "")"
         }
     }
@@ -51,7 +51,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
             return false
         case .file:
             return (filePaths ?? []).contains { path in
-                URL(fileURLWithPath: path).lastPathComponent.localizedCaseInsensitiveContains(needle)
+                (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(needle)
             }
         }
     }
@@ -72,10 +72,10 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
         case .file:
             let paths = filePaths ?? []
             if paths.count == 1, let first = paths.first {
-                return URL(fileURLWithPath: first).lastPathComponent
+                return (first as NSString).lastPathComponent
             }
             if let first = paths.first {
-                return "\(URL(fileURLWithPath: first).lastPathComponent) 等 \(paths.count) 项"
+                return "\((first as NSString).lastPathComponent) 等 \(paths.count) 项"
             }
             return "文件"
         }

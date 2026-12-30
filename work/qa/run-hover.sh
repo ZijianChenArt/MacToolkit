@@ -26,7 +26,7 @@ printf 'Hover QA %s [%s]\n' "$sourceDir" "$(shasum -a 256 "$scratch/Bench.swift"
 bash "$here/compile-shelf.sh" "$sourceDir" "$scratch/Bench.swift" "$scratch/Bench"
 if [ "$mode" = --run ]; then
     mkdir "$scratch/files"
-    "$scratch/Bench" "$scratch/files"
+    "$scratch/Bench" "$scratch/files" -shelf.effectQuality medium
 else
     echo 'Compile succeeded. No windows opened.'
 fi

@@ -16,6 +16,8 @@ brew install ffmpeg sevenzip webp jpeg-turbo oxipng
 
 ## 选择处理方式
 
+处理完成后，暂存盘会选中新生成的文件。可以直接继续转换或压缩，也可以点选原件或之前的结果。选中多项时，下一次操作只处理选中的文件。再次导出相同格式会生成新副本。
+
 | 操作 | 实现和取舍 |
 | --- | --- |
 | ZIP、7Z | [7-Zip](https://github.com/ip7z/7zip) 的 Deflate 或 LZMA2，限制为 4 个线程，缺少 7-Zip 时使用系统 zip 或 tar |

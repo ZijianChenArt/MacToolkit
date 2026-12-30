@@ -66,9 +66,6 @@ struct AIQuotaSettingsView: View {
     @ObservedObject var m: IsletModel
     @ObservedObject private var quota: AIQuotaManager
     @State private var configuringProvider: AIProviderID?
-    @State private var endpointInput = ""
-    @State private var credentialInput = ""
-    @State private var hasSavedCredential = false
 
     init(m: IsletModel) {
         self.m = m
@@ -97,9 +94,9 @@ struct AIQuotaSettingsView: View {
                 Text("每 30 分钟").tag(30)
             }
             Picker("低额度警告阈值", selection: $quota.lowThresholdPercent) {
-                Text("低于 15%").tag(15)
-                Text("低于 20%").tag(20)
-                Text("低于 30%").tag(30)
+                Text("15% 及以下").tag(15)
+                Text("20% 及以下").tag(20)
+                Text("30% 及以下").tag(30)
             }
         }
         .disabled(!enabled)
@@ -116,7 +113,7 @@ struct AIQuotaSettingsView: View {
                     lowThresholdPercent: quota.lowThresholdPercent,
                     statusText: statusText(for: snap),
                     statusColor: statusColor(for: snap),
-                    onConfigure: { openConfig(for: provider) },
+                    onConfigure: { configuringProvider = provider },
                     onToggle: { quota.setProviderEnabled(provider, enabled: $0) }
                 )
             }
@@ -132,7 +129,7 @@ struct AIQuotaSettingsView: View {
                 Button(quota.isRefreshing ? "刷新中…" : "立即刷新") {
                     quota.refreshNow()
                 }
-                .disabled(!enabled || quota.isRefreshing)
+                .disabled(!enabled || quota.isRefreshing || quota.enabledProviders.isEmpty)
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
                 .foregroundStyle(.primary)
@@ -151,44 +148,8 @@ struct AIQuotaSettingsView: View {
             .padding(.top, 6)
         }
         .sheet(item: $configuringProvider) { provider in
-            AIQuotaConfigSheet(
-                provider: provider,
-                endpoint: $endpointInput,
-                credential: $credentialInput,
-                hasSavedCredential: hasSavedCredential,
-                onSave: {
-                    let trimmedEndpoint = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let key = "aiQuota.endpoint.\(provider.rawValue)"
-                    if trimmedEndpoint.isEmpty {
-                        UserDefaults.standard.removeObject(forKey: key)
-                    } else if AIQuotaProviders.isValidEndpoint(trimmedEndpoint) {
-                        UserDefaults.standard.set(trimmedEndpoint, forKey: key)
-                    }
-                    let cleanedCred = AIQuotaProviders.sanitizeCredential(credentialInput)
-                    if !cleanedCred.isEmpty {
-                        quota.saveCredential(cleanedCred, for: provider)
-                    } else {
-                        quota.refreshNow(force: true)
-                    }
-                    configuringProvider = nil
-                },
-                onClear: {
-                    UserDefaults.standard.removeObject(forKey: "aiQuota.endpoint.\(provider.rawValue)")
-                    quota.clearCredential(for: provider)
-                    configuringProvider = nil
-                },
-                onCancel: {
-                    configuringProvider = nil
-                }
-            )
+            AIQuotaConfigSheet(provider: provider, quota: quota)
         }
-    }
-
-    private func openConfig(for provider: AIProviderID) {
-        endpointInput = UserDefaults.standard.string(forKey: "aiQuota.endpoint.\(provider.rawValue)") ?? ""
-        credentialInput = ""
-        hasSavedCredential = AIQuotaProviders.hasStoredCredential(for: provider)
-        configuringProvider = provider
     }
 
     private func statusText(for snap: AIQuotaSnapshot) -> String {
@@ -205,9 +166,10 @@ struct AIQuotaSettingsView: View {
     private func statusColor(for snap: AIQuotaSnapshot) -> Color {
         switch snap.state {
         case .connected:
-            let pLow = snap.primaryWindow.map { $0.remainingFraction * 100 <= Double(quota.lowThresholdPercent) } ?? false
-            let sLow = snap.secondaryWindow.map { $0.remainingFraction * 100 <= Double(quota.lowThresholdPercent) } ?? false
-            if pLow || sLow {
+            if [snap.primaryWindow, snap.secondaryWindow].contains(where: { window in
+                guard let window else { return false }
+                return AIQuotaLevel.classify(fraction: window.remainingFraction, lowThresholdPercent: quota.lowThresholdPercent) == .low
+            }) {
                 return Color(red: 1.0, green: 0.38, blue: 0.34)
             }
             return .secondary
@@ -258,8 +220,9 @@ private struct AIQuotaSettingsProviderRow: View {
                 Text(statusText)
                     .font(.system(size: 11.5))
                     .foregroundStyle(statusColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(statusText)
             }
 
             Spacer(minLength: 8)
@@ -297,10 +260,12 @@ private struct AIQuotaSettingsProviderRow: View {
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
                 .frame(width: 62, alignment: .trailing)
+                .accessibilityLabel("配置 \(provider.displayName)")
                 .disabled(!moduleEnabled)
 
             Toggle("", isOn: Binding(get: { isOn }, set: onToggle))
                 .systemSwitch()
+                .accessibilityLabel("启用 \(provider.displayName) 额度")
                 .disabled(!moduleEnabled)
         }
         .padding(.vertical, 3)
@@ -336,13 +301,15 @@ private struct AIQuotaSettingsProviderRow: View {
 
 struct AIQuotaConfigSheet: View {
     let provider: AIProviderID
-    @Binding var endpoint: String
-    @Binding var credential: String
-    let hasSavedCredential: Bool
-    let onSave: () -> Void
-    let onClear: () -> Void
-    let onCancel: () -> Void
-
+    let quota: AIQuotaManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var endpoint = ""
+    @State private var credential = ""
+    @State private var hasSavedCredential = false
+    @State private var hadEndpoint = false
+    @State private var loading = true
+    @State private var saving = false
+    @State private var saveError: String?
     @State private var showAdvanced = false
     @State private var pasteFeedback: String?
     @State private var pasteSucceeded = false
@@ -380,84 +347,140 @@ struct AIQuotaConfigSheet: View {
                 }
             }
 
-            if provider == .antigravity {
-                antigravitySetupCard(dark: dark)
-            } else if provider == .gemini {
-                geminiSetupCard(dark: dark)
-            } else {
-                browserCredentialSetup(dark: dark)
+            Group {
+                if provider == .antigravity {
+                    antigravitySetupCard(dark: dark)
+                } else if provider == .gemini {
+                    geminiSetupCard(dark: dark)
+                } else {
+                    browserCredentialSetup(dark: dark)
+                }
+            }
+            .disabled(loading || saving)
+
+            if provider != .antigravity {
+                DisclosureGroup("高级：自定义接口地址", isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(provider == .gemini
+                             ? "仅使用为该接口保存的凭证。留空地址可恢复 Gemini CLI。"
+                             : "仅填写可信地址。请求将携带保存的凭证，未配置时会使用本机登录凭证。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        TextField("https://…", text: $endpoint)
+                            .textFieldStyle(.roundedBorder)
+                        if endpointInvalid {
+                            Text("请使用 HTTPS，或本机的 http://127.0.0.1 或 http://localhost。")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.orange)
+                        }
+                        if provider == .gemini && !trimmedEndpoint.isEmpty {
+                            SecureField(hasSavedCredential ? "接口凭证（留空保持不变）" : "请输入该接口的凭证", text: $credential)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .disabled(loading || saving)
             }
 
-            // Collapsed advanced endpoint
-            DisclosureGroup("高级：自定义接口地址", isExpanded: $showAdvanced) {
-                let trimmedEP = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                let epInvalid = !trimmedEP.isEmpty && !AIQuotaProviders.isValidEndpoint(trimmedEP)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("仅在使用自建代理或私有端点时需要填写（需 HTTPS 或 127.0.0.1 / localhost）。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    TextField("https://…", text: $endpoint)
-                        .textFieldStyle(.roundedBorder)
-                    if epInvalid {
-                        Text("地址格式无效，将不会保存（需 https:// 或 http://127.0.0.1）。")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .padding(.top, 6)
+            if let saveError {
+                Text(saveError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
 
             Divider()
 
             // Footer
             HStack(spacing: 8) {
-                if hasSavedCredential || !endpoint.isEmpty {
-                    Button("清除", role: .destructive, action: onClear)
+                if hasSavedCredential || hadEndpoint {
+                    Button("清除", role: .destructive) { save(clear: true) }
                         .buttonStyle(.bordered)
                         .foregroundStyle(.red)
+                        .disabled(loading || saving || cliBusy)
                 }
                 Spacer()
-                Button("取消", role: .cancel, action: onCancel)
+                Button("取消", role: .cancel) { dismiss() }
                     .buttonStyle(.bordered)
-                Button(provider == .antigravity || provider == .gemini ? "刷新并关闭" : "保存并刷新", action: onSave)
+                    .disabled(saving)
+                Button(saveTitle) { save(clear: false) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(loading || saving || cliBusy || endpointInvalid)
             }
             .controlSize(.regular)
         }
         .padding(20)
         .frame(width: 450)
-        .onAppear {
-            if !endpoint.isEmpty {
-                showAdvanced = true
+        .interactiveDismissDisabled(saving)
+        .task {
+            if provider != .antigravity {
+                endpoint = UserDefaults.standard.string(forKey: "aiQuota.endpoint.\(provider.rawValue)") ?? ""
+                hadEndpoint = !endpoint.isEmpty
+                showAdvanced = hadEndpoint
             }
-            refreshCLIState()
+            await loadConfiguration()
         }
         .onDisappear {
             cliTask?.cancel()
             cliTask = nil
             feedbackTask?.cancel()
             feedbackTask = nil
+            credential = ""
         }
     }
 
-    private func refreshCLIState() {
-        switch provider {
-        case .antigravity:
-            let resolved = AIQuotaProviders.resolveBinary("agy")
-            cliInstalled = resolved != nil
-            cliPathDisplay = resolved.map { ($0 as NSString).abbreviatingWithTildeInPath }
-        case .gemini:
-            let resolved = AIQuotaProviders.resolveBinary("gemini")
-            cliInstalled = resolved != nil
-            cliPathDisplay = resolved.map { ($0 as NSString).abbreviatingWithTildeInPath }
-            let oauthURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gemini/oauth_creds.json")
-            geminiCredExists = FileManager.default.fileExists(atPath: oauthURL.path)
-        case .codex, .claude:
-            break
+    private var trimmedEndpoint: String { endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var endpointInvalid: Bool { !trimmedEndpoint.isEmpty && !AIQuotaProviders.isValidEndpoint(trimmedEndpoint) }
+    private var saveTitle: String {
+        if saving { return "保存中…" }
+        if !quota.isProviderEnabled(provider) { return provider == .antigravity ? "关闭" : "保存" }
+        return provider == .antigravity || (provider == .gemini && trimmedEndpoint.isEmpty) ? "刷新并关闭" : "保存并刷新"
+    }
+
+    private func save(clear: Bool) {
+        guard !saving, !loading, !cliBusy, clear || !endpointInvalid else { return }
+        saving = true
+        saveError = nil
+        let value = provider == .gemini && trimmedEndpoint.isEmpty ? "" : credential
+        Task {
+            let error = await AIQuotaProviders.updateConfiguration(
+                for: provider, endpoint: trimmedEndpoint, credential: value, clear: clear
+            )
+            saving = false
+            if let error {
+                saveError = error
+                return
+            }
+            quota.refreshAfterConfiguration(for: provider)
+            dismiss()
         }
+    }
+
+    private func loadConfiguration() async {
+        let provider = provider
+        let (saved, path, hasLogin) = await Task.detached(priority: .userInitiated) {
+            let saved = provider != .antigravity && AIQuotaProviders.hasStoredCredential(for: provider)
+            let path: String?
+            switch provider {
+            case .antigravity: path = AIQuotaProviders.resolveBinary("agy")
+            case .gemini: path = AIQuotaProviders.resolveBinary("gemini")
+            default: path = nil
+            }
+            let hasLogin = provider == .gemini && FileManager.default.fileExists(
+                atPath: NSHomeDirectory() + "/.gemini/oauth_creds.json"
+            )
+            return (saved, path, hasLogin)
+        }.value
+        guard !Task.isCancelled else { return }
+        hasSavedCredential = saved
+        cliInstalled = path != nil
+        cliPathDisplay = path.map { ($0 as NSString).abbreviatingWithTildeInPath }
+        geminiCredExists = hasLogin
+        loading = false
     }
 
     private func antigravitySetupCard(dark: Bool) -> some View {
@@ -467,7 +490,7 @@ struct AIQuotaConfigSheet: View {
                 Image(systemName: cliInstalled ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(cliInstalled ? Color.green : provider.badgeColor)
-                Text(cliInstalled ? "已检测到 agy CLI（\(cliPathDisplay ?? "agy")）" : "未安装 agy CLI")
+                Text(loading ? "正在检查 agy CLI…" : (cliInstalled ? "已检测到 agy CLI（\(cliPathDisplay ?? "agy")）" : "未安装 agy CLI"))
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
             }
@@ -497,12 +520,11 @@ struct AIQuotaConfigSheet: View {
                         cliTask = Task {
                             let res = await AIQuotaProviders.installAntigravityCLI()
                             guard !Task.isCancelled else { return }
-                            await MainActor.run {
-                                cliBusy = false
-                                refreshCLIState()
-                                cliStatusOK = res.ok
-                                cliStatusMessage = res.detail
-                            }
+                            await loadConfiguration()
+                            guard !Task.isCancelled else { return }
+                            cliBusy = false
+                            cliStatusOK = res.ok
+                            cliStatusMessage = res.detail
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -582,7 +604,7 @@ struct AIQuotaConfigSheet: View {
                 Image(systemName: geminiCredExists ? "checkmark.circle.fill" : "terminal.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(geminiCredExists ? Color.green : provider.badgeColor)
-                Text(geminiCredExists ? "已检测到 Gemini CLI 登录态" : (cliInstalled ? "已安装 Gemini CLI，待完成登录" : "未安装 Gemini CLI"))
+                Text(loading ? "正在检查 Gemini CLI…" : (geminiCredExists ? "已检测到 Gemini CLI 登录文件" : (cliInstalled ? "已安装 Gemini CLI，待完成登录" : "未安装 Gemini CLI")))
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
             }
@@ -606,10 +628,12 @@ struct AIQuotaConfigSheet: View {
             HStack(spacing: 8) {
                 Button {
                     cliTask?.cancel()
+                    cliBusy = true
                     cliTask = Task {
                         let executed = await openTerminalWithCommand(setupCmd)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
+                            cliBusy = false
                             cliStatusOK = true
                             cliStatusMessage = executed
                                 ? "已在终端打开，完成 Google 登录后点击「刷新并关闭」"
@@ -617,11 +641,12 @@ struct AIQuotaConfigSheet: View {
                         }
                     }
                 } label: {
-                    Text("在终端一键安装并登录")
+                    Text(cliBusy ? "正在打开终端…" : "在终端一键安装并登录")
                         .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(provider.badgeColor)
+                .disabled(cliBusy)
 
                 Button {
                     NSPasteboard.general.clearContents()
@@ -740,6 +765,7 @@ struct AIQuotaConfigSheet: View {
             apple.executeAndReturnError(&err)
             return err == nil
         }.value
+        guard !Task.isCancelled else { return false }
         if ran { return true }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)

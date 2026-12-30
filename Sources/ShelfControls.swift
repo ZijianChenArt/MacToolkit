@@ -27,6 +27,15 @@ final class AlwaysHoverTracker {
     private var localMonitor: Any?
     private var isSyncing = false
     private var syncScheduled = false
+    private let scrolling = NSHashTable<NSScrollView>.weakObjects()
+
+    // A stationary pointer must not build controls and tooltips on every
+    // passing row. Keep tracking other views and re-hit-test after momentum.
+    func setScrolling(_ moving: Bool, in scroll: NSScrollView) {
+        guard moving != scrolling.contains(scroll) else { return }
+        if moving { scrolling.add(scroll) } else { scrolling.remove(scroll) }
+        scheduleSync()
+    }
 
     fileprivate func register(_ target: any PointerHoverTarget) {
         prune()
@@ -81,13 +90,38 @@ final class AlwaysHoverTracker {
         var toEnter: [any PointerHoverTarget] = []
 
         var hasVisible = false
-        let topWindowNumber = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        var topWindowNumber: Int?
+        // Suppress hover only over moving rows. The footer and quota
+        // controls remain interactive above the extended fade.
+        let movingWindow = scrolling.count == 0 ? nil : scrolling.allObjects.first { scroll in
+            guard let list = scroll as? FlatHistoryScroll, let window = scroll.window,
+                  window.isVisible, !scroll.isHiddenOrHasHiddenAncestor else { return false }
+            let point = list.contentView.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+            return list.listBounds.contains(point) && list.contentView.visibleRect.contains(point)
+        }?.window
         for box in targets {
             guard let target = box.value else { continue }
-            if let w = target.hoverTrackingView.window, w.isVisible && w.alphaValue > 0.01 {
+            let view = target.hoverTrackingView
+            if let movingWindow, view.window === movingWindow {
                 hasVisible = true
+                if target.isTrackedHovering { toExit.append(target) }
+                continue
             }
-            let inside = Self.isPointer(screenPoint, inside: target.hoverTrackingView, topWindowNumber: topWindowNumber)
+            guard let window = view.window, window.isVisible, window.alphaValue > 0.01 else {
+                if target.isTrackedHovering { toExit.append(target) }
+                continue
+            }
+            hasVisible = true
+            // Avoid a WindowServer round trip for every pointer move outside our panels.
+            guard window.frame.contains(screenPoint) else {
+                if target.isTrackedHovering { toExit.append(target) }
+                continue
+            }
+            if scrolling.count > 0, let scroll = view.enclosingScrollView, scrolling.contains(scroll) {
+                if target.isTrackedHovering { toExit.append(target) }
+                continue
+            }
+            let inside = Self.isPointer(screenPoint, inside: view, topWindowNumber: &topWindowNumber)
             if !inside && target.isTrackedHovering {
                 toExit.append(target)
             } else if inside && !target.isTrackedHovering {
@@ -108,6 +142,11 @@ final class AlwaysHoverTracker {
     }
 
     static func isPointer(_ screenPoint: NSPoint, inside view: NSView, topWindowNumber: Int? = nil) -> Bool {
+        var cachedNumber = topWindowNumber
+        return isPointer(screenPoint, inside: view, topWindowNumber: &cachedNumber)
+    }
+
+    private static func isPointer(_ screenPoint: NSPoint, inside view: NSView, topWindowNumber: inout Int?) -> Bool {
         guard let window = view.window,
               window.isVisible,
               window.alphaValue > 0.01,
@@ -116,17 +155,18 @@ final class AlwaysHoverTracker {
               !view.isHiddenOrHasHiddenAncestor else {
             return false
         }
-        let topNum = topWindowNumber ?? NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
-        guard topNum == window.windowNumber else { return false }
+        let local = view.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        guard view.bounds.contains(local), view.visibleRect.contains(local) else { return false }
         var ancestor: NSView? = view
         while let current = ancestor {
             if current.alphaValue <= 0.01 { return false }
             ancestor = current.superview
         }
-        let winPoint = window.convertPoint(fromScreen: screenPoint)
-        let local = view.convert(winPoint, from: nil)
-        let visible = view.visibleRect
-        return !visible.isEmpty && view.bounds.contains(local) && visible.contains(local)
+        // Only a geometrically viable hit needs a WindowServer round trip.
+        if topWindowNumber == nil {
+            topWindowNumber = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        }
+        return topWindowNumber == window.windowNumber
     }
 
     private func prune() {
@@ -138,12 +178,12 @@ final class AlwaysHoverTracker {
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.syncNow()
+                self?.scheduleSync()
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.syncNow()
+                self?.scheduleSync()
             }
             return event
         }
@@ -174,9 +214,10 @@ final class ActiveAlwaysHoverNSView: NSView, PointerHoverTarget {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingAreaRef {
-            removeTrackingArea(trackingAreaRef)
-        }
+        // AppKit keeps an inVisibleRect tracking area in sync as the clip
+        // view moves. Replacing it here creates extra exit/enter pairs.
+        defer { AlwaysHoverTracker.shared.scheduleSync() }
+        guard trackingAreaRef == nil else { return }
         let area = NSTrackingArea(
             rect: .zero,
             options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .enabledDuringMouseDrag],
@@ -185,7 +226,6 @@ final class ActiveAlwaysHoverNSView: NSView, PointerHoverTarget {
         )
         addTrackingArea(area)
         trackingAreaRef = area
-        AlwaysHoverTracker.shared.scheduleSync()
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -262,6 +302,7 @@ private struct AlwaysHoverModifier: ViewModifier {
 private struct NotchTooltipModifier: ViewModifier {
     let text: String
     let preferAbove: Bool
+    let onHover: ((Bool) -> Void)?
     @State private var anchorView: NSView?
 
     func body(content: Content) -> some View {
@@ -274,6 +315,7 @@ private struct NotchTooltipModifier: ViewModifier {
                         }
                     },
                     onHover: { view, hovering in
+                        onHover?(hovering)
                         if hovering {
                             ShelfTooltipPanel.shared.scheduleShow(text, anchorView: view, preferAbove: preferAbove, delay: 0.16)
                         } else {
@@ -295,8 +337,9 @@ extension View {
         modifier(AlwaysHoverModifier(onHover: onChange))
     }
 
-    func notchTooltip(_ text: String, preferAbove: Bool = false) -> some View {
-        modifier(NotchTooltipModifier(text: text, preferAbove: preferAbove))
+    // Tooltip and highlight share the same bounds and tracking area.
+    func notchTooltip(_ text: String, preferAbove: Bool = false, onHover: ((Bool) -> Void)? = nil) -> some View {
+        modifier(NotchTooltipModifier(text: text, preferAbove: preferAbove, onHover: onHover))
     }
 }
 
@@ -313,6 +356,7 @@ final class ShelfTooltipPanel {
     private weak var currentAnchor: NSView?
     private var lastVisibleUptime: TimeInterval = 0
     private var accessibilityObserver: NSObjectProtocol?
+    private var showingFlat = false
 
     private init() {
         label = NSTextField(labelWithString: "")
@@ -360,7 +404,9 @@ final class ShelfTooltipPanel {
     }
 
     private func applyBackdropStyle() {
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let opaque = GlassAppearance.shared.flatButtons
+        showingFlat = opaque
+        label.shadow?.shadowBlurRadius = GlassAppearance.shared.lightweight ? 0 : 1.5
         if opaque {
             glassView?.removeFromSuperview()
             glassView = nil
@@ -375,15 +421,15 @@ final class ShelfTooltipPanel {
             container.layer?.borderColor = nil
             if glassView == nil {
                 let glass = NSGlassEffectView()
-                glass.style = .regular
                 glass.cornerRadius = 9
-                glass.tintColor = NSColor(calibratedWhite: 0.08, alpha: 0.24)
                 label.removeFromSuperview()
                 innerContainer.addSubview(label)
                 glass.contentView = innerContainer
                 container.addSubview(glass)
                 glassView = glass
             }
+            glassView?.style = GlassAppearance.shared.nsGlassStyle
+            glassView?.tintColor = GlassAppearance.shared.symbolBackdrop
             glassView?.frame = container.bounds
             glassView?.contentView?.frame = container.bounds
         }
@@ -430,6 +476,10 @@ final class ShelfTooltipPanel {
     }
 
     private func present(_ text: String, relativeTo view: NSView, preferAbove: Bool) {
+        let appearance = GlassAppearance.shared
+        if showingFlat != appearance.flatButtons || (!showingFlat && glassView?.style != appearance.nsGlassStyle) {
+            applyBackdropStyle()
+        }
         guard let window = view.window,
               AlwaysHoverTracker.isPointer(NSEvent.mouseLocation, inside: view) else {
             hide(for: view)
@@ -465,7 +515,7 @@ final class ShelfTooltipPanel {
         }
 
         panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height), display: true)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = GlassAppearance.shared.reduceMotion
         if reduceMotion {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
@@ -484,6 +534,8 @@ final class ShelfTooltipPanel {
 @MainActor
 final class CircularCloseButton: NSView, PointerHoverTarget {
     static let diameter: CGFloat = 20
+    enum Size { case tile, clipboard }
+    private let size: Size
     fileprivate var hoverTrackingView: NSView { self }
     fileprivate var isTrackedHovering: Bool { hovering }
 
@@ -502,30 +554,25 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
     }
     var actionHandler: (() -> Void)?
 
-    private let glassView: NSGlassEffectView?
+    private var glassView: NSGlassEffectView?
     private let bgLayer = CALayer()
     private let iconView = NSImageView()
+    private var destructive = true
     private var hovering = false
     private var parentHovering = false
     private var parentSelected = false
     private var pressed = false
 
-    init(hint: String = "", tooltipAbove: Bool = false, idleAlpha: CGFloat = 0.55, action: (() -> Void)? = nil) {
+    init(hint: String = "", tooltipAbove: Bool = false, idleAlpha: CGFloat = 0.55,
+         size: Size = .tile, action: (() -> Void)? = nil) {
         self.hint = hint
+        self.size = size
         self.tooltipAbove = tooltipAbove
         self.idleAlpha = idleAlpha
         self.actionHandler = action
 
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = Self.diameter / 2
-            self.glassView = glass
-        } else {
-            self.glassView = nil
-        }
-
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.diameter, height: Self.diameter))
+        let diameter = size == .clipboard ? ClipboardActionLayout.diameter : Self.diameter
+        super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -534,15 +581,15 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         layer?.shadowRadius = 3.5
         layer?.shadowOffset = CGSize(width: 0, height: -1)
 
-        if let glassView {
-            glassView.frame = bounds
-            addSubview(glassView)
-        }
-
         bgLayer.borderWidth = 0.75
         layer?.addSublayer(bgLayer)
 
         iconView.imageScaling = .scaleProportionallyDown
+        let symbolShadow = NSShadow()
+        symbolShadow.shadowColor = NSColor.black.withAlphaComponent(0.38)
+        symbolShadow.shadowBlurRadius = 0.75
+        symbolShadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        iconView.shadow = symbolShadow
         iconView.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: hint.isEmpty ? "关闭" : hint)?
             .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
         addSubview(iconView)
@@ -561,6 +608,14 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setSymbol(_ symbol: String, destructive: Bool = false) {
+        self.destructive = destructive
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: hint)?
+            .withSymbolConfiguration(size == .clipboard
+                ? .init(pointSize: ClipboardActionLayout.symbolSize, weight: .medium)
+                : .init(pointSize: 10, weight: .bold))
+    }
 
     func setParentHovering(_ hovering: Bool) {
         parentHovering = hovering
@@ -586,7 +641,7 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         layer?.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
         CATransaction.commit()
 
-        let size: CGFloat = 10
+        let size: CGFloat = self.size == .clipboard ? 18 : 10
         iconView.frame = NSRect(
             x: ((bounds.width - size) / 2).rounded(),
             y: ((bounds.height - size) / 2).rounded(),
@@ -595,22 +650,36 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         )
     }
 
-    private func updateAppearance(animated: Bool = false) {
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    func updateAppearance(animated: Bool = false) {
+        let glassAppearance = GlassAppearance.shared
+        let opaque = glassAppearance.flatButtons
+        layer?.shadowOpacity = glassAppearance.lightweight ? 0 : 0.38
+        if !opaque, glassView == nil {
+            let glass = NSGlassEffectView(frame: bounds)
+            glass.cornerRadius = bounds.width / 2
+            addSubview(glass, positioned: .below, relativeTo: iconView)
+            glassView = glass
+        }
+        if let glassView, !opaque, glassView.style != glassAppearance.nsGlassStyle {
+            glassView.style = glassAppearance.nsGlassStyle
+        }
+        if let glassView, !opaque, glassView.tintColor != glassAppearance.symbolBackdrop {
+            glassView.tintColor = glassAppearance.symbolBackdrop
+        }
         glassView?.isHidden = opaque
         let bg: NSColor
         if pressed {
-            bg = NSColor.systemRed
+            bg = destructive ? .systemRed : .controlAccentColor
         } else if hovering {
-            bg = NSColor.systemRed.withAlphaComponent(0.86)
+            bg = (destructive ? NSColor.systemRed : .controlAccentColor).withAlphaComponent(0.86)
         } else {
-            bg = NSColor(calibratedWhite: 0.12, alpha: opaque ? 1.0 : 0.88)
+            bg = opaque ? NSColor(calibratedWhite: 0.12, alpha: 1) : .clear
         }
         let border = NSColor.white.withAlphaComponent((hovering || pressed) ? 0.65 : 0.36)
         let fg = (hovering || pressed) ? NSColor.white : NSColor.white.withAlphaComponent(0.94)
         let targetAlpha: CGFloat = (hovering || parentHovering || parentSelected || pressed) ? 1.0 : idleAlpha
 
-        let applyAnimations = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let applyAnimations = animated && !GlassAppearance.shared.reduceMotion
         CATransaction.begin()
         if applyAnimations {
             CATransaction.setAnimationDuration(0.12)

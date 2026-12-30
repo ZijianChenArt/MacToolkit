@@ -107,6 +107,26 @@ struct RelayInput {
 
     var held: Set<RelayModifier> { RelayModifier.held(in: flags) }
     var modifiersCleared: Bool { flags & RelayModifier.sharedFlags == 0 }
+
+    fileprivate static let functionKeyCodes: [Int] = [
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8,
+        kVK_F9, kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15,
+        kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    ]
+
+    // The Fn flag is also part of a native function/navigation key. Only an
+    // observed modifier press distinguishes Fn+F13 from F13 on those keys.
+    func hasExplicitFn(observed: Set<RelayModifier>) -> Bool {
+        guard flags & CGEventFlags.maskSecondaryFn.rawValue != 0 else { return false }
+        if observed.contains(.fn) { return true }
+        switch Int(key) {
+        case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+             kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete, kVK_Help:
+            return false
+        default:
+            return !Self.functionKeyCodes.contains(Int(key))
+        }
+    }
 }
 
 struct RelayShortcut: Codable, Equatable {
@@ -158,15 +178,20 @@ struct RelayShortcut: Codable, Equatable {
         // Options+ marks the one synthetic key-down for a modifier-only chord as a repeat.
         if key != nil && input.repeated { return false }
         if key == nil && modifiers.isEmpty { return false }
-        // macOS may attach Fn to ordinary function keys even when Fn is not held.
-        let relevant = key != nil && !modifiers.contains(.fn)
-            ? (RelayModifier.sharedFlags & ~CGEventFlags.maskSecondaryFn.rawValue)
-            : RelayModifier.sharedFlags
-        guard input.flags & relevant == shared else { return false }
+        var flags = input.flags & RelayModifier.sharedFlags
+        if flags & CGEventFlags.maskSecondaryFn.rawValue != 0 && !input.hasExplicitFn(observed: observed) {
+            flags &= ~CGEventFlags.maskSecondaryFn.rawValue
+        }
+        guard flags == shared else { return false }
         if genericOnly { return true }
         let known = RelayModifier.recorded(in: input.flags, observed: observed)
         let knownSides = known.reduce(UInt64(0)) { $0 | $1.sideFlag }
-        return knownSides & ~sides == 0
+        guard knownSides & ~sides == 0 else { return false }
+        // The shared bit alone cannot distinguish one Shift from both Shifts.
+        // Respect every requested side where the device supplied side information.
+        return modifiers.allSatisfy { modifier in
+            known.contains(modifier) || !known.contains { $0.shared == modifier.shared }
+        }
     }
 
     func matchesModifierPress(_ input: RelayInput, previous: Set<RelayModifier>) -> Bool {
@@ -240,8 +265,9 @@ struct ShortcutRecording {
             return
         }
         guard event.type == .keyDown, !event.repeated || event.key == UInt16.max else { return }
-        let actual = RelayModifier.recorded(in: event.flags, observed: observedModifiers, explicitFn: fnHeld)
-        let selected = RelayModifier.unsided(in: event.flags, explicitFn: fnHeld)
+        let explicitFn = event.hasExplicitFn(observed: observedModifiers)
+        let actual = RelayModifier.recorded(in: event.flags, observed: observedModifiers, explicitFn: explicitFn)
+        let selected = RelayModifier.unsided(in: event.flags, explicitFn: explicitFn)
         let genericOnly = selected.contains { mod in !actual.contains(where: { $0.shared == mod.shared }) }
         let modifiers = genericOnly ? selected : ordered(actual)
         if event.key == UInt16.max {
@@ -269,17 +295,11 @@ struct ShortcutRecording {
         kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
         kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9
     ]
-    private static let functionKeyCodes: [Int] = [
-        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8,
-        kVK_F9, kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15,
-        kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
-    ]
-
     static func keyLabel(_ event: NSEvent) -> String? {
         let code = Int(event.keyCode)
         if let name = namedKeyLabels[code] { return name }
         if let index = numberKeyCodes.firstIndex(of: code) { return String(index) }
-        if let index = functionKeyCodes.firstIndex(of: code) { return "F\(index + 1)" }
+        if let index = RelayInput.functionKeyCodes.firstIndex(of: code) { return "F\(index + 1)" }
         guard event.keyCode != UInt16.max else { return nil }
         if let characters = event.charactersIgnoringModifiers,
            !characters.isEmpty, characters.unicodeScalars.allSatisfy({
@@ -318,14 +338,29 @@ struct ShortcutRecording {
               let archived = try? JSONEncoder().encode(chord),
               (try? JSONDecoder().decode(RelayShortcut.self, from: archived)) == chord else { return false }
         let bare = RelayShortcut(key: CGKeyCode(kVK_F13), modifiers: [], keyLabel: "F13")
+        let fnF13 = RelayShortcut(key: CGKeyCode(kVK_F13), modifiers: [.fn], keyLabel: "F13")
+        let f13 = RelayInput(type: .keyDown, key: CGKeyCode(kVK_F13), flags: RelayModifier.fn.fullFlag)
+        var fnRecorder = ShortcutRecording()
+        fnRecorder.read(f13, label: "F13")
+        guard fnRecorder.candidate == bare, bare.matchesKeyDown(f13), !fnF13.matchesKeyDown(f13) else { return false }
+        fnRecorder.read(RelayInput(type: .flagsChanged, key: RelayModifier.fn.key, flags: RelayModifier.fn.fullFlag), label: nil)
+        fnRecorder.read(f13, label: "F13")
+        guard fnRecorder.candidate == fnF13, fnF13.matchesKeyDown(f13, observed: [.fn]),
+              !bare.matchesKeyDown(f13, observed: [.fn]) else { return false }
+        let both = RelayShortcut(key: 12, modifiers: [.leftShift, .rightShift])
+        let pair = RelayInput(type: .keyDown, key: 12, flags: 0x20006)
+        let unsided = RelayInput(type: .keyDown, key: 12, flags: 0x20000)
+        guard both.matchesKeyDown(pair), both.matchesKeyDown(unsided),
+              !both.matchesKeyDown(RelayInput(type: .keyDown, key: 12, flags: 0x20002)),
+              !both.matchesKeyDown(unsided, observed: [.rightShift]),
+              both.matchesKeyDown(unsided, observed: [.leftShift, .rightShift]) else { return false }
         let threeModifiers = RelayShortcut(modifiers: [.leftControl, .leftShift, .leftCommand])
         let logitechPress = RelayInput(type: .keyDown, key: UInt16.max, flags: 0x00160000, repeated: true)
         let leftPress = RelayInput(type: .flagsChanged, key: 56, flags: 0x0016010B)
         let rightPress = RelayInput(type: .flagsChanged, key: 60, flags: 0x0016010D)
         var mouseRecorder = ShortcutRecording()
         mouseRecorder.read(logitechPress, label: nil)
-        return bare.matchesKeyDown(RelayInput(type: .keyDown, key: CGKeyCode(kVK_F13), flags: 0x00800000)) &&
-            threeModifiers.matchesKeyDown(logitechPress) &&
+        return threeModifiers.matchesKeyDown(logitechPress) &&
             threeModifiers.matchesModifierPress(leftPress, previous: [.leftControl, .leftCommand]) &&
             !threeModifiers.matchesModifierPress(rightPress, previous: [.leftControl, .leftCommand]) &&
             !threeModifiers.matchesModifierPress(leftPress, previous: [.leftControl, .leftShift, .leftCommand]) &&

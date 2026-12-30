@@ -8,6 +8,37 @@ enum PDFProcessor {
     private static let maxRenderedSide = 8192
     private static let maxRenderedPixels: Int64 = 32_000_000
 
+    // Bound both axes before converting to Int. A minimum zoom can undo the limits
+    // for large-format drawings. Rounding to nearest can exceed the pixel budget too.
+    private static func renderSize(width: CGFloat, height: CGFloat, scale: CGFloat)
+        -> (width: Int, height: Int, scale: CGFloat)? {
+        guard width.isFinite, width > 0, height.isFinite, height > 0,
+              scale.isFinite, scale > 0 else { return nil }
+        let maxSideScale = CGFloat(maxRenderedSide) / max(width, height)
+        let maxAreaScale = sqrt(CGFloat(maxRenderedPixels) / width / height)
+        let zoom = min(scale, maxSideScale, maxAreaScale)
+        guard zoom > 0 else { return nil }
+        let w = width * zoom, h = height * zoom
+        var pixelsWide = max(1, Int(w.rounded()))
+        var pixelsHigh = max(1, Int(h.rounded()))
+        if Int64(pixelsWide) * Int64(pixelsHigh) > maxRenderedPixels {
+            pixelsWide = max(1, Int(w))
+            pixelsHigh = max(1, Int(h))
+        }
+        return (pixelsWide, pixelsHigh, zoom)
+    }
+
+    static func renderSizeSelfTest() -> Bool {
+        guard let wide = renderSize(width: 102_400, height: 100, scale: 2),
+              let square = renderSize(width: 100_000, height: 100_000, scale: 2),
+              let normal = renderSize(width: 100, height: 200, scale: 2) else { return false }
+        return wide.width == maxRenderedSide && wide.height == 8
+            && square.width == 5656 && square.height == 5656
+            && normal.width == 200 && normal.height == 400
+            && renderSize(width: .infinity, height: 100, scale: 2) == nil
+            && renderSize(width: 100, height: 100, scale: .nan) == nil
+    }
+
     nonisolated static func mergePDFs(urls: [URL]) async throws -> URL {
         let merged = PDFDocument()
         for url in urls {
@@ -18,19 +49,25 @@ enum PDFProcessor {
             guard !doc.isLocked else {
                 throw FileProcessError.pdfFailed("\(url.lastPathComponent) 已加密，无法合并。")
             }
+            guard doc.pageCount > 0 else {
+                throw FileProcessError.pdfFailed("\(url.lastPathComponent) 没有可合并的页面。")
+            }
             for idx in 0..<doc.pageCount {
                 try Task.checkCancellation()
-                if let page = doc.page(at: idx) {
-                    merged.insert(page, at: merged.pageCount)
+                guard let page = doc.page(at: idx) else {
+                    throw FileProcessError.pdfFailed("无法读取 \(url.lastPathComponent) 第 \(idx + 1) 页。")
                 }
+                merged.insert(page, at: merged.pageCount)
             }
         }
         guard merged.pageCount > 0 else {
             throw FileProcessError.pdfFailed("没有可合并的 PDF 页面。")
         }
         let outURL = FileProcessorCache.uniqueURL(baseName: "合并文档_\(urls.count)份", ext: "pdf")
-        guard merged.write(to: outURL) else {
+        try Task.checkCancellation()
+        guard merged.write(to: outURL), !Task.isCancelled else {
             try? FileManager.default.removeItem(at: outURL)
+            try Task.checkCancellation()
             throw FileProcessError.pdfFailed("保存合并 PDF 失败。")
         }
         return outURL
@@ -72,18 +109,13 @@ enum PDFProcessor {
                     }
                     let rawBounds = page.bounds(for: .cropBox)
                     let rotated = (page.rotation % 180) != 0
-                    let pageW = max(1, rotated ? rawBounds.height : rawBounds.width)
-                    let pageH = max(1, rotated ? rawBounds.width : rawBounds.height)
-
-                    var effectiveScale = scale
-                    let maxSideScale = CGFloat(maxRenderedSide) / max(pageW, pageH)
-                    if effectiveScale > maxSideScale { effectiveScale = maxSideScale }
-                    let maxPixelScale = sqrt(CGFloat(maxRenderedPixels) / (pageW * pageH))
-                    if effectiveScale > maxPixelScale { effectiveScale = maxPixelScale }
-                    effectiveScale = max(0.1, effectiveScale)
-
-                    let pixelW = max(1, Int((pageW * effectiveScale).rounded()))
-                    let pixelH = max(1, Int((pageH * effectiveScale).rounded()))
+                    guard let (pixelW, pixelH, effectiveScale) = renderSize(
+                        width: rotated ? rawBounds.height : rawBounds.width,
+                        height: rotated ? rawBounds.width : rawBounds.height,
+                        scale: scale
+                    ) else {
+                        throw FileProcessError.pdfFailed("第 \(idx + 1) 页尺寸或缩放比例无效。")
+                    }
                     let colorSpace = CGColorSpaceCreateDeviceRGB()
                     guard let ctx = CGContext(
                         data: nil,
@@ -124,16 +156,19 @@ enum PDFProcessor {
                             subdirectory: batchFolder
                         )
                     }
+                    try Task.checkCancellation()
                     guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
                         throw FileProcessError.pdfFailed("无法创建输出文件 \(destURL.lastPathComponent)")
                     }
                     CGImageDestinationAddImage(dest, image, nil)
                     guard CGImageDestinationFinalize(dest) else {
+                        try? FileManager.default.removeItem(at: destURL)
                         throw FileProcessError.pdfFailed("写入第 \(idx + 1) 页失败。")
                     }
                     return destURL
                 }
                 outputs.append(outURL)
+                try Task.checkCancellation()
             }
             return outputs
         } catch {

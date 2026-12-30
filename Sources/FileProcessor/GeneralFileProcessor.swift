@@ -71,29 +71,26 @@ enum GeneralFileProcessor {
         let fm = FileManager.default
         let stagingDir = FileProcessorCache.processedDirectory
             .appendingPathComponent(".archive_stage_\(UUID().uuidString)", isDirectory: true)
-        let stagingPath = stagingDir.standardizedFileURL.path
-        for url in urls where url.hasDirectoryPath {
-            let inputPath = url.standardizedFileURL.path
-            if stagingPath == inputPath || stagingPath.hasPrefix(inputPath + "/") {
-                throw FileProcessError.unsupportedInput("无法打包包含暂存缓存目录的文件夹。")
-            }
-        }
+        try validateCopySources(urls)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
         var entryNames: [String] = []
         var usedLowerNames = Set<String>()
+        var nextIndex: [String: Int] = [:]
         for url in urls {
             try Task.checkCancellation()
             var name = url.lastPathComponent
-            if usedLowerNames.contains(name.lowercased()) {
+            let key = name.lowercased()
+            if usedLowerNames.contains(key) {
                 let stem = url.hasDirectoryPath ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
                 let ext = url.hasDirectoryPath ? "" : url.pathExtension
-                var idx = 2
+                var idx = nextIndex[key] ?? 2
                 repeat {
                     name = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
                     idx += 1
                 } while usedLowerNames.contains(name.lowercased())
+                nextIndex[key] = idx
             }
             usedLowerNames.insert(name.lowercased())
             let dest = stagingDir.appendingPathComponent(name)
@@ -148,138 +145,31 @@ enum GeneralFileProcessor {
             extraEnv = ["COPYFILE_DISABLE": "1"]
         }
 
-        final class ArchiveProcessBox: @unchecked Sendable {
-            let lock = NSLock()
-            var process: Process?
-            var cancelled = false
-            var resumed = false
-            var errBuffer = Data()
-            static let maxErrBytes = 16_384
-
-            func appendError(_ chunk: Data) {
-                lock.lock()
-                errBuffer.append(chunk)
-                if errBuffer.count > Self.maxErrBytes {
-                    errBuffer.removeFirst(errBuffer.count - Self.maxErrBytes)
-                }
-                lock.unlock()
-            }
-
-            func errorMessage() -> String {
-                lock.lock()
-                let copy = errBuffer
-                lock.unlock()
-                return String(decoding: copy, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-
-            func tryResume() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if resumed { return false }
-                resumed = true
-                return true
-            }
-
-            func cancel() {
-                lock.lock()
-                cancelled = true
-                let proc = process
-                lock.unlock()
-                if let proc, proc.isRunning {
-                    let pid = proc.processIdentifier
-                    proc.terminate()
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
-                        if proc.isRunning && pid > 0 {
-                            kill(pid, SIGKILL)
-                        }
-                    }
-                }
-            }
-
-            func isCancelled() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return cancelled
-            }
-        }
-
-        let box = ArchiveProcessBox()
-        let formatLabel = format.displayName
         do {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    if box.isCancelled() || Task.isCancelled {
-                        if box.tryResume() {
-                            continuation.resume(throwing: CancellationError())
-                        }
-                        return
-                    }
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: executablePath)
-                    process.currentDirectoryURL = stagingDir
-                    process.arguments = arguments
-                    if !extraEnv.isEmpty {
-                        var env = ProcessInfo.processInfo.environment
-                        for (k, v) in extraEnv { env[k] = v }
-                        process.environment = env
-                    }
-                    let errPipe = Pipe()
-                    process.standardError = errPipe
-                    process.standardOutput = FileHandle.nullDevice
-                    process.standardInput = FileHandle.nullDevice
-
-                    box.lock.lock()
-                    box.process = process
-                    box.lock.unlock()
-
-                    let errHandle = errPipe.fileHandleForReading
-                    errHandle.readabilityHandler = { h in
-                        let data = h.availableData
-                        if data.isEmpty {
-                            h.readabilityHandler = nil
-                            return
-                        }
-                        box.appendError(data)
-                    }
-
-                    process.terminationHandler = { proc in
-                        errHandle.readabilityHandler = nil
-                        if let tail = try? errHandle.readToEnd(), !tail.isEmpty {
-                            box.appendError(tail)
-                        }
-                        try? errHandle.close()
-                        guard box.tryResume() else { return }
-                        if box.isCancelled() {
-                            continuation.resume(throwing: CancellationError())
-                        } else if proc.terminationStatus == 0 {
-                            continuation.resume()
-                        } else {
-                            let msg = box.errorMessage()
-                            continuation.resume(throwing: FileProcessError.processFailed(
-                                msg.isEmpty ? "\(formatLabel) 打包失败（退出码 \(proc.terminationStatus)）" : "\(formatLabel) 打包失败：\(msg)"
-                            ))
-                        }
-                    }
-                    do {
-                        try process.run()
-                        if box.isCancelled() {
-                            process.terminate()
-                        }
-                    } catch {
-                        errHandle.readabilityHandler = nil
-                        try? errHandle.close()
-                        if box.tryResume() {
-                            continuation.resume(throwing: FileProcessError.processFailed("无法启动压缩工具：\(error.localizedDescription)"))
-                        }
-                    }
-                }
-            } onCancel: {
-                box.cancel()
-            }
+            try await MediaProcessor.runTool(
+                executable: executablePath, arguments: arguments,
+                workingDirectory: stagingDir, extraEnvironment: extraEnv,
+                label: "\(format.displayName) 打包", progress: { _ in }
+            )
             return outURL
         } catch {
             try? fm.removeItem(at: outURL)
             throw error
+        }
+    }
+
+    // URL.hasDirectoryPath only reflects a trailing slash. Resolve the actual
+    // source directory so aliases of a cache ancestor cannot recurse into staging.
+    private static func validateCopySources(_ urls: [URL]) throws {
+        let cache = FileProcessorCache.processedDirectory.resolvingSymlinksInPath()
+        for url in urls {
+            try Task.checkCancellation()
+            guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { continue }
+            var relationship = FileManager.URLRelationship.other
+            try FileManager.default.getRelationship(&relationship, ofDirectoryAt: url.resolvingSymlinksInPath(), toItemAt: cache)
+            guard relationship == .other else {
+                throw FileProcessError.unsupportedInput("不能处理包含暂存缓存目录的文件夹。")
+            }
         }
     }
 
@@ -288,7 +178,11 @@ enum GeneralFileProcessor {
             throw FileProcessError.unsupportedInput("没有可重命名的文件。")
         }
         let fm = FileManager.default
-        let batchFolder = "renamed_\(Int(Date().timeIntervalSince1970))"
+        try validateCopySources(urls)
+        let batchFolder = "renamed_\(UUID().uuidString)"
+        let directory = FileProcessorCache.processedDirectory.appendingPathComponent(batchFolder, isDirectory: true)
+        var complete = false
+        defer { if !complete { try? fm.removeItem(at: directory) } }
         var outputs: [URL] = []
 
         for (index, url) in urls.enumerated() {
@@ -299,8 +193,9 @@ enum GeneralFileProcessor {
                 stem = stem.replacingOccurrences(of: options.findText, with: options.replaceText)
             }
             if options.useSequentialNumber {
-                let num = options.startNumber + index
-                let formatted = String(format: "%0\(max(1, options.zeroPadDigits))d", num)
+                let (num, overflow) = options.startNumber.addingReportingOverflow(index)
+                guard !overflow else { throw FileProcessError.unsupportedInput("重命名序号超出范围。") }
+                let formatted = String(format: "%0*lld", min(180, max(1, options.zeroPadDigits)), Int64(num))
                 stem = "\(options.prefix)\(stem)\(options.suffix)_\(formatted)"
             } else {
                 stem = "\(options.prefix)\(stem)\(options.suffix)"
@@ -310,6 +205,8 @@ enum GeneralFileProcessor {
             try fm.copyItem(at: url, to: outURL)
             outputs.append(outURL)
         }
+        try Task.checkCancellation()
+        complete = true
         return outputs
     }
 }

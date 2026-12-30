@@ -13,11 +13,11 @@ final class KeyEngine: ObservableObject {
     private static let finalMarker = marker + 1
     private var enabled = false
     @Published private var recording = false
-    var busyForUpdate: Bool { recording || output != nil }
+    var busyForUpdate: Bool { recording || output != nil || !clicks.isEmpty }
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var filtering = false
-    private var router = KeyRouting()
+    private lazy var router = KeyRouting(rules: rules)
     private var devices: IOHIDManager?
     private var systemObservers: [NSObjectProtocol] = []
     private lazy var eventSource = CGEventSource(stateID: .privateState)
@@ -26,7 +26,6 @@ final class KeyEngine: ObservableObject {
     private var clickTask: DispatchWorkItem?
     private var clicks: [KeyRule] = []
     private var pendingConfirmation = false
-    private var activeRules: [KeyRule] { rules.filter(\.enabled) }
 
     init() {
         let defaults = UserDefaults.standard
@@ -83,12 +82,12 @@ final class KeyEngine: ObservableObject {
     private var idleStatus: String {
         guard isRunning else { return enabled ? "等待启动" : "已关闭" }
         if !filtering { return "仅监听，原快捷键也会传给当前应用" }
-        return "已启用 \(activeRules.count) 条规则"
+        return "已启用 \(rules.count(where: \.enabled)) 条规则"
     }
 
     func refresh() {
         guard enabled else { stop(); return }
-        guard !activeRules.isEmpty else {
+        guard rules.contains(where: \.enabled) else {
             uninstall()
             status = "请添加或开启一条映射规则"
             return
@@ -99,7 +98,10 @@ final class KeyEngine: ObservableObject {
             return
         }
         if let tap, CGEvent.tapIsEnabled(tap: tap), filtering {
-            if !recording && output == nil { status = idleStatus }
+            if !recording && output == nil {
+                let message = idleStatus
+                if status != message { status = message }
+            }
             observeRemoval()
             return
         }
@@ -123,7 +125,7 @@ final class KeyEngine: ObservableObject {
 
     // Subscribe to removal only, without opening devices or reading their input.
     private func observeRemoval() {
-        if !activeRules.contains(where: { $0.mode == .hold }) {
+        if !rules.contains(where: { $0.enabled && $0.mode == .hold }) {
             stopObservingRemoval()
             return
         }
@@ -184,7 +186,7 @@ final class KeyEngine: ObservableObject {
     func stop() {
         enabled = false
         uninstall()
-        status = "已关闭"
+        if status != "已关闭" { status = "已关闭" }
     }
 
     private func uninstall() {
@@ -197,7 +199,7 @@ final class KeyEngine: ObservableObject {
         source = nil
         tap = nil
         filtering = false
-        isRunning = false
+        if isRunning { isRunning = false }
     }
 
     private func reset() {
@@ -206,7 +208,7 @@ final class KeyEngine: ObservableObject {
         clicks.removeAll()
         release()
         pendingConfirmation = false
-        router = KeyRouting()
+        router = KeyRouting(rules: rules)
     }
 
     private static var dragging: Bool {
@@ -222,6 +224,8 @@ final class KeyEngine: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isRunning, self.tap === current else { return }
                 if isTimeout {
+                    // A key-up may have been lost while the tap was disabled.
+                    self.reset()
                     CGEvent.tapEnable(tap: current, enable: true)
                     if !CGEvent.tapIsEnabled(tap: current) {
                         self.refresh()
@@ -244,8 +248,7 @@ final class KeyEngine: ObservableObject {
         }
         guard !recording else { return false }
         let input = RelayInput(event)
-        let result = router.read(input, rules: rules, dragging: type == .flagsChanged ||
-                                 type == .keyDown || type == .keyUp ? Self.dragging : false)
+        let result = router.read(input, dragging: Self.dragging)
         for action in result.actions {
             switch action {
             case .click(let rule):
@@ -348,6 +351,6 @@ final class KeyEngine: ObservableObject {
         guard let data = try? JSONEncoder().encode(trigger) else { return false }
         let old = KeyRule.legacy(["relay.trigger.v2": data])
         return old.trigger == trigger && old.command == .command && old.mode == .click &&
-            ShortcutRecording.selfTest() && KeyRouting.selfTest()
+            ShortcutRecording.selfTest() && KeyRouting.selfTest() && GlobalHotkeyCenter.selfTest()
     }
 }

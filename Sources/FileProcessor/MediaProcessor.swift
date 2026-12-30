@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Darwin
 
 enum AudioOutputFormat: String, CaseIterable, Identifiable {
     case mp3
@@ -249,8 +250,13 @@ enum MediaProcessor {
             "-an",
             outURL.path
         ]
-        try await runTool(executable: ffmpeg, arguments: args, progress: progress)
-        return outURL
+        do {
+            try await runTool(executable: ffmpeg, arguments: args, progress: progress)
+            return outURL
+        } catch {
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
+        }
     }
 
     nonisolated static func encodeWebP(
@@ -275,192 +281,197 @@ enum MediaProcessor {
         return path
     }
 
+    // One reader owns stderr for the full lifetime of the child. Consume each
+    // byte once, even when a tool emits an entire metadata field without a newline.
+    private struct ParseState {
+        private static let lineLimit = 1024
+        private var duration: Double?
+        private var buffer = Data()
+        private var recentLines: [String] = []
+        var errorSummary: String { recentLines.joined(separator: " | ") }
+
+        private mutating func append(_ bytes: Data) {
+            if bytes.count >= Self.lineLimit {
+                buffer = Data(bytes.suffix(Self.lineLimit))
+            } else {
+                let overflow = buffer.count + bytes.count - Self.lineLimit
+                if overflow > 0 { buffer.removeFirst(overflow) }
+                buffer.append(bytes)
+            }
+        }
+
+        mutating func processChunk(_ chunk: Data, flushRemainder: Bool = false) -> Double? {
+            var remaining = chunk
+            var reported: Double?
+            while let split = remaining.firstIndex(where: { $0 == 0x0D || $0 == 0x0A }) {
+                append(remaining[..<split])
+                if let value = handleLine() { reported = value }
+                remaining = remaining[(split + 1)...]
+            }
+            append(remaining)
+            if flushRemainder, let value = handleLine() { reported = value }
+            return reported
+        }
+
+        private mutating func handleLine() -> Double? {
+            guard !buffer.isEmpty else { return nil }
+            let line = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            buffer.removeAll(keepingCapacity: true)
+            if !line.isEmpty && !line.hasPrefix("frame=") && !line.hasPrefix("size=") {
+                recentLines.append(line)
+                if recentLines.count > 4 { recentLines.removeFirst() }
+            }
+            if duration == nil, let dur = MediaProcessor.parseTimestamp(after: "Duration: ", in: line), dur > 0 {
+                duration = dur
+            }
+            guard let duration, let cur = MediaProcessor.parseTimestamp(after: "time=", in: line) else { return nil }
+            return min(0.99, max(0, cur / duration))
+        }
+    }
+
+    static func progressParserSelfTest() -> Bool {
+        var state = ParseState()
+        guard state.processChunk(Data("Duration: 00:00:".utf8)) == nil,
+              state.processChunk(Data("10.00\r\nframe=1 time=00:00:02.50\r".utf8)) == 0.25,
+              state.processChunk(Data(repeating: 0x61, count: 64 * 1024)) == nil,
+              state.processChunk(Data("END".utf8), flushRemainder: true) == nil,
+              state.errorSummary.hasSuffix("END"), state.errorSummary.utf8.count <= 1100 else { return false }
+        return parseTimestamp(after: "time=", in: "time=00:60:00.00") == nil
+    }
+
+    private final class ProcessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        // Publish only a running process. Cancellation during launch is handled
+        // after run() returns and gets the same termination timeout as later stops.
+        func didStart(_ proc: Process) {
+            lock.lock()
+            let stopImmediately = cancelled
+            if !stopImmediately { process = proc }
+            lock.unlock()
+            if stopImmediately { terminate(proc) }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let proc = process
+            lock.unlock()
+            if let proc { terminate(proc) }
+        }
+
+        private func terminate(_ proc: Process) {
+            guard proc.isRunning else { return }
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                if proc.isRunning && pid > 0 { kill(pid, SIGKILL) }
+            }
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
     nonisolated static func runTool(
         executable: String,
         arguments: [String],
+        workingDirectory: URL? = nil,
+        extraEnvironment: [String: String] = [:],
+        label: String? = nil,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        final class ProcessBox: @unchecked Sendable {
-            let lock = NSLock()
-            var process: Process?
-            var cancelled = false
-            var resumed = false
-
-            func tryResume() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if resumed { return false }
-                resumed = true
-                return true
-            }
-
-            func cancel() {
-                lock.lock()
-                cancelled = true
-                let proc = process
-                lock.unlock()
-                if let proc, proc.isRunning {
-                    let pid = proc.processIdentifier
-                    proc.terminate()
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
-                        if proc.isRunning && pid > 0 {
-                            kill(pid, SIGKILL)
-                        }
-                    }
-                }
-            }
-
-            func isCancelled() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return cancelled
-            }
-        }
-
-        final class ParseState: @unchecked Sendable {
-            let lock = NSLock()
-            var duration: Double?
-            var buffer = Data()
-            var recentLines: [String] = []
-
-            func processChunk(_ chunk: Data, flushRemainder: Bool) -> Double? {
-                lock.lock()
-                defer { lock.unlock() }
-                buffer.append(chunk)
-                var reported: Double?
-
-                while let splitIdx = buffer.firstIndex(where: { $0 == 0x0D || $0 == 0x0A }) {
-                    let lineData = buffer[..<splitIdx]
-                    buffer.removeSubrange(...splitIdx)
-                    if let r = handleLine(String(decoding: lineData, as: UTF8.self)) {
-                        reported = r
-                    }
-                }
-                if flushRemainder && !buffer.isEmpty {
-                    let tail = String(decoding: buffer, as: UTF8.self)
-                    buffer.removeAll()
-                    if let r = handleLine(tail) {
-                        reported = r
-                    }
-                }
-                return reported
-            }
-
-            private func handleLine(_ line: String) -> Double? {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if !trimmed.isEmpty && !trimmed.hasPrefix("frame=") && !trimmed.hasPrefix("size=") {
-                    recentLines.append(trimmed)
-                    if recentLines.count > 4 {
-                        recentLines.removeFirst(recentLines.count - 4)
-                    }
-                }
-                if duration == nil, let dur = MediaProcessor.parseTimestamp(after: "Duration: ", in: line) {
-                    duration = dur
-                }
-                if let cur = MediaProcessor.parseTimestamp(after: "time=", in: line),
-                   let dur = duration, dur > 0 {
-                    return min(0.99, max(0.0, cur / dur))
-                }
-                return nil
-            }
-
-            func errorSummary() -> String {
-                lock.lock()
-                defer { lock.unlock() }
-                return recentLines.joined(separator: " | ")
-            }
-        }
-
+        try Task.checkCancellation()
         let box = ProcessBox()
-        let toolName = URL(fileURLWithPath: executable).lastPathComponent
-        let drainQueue = DispatchQueue(label: "local.chen.mactoolkit.ffmpeg.stderr")
+        let toolName = label ?? URL(fileURLWithPath: executable).lastPathComponent
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if box.isCancelled() || Task.isCancelled {
-                    if box.tryResume() {
+                // Pipe reads and waiting for exit block, so keep them off Swift's
+                // cooperative pool. Serial draining also orders progress before completion.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard !box.isCancelled else {
                         continuation.resume(throwing: CancellationError())
+                        return
                     }
-                    return
-                }
-
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = arguments
-
-                let stderrPipe = Pipe()
-                process.standardError = stderrPipe
-                process.standardOutput = FileHandle.nullDevice
-                process.standardInput = FileHandle.nullDevice
-
-                box.lock.lock()
-                box.process = process
-                box.lock.unlock()
-
-                let state = ParseState()
-                let readHandle = stderrPipe.fileHandleForReading
-
-                readHandle.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    drainQueue.async {
-                        if data.isEmpty {
-                            handle.readabilityHandler = nil
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executable)
+                    process.arguments = arguments
+                    if let workingDirectory { process.currentDirectoryURL = workingDirectory }
+                    if !extraEnvironment.isEmpty {
+                        process.environment = ProcessInfo.processInfo.environment.merging(extraEnvironment) { _, new in new }
+                    }
+                    let pipe = Pipe()
+                    process.standardError = pipe
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardInput = FileHandle.nullDevice
+                    let ended = DispatchSemaphore(value: 0)
+                    process.terminationHandler = { _ in ended.signal() }
+                    let handle = pipe.fileHandleForReading
+                    defer { try? handle.close() }
+                    do {
+                        try process.run()
+                    } catch {
+                        continuation.resume(throwing: FileProcessError.processFailed("无法启动 \(toolName)：\(error.localizedDescription)"))
+                        return
+                    }
+                    box.didStart(process)
+                    var state = ParseState()
+                    // FileHandle.read(upToCount:) can wait for a full buffer,
+                    // hiding intermediate progress on short transcodes.
+                    var bytes = [UInt8](repeating: 0, count: 16_384)
+                    while true {
+                        let count = bytes.withUnsafeMutableBytes {
+                            Darwin.read(handle.fileDescriptor, $0.baseAddress, $0.count)
+                        }
+                        if count == 0 { break }
+                        if count < 0 {
+                            if errno == EINTR { continue }
+                            let message = String(cString: strerror(errno))
+                            try? handle.close()
+                            box.cancel()
+                            ended.wait()
+                            continuation.resume(throwing: FileProcessError.processFailed("无法读取 \(toolName) 输出：\(message)"))
                             return
                         }
-                        if let reported = state.processChunk(data, flushRemainder: false) {
-                            progress(reported)
-                        }
+                        if let value = state.processChunk(Data(bytes.prefix(count))) { progress(value) }
                     }
-                }
-
-                process.terminationHandler = { proc in
-                    readHandle.readabilityHandler = nil
-                    drainQueue.async {
-                        let remaining = (try? readHandle.readToEnd()) ?? Data()
-                        try? readHandle.close()
-                        if let reported = state.processChunk(remaining, flushRemainder: true) {
-                            progress(reported)
-                        }
-                        guard box.tryResume() else { return }
-                        if box.isCancelled() {
-                            continuation.resume(throwing: CancellationError())
-                        } else if proc.terminationStatus == 0 {
-                            progress(1.0)
-                            continuation.resume()
-                        } else {
-                            let msg = state.errorSummary()
-                            continuation.resume(throwing: FileProcessError.processFailed(
-                                msg.isEmpty ? "\(toolName) 处理失败（退出码 \(proc.terminationStatus)）" : "\(toolName) 失败：\(msg)"
-                            ))
-                        }
-                    }
-                }
-
-                do {
-                    try process.run()
-                    if box.isCancelled() {
-                        process.terminate()
-                    }
-                } catch {
-                    readHandle.readabilityHandler = nil
-                    if box.tryResume() {
-                        continuation.resume(throwing: FileProcessError.processFailed("无法启动 \(toolName)：\(error.localizedDescription)"))
+                    if let value = state.processChunk(Data(), flushRemainder: true) { progress(value) }
+                    ended.wait()
+                    if box.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else if process.terminationStatus == 0 {
+                        progress(1)
+                        continuation.resume()
+                    } else {
+                        let summary = state.errorSummary
+                        continuation.resume(throwing: FileProcessError.processFailed(
+                            summary.isEmpty ? "\(toolName) 处理失败（退出码 \(process.terminationStatus)）" : "\(toolName) 失败：\(summary)"
+                        ))
                     }
                 }
             }
         } onCancel: {
             box.cancel()
         }
+        try Task.checkCancellation()
     }
 
     nonisolated static func parseTimestamp(after prefix: String, in line: String) -> Double? {
         guard let range = line.range(of: prefix) else { return nil }
         let rest = line[range.upperBound...]
         let token = rest.prefix { $0.isNumber || $0 == ":" || $0 == "." }
-        let parts = token.split(separator: ":")
+        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 3,
               let hours = Double(parts[0]),
               let minutes = Double(parts[1]),
-              let seconds = Double(parts[2]) else { return nil }
-        return hours * 3600 + minutes * 60 + seconds
+              let seconds = Double(parts[2]),
+              minutes < 60, seconds < 60 else { return nil }
+        let timestamp = hours * 3600 + minutes * 60 + seconds
+        return timestamp.isFinite ? timestamp : nil
     }
 }

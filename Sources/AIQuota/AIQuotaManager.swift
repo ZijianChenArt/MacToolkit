@@ -5,10 +5,12 @@ import Combine
 
 @MainActor
 final class AIQuotaManager: ObservableObject {
-    @Published private(set) var snapshots: [AIProviderID: AIQuotaSnapshot] = [:]
-    @Published private(set) var isRefreshing = false
-    @Published private(set) var lastRefreshedAt: Date?
-    @Published private(set) var enabledProviders: Set<AIProviderID> = Set(AIProviderID.allCases)
+    // Notify once per state transition. Every objectWillChange also refreshes
+    // the shelf badges and the currently visible canvas on the next main turn.
+    private(set) var snapshots: [AIProviderID: AIQuotaSnapshot] = [:]
+    var isRefreshing: Bool { !refreshTasks.isEmpty }
+    private(set) var lastRefreshedAt: Date?
+    private(set) var enabledProviders: Set<AIProviderID> = Set(AIProviderID.allCases)
     @Published var onlyShowConnected: Bool {
         didSet {
             defaults.set(onlyShowConnected, forKey: "aiQuota.onlyShowConnected")
@@ -27,8 +29,10 @@ final class AIQuotaManager: ObservableObject {
             onVisibilityChange?()
         }
     }
-    @Published var drawerPinnedOpen: Bool {
+    // Read by the shelf only when deciding which drawer to open next.
+    var drawerPinnedOpen: Bool {
         didSet {
+            guard drawerPinnedOpen != oldValue else { return }
             defaults.set(drawerPinnedOpen, forKey: "aiQuota.drawerPinnedOpen")
         }
     }
@@ -40,8 +44,10 @@ final class AIQuotaManager: ObservableObject {
     private var moduleEnabled = false
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
-    private var refreshTask: Task<Void, Never>?
-    private var refreshToken = UUID()
+    private var refreshTasks: [AIProviderID: Task<Void, Never>] = [:]
+    private var refreshingAll = false
+    private var pendingResults: [AIProviderID: AIQuotaSnapshot] = [:]
+    private var publishTask: Task<Void, Never>?
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -52,8 +58,8 @@ final class AIQuotaManager: ObservableObject {
     isolated deinit {
         pollTimer?.invalidate()
         pollTimer = nil
-        refreshTask?.cancel()
-        refreshTask = nil
+        refreshTasks.values.forEach { $0.cancel() }
+        publishTask?.cancel()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -81,18 +87,16 @@ final class AIQuotaManager: ObservableObject {
 
     func setEnabled(_ enabled: Bool) {
         guard moduleEnabled != enabled else { return }
-        moduleEnabled = enabled
-        if enabled {
-            observeWake()
-            refreshNow()
-            rescheduleTimer()
-        } else {
-            stop()
-        }
-        onVisibilityChange?()
+        guard enabled else { stop(); return }
+        moduleEnabled = true
+        observeWake()
+        refreshNow()
+        rescheduleTimer()
     }
 
     func stop() {
+        guard moduleEnabled else { return }
+        objectWillChange.send()
         moduleEnabled = false
         pollTimer?.invalidate()
         pollTimer = nil
@@ -100,10 +104,15 @@ final class AIQuotaManager: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
-        refreshToken = UUID()
-        refreshTask?.cancel()
-        refreshTask = nil
-        isRefreshing = false
+        refreshTasks.values.forEach { $0.cancel() }
+        refreshTasks.removeAll()
+        refreshingAll = false
+        pendingResults.removeAll()
+        publishTask?.cancel()
+        publishTask = nil
+        snapshots.removeAll()
+        lastRefreshedAt = nil
+        onVisibilityChange?()
     }
 
     private func observeWake() {
@@ -114,7 +123,7 @@ final class AIQuotaManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.refreshNow(force: true)
+                self?.refreshNow()
             }
         }
     }
@@ -124,16 +133,22 @@ final class AIQuotaManager: ObservableObject {
     }
 
     func setProviderEnabled(_ provider: AIProviderID, enabled: Bool) {
+        guard enabledProviders.contains(provider) != enabled else { return }
+        objectWillChange.send()
         if enabled {
             enabledProviders.insert(provider)
+            if moduleEnabled { startRefresh(for: provider) }
         } else {
             enabledProviders.remove(provider)
+            refreshTasks.removeValue(forKey: provider)?.cancel()
+            pendingResults[provider] = nil
+            snapshots[provider] = nil
+            if !isRefreshing { applyPendingResults() }
+            if enabledProviders.isEmpty { lastRefreshedAt = nil }
         }
+        if enabledProviders.isEmpty || pollTimer == nil { rescheduleTimer() }
         defaults.set(enabledProviders.map(\.rawValue), forKey: "aiQuota.enabledProviders")
         onVisibilityChange?()
-        if enabled && moduleEnabled {
-            refreshNow(force: true)
-        }
     }
 
     func snapshot(for provider: AIProviderID) -> AIQuotaSnapshot {
@@ -159,6 +174,7 @@ final class AIQuotaManager: ObservableObject {
     }
 
     var statusSummary: String {
+        guard !enabledProviders.isEmpty else { return "未启用任何平台" }
         let count = connectedCount
         if count > 0 {
             let parts = visibleSnapshots.compactMap { snap -> String? in
@@ -176,63 +192,77 @@ final class AIQuotaManager: ObservableObject {
         return "更新于 \(Self.timeFormatter.string(from: lastRefreshedAt))"
     }
 
-    func refreshNow(force: Bool = false) {
-        guard moduleEnabled else { return }
-        if isRefreshing && !force { return }
-        let targets = enabledProviders
-        if targets.isEmpty {
-            snapshots = [:]
-            lastRefreshedAt = Date()
-            onVisibilityChange?()
-            return
-        }
-        refreshTask?.cancel()
-        let token = UUID()
-        refreshToken = token
-        isRefreshing = true
-        refreshTask = Task { [weak self] in
-            var results: [AIProviderID: AIQuotaSnapshot] = [:]
-            await withTaskGroup(of: AIQuotaSnapshot.self) { group in
-                for provider in targets {
-                    group.addTask {
-                        switch provider {
-                        case .codex:       return await AIQuotaProviders.fetchCodex()
-                        case .claude:      return await AIQuotaProviders.fetchClaude()
-                        case .antigravity: return await AIQuotaProviders.fetchAntigravity()
-                        case .gemini:      return await AIQuotaProviders.fetchGemini()
-                        }
-                    }
-                }
-                for await snap in group {
-                    results[snap.provider] = snap
-                }
-            }
+    func refreshNow() {
+        guard moduleEnabled, !enabledProviders.isEmpty, !refreshingAll else { return }
+        // A one-platform configuration refresh must not skip the next scheduled poll.
+        let targets = enabledProviders.subtracting(refreshTasks.keys).subtracting(pendingResults.keys)
+        guard !targets.isEmpty else { return }
+        if !isRefreshing { objectWillChange.send() }
+        refreshingAll = true
+        for provider in targets { startRefresh(for: provider) }
+    }
 
-            guard let self, self.refreshToken == token else { return }
-            self.isRefreshing = false
-            self.refreshTask = nil
+    func refreshAfterConfiguration(for provider: AIProviderID) {
+        guard moduleEnabled, enabledProviders.contains(provider) else { return }
+        objectWillChange.send()
+        startRefresh(for: provider)
+    }
+
+    private func startRefresh(for provider: AIProviderID) {
+        refreshTasks[provider]?.cancel()
+        pendingResults[provider] = nil
+        refreshTasks[provider] = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            self.snapshots = results
-            self.lastRefreshedAt = Date()
-            self.onVisibilityChange?()
+            let result: AIQuotaSnapshot
+            switch provider {
+            case .codex:       result = await AIQuotaProviders.fetchCodex()
+            case .claude:      result = await AIQuotaProviders.fetchClaude()
+            case .antigravity: result = await AIQuotaProviders.fetchAntigravity()
+            case .gemini:      result = await AIQuotaProviders.fetchGemini()
+            }
+            // A replaced request may still return after its successor.
+            guard let self, !Task.isCancelled else { return }
+            self.receive(result)
         }
     }
 
-    func saveCredential(_ value: String, for provider: AIProviderID) {
-        AIQuotaProviders.saveStoredCredential(value, for: provider)
-        refreshNow(force: true)
+    private func receive(_ result: AIQuotaSnapshot) {
+        let isLast = refreshTasks.count == 1
+        if isLast { objectWillChange.send() }
+        refreshTasks[result.provider] = nil
+        pendingResults[result.provider] = result
+        if isLast {
+            applyPendingResults()
+            onVisibilityChange?()
+        } else if publishTask == nil {
+            // Combine near-simultaneous responses without waiting for a slow CLI.
+            publishTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { return }
+                self.publishTask = nil
+                guard !self.pendingResults.isEmpty else { return }
+                self.objectWillChange.send()
+                self.applyPendingResults()
+                self.onVisibilityChange?()
+            }
+        }
     }
 
-    func clearCredential(for provider: AIProviderID) {
-        AIQuotaProviders.deleteStoredCredential(for: provider)
-        refreshNow(force: true)
+    private func applyPendingResults() {
+        if !isRefreshing { refreshingAll = false }
+        publishTask?.cancel()
+        publishTask = nil
+        guard !pendingResults.isEmpty else { return }
+        snapshots.merge(pendingResults) { _, new in new }
+        pendingResults.removeAll()
+        lastRefreshedAt = Date()
     }
 
     private func rescheduleTimer() {
         pollTimer?.invalidate()
         pollTimer = nil
-        guard moduleEnabled else { return }
-        let interval = TimeInterval(max(60, refreshIntervalMinutes * 60))
+        guard moduleEnabled, !enabledProviders.isEmpty else { return }
+        let interval = TimeInterval(max(1, refreshIntervalMinutes)) * 60
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshNow()
@@ -316,6 +346,28 @@ final class AIQuotaManager: ObservableObject {
             return false
         }
 
+        let weeklyOnly = AIQuotaProviders.parseCodexUsage([
+            "rate_limit": ["primary_window": ["limit_window_seconds": 604_800, "used_percent": 47]],
+            "credits": ["balance": 0]
+        ])
+        let swapped = AIQuotaProviders.parseCodexUsage(["rate_limit": [
+            "primary_window": ["limit_window_seconds": 604_800, "used_percent": 47],
+            "secondary_window": ["limit_window_seconds": 18_000, "used_percent": 0]
+        ]])
+        guard case .single(let week) = weeklyOnly.notchGauge(mode: .combined),
+              week.period == .weekly, week.remainingPercent == 53,
+              weeklyOnly.notchGauge(mode: .fiveHour) == .single(week),
+              case .combined(let short, let long) = swapped.notchGauge(mode: .combined),
+              short.remainingPercent == 100, long == week,
+              swapped.notchGauge(mode: .weekly) == .selected(long),
+              swapped.notchGauge(mode: .fiveHour) == .selected(short),
+              case .combined = codex.notchGauge(mode: .combined),
+              case .combined = ag.notchGauge(mode: .combined),
+              case .single = gemini.notchGauge(mode: .combined),
+              AIQuotaSnapshot.notDetected(.codex).notchGauge(mode: .combined) == .unavailable else {
+            return false
+        }
+
         // Verify Claude payload parsing
         let claudePayload: [String: Any] = [
             "five_hour": ["utilization": 88.0],
@@ -323,6 +375,7 @@ final class AIQuotaManager: ObservableObject {
         ]
         let claude = AIQuotaProviders.parseClaudeUsage(claudePayload)
         guard claude.state.hasLivePercentage,
+              case .combined = claude.notchGauge(mode: .combined),
               claude.displayPercent == 12,
               claude.secondaryWindow?.remainingPercent == 34 else {
             return false
@@ -346,6 +399,21 @@ final class AIQuotaManager: ObservableObject {
               !AIQuotaProviders.parseClaudeUsage([:]).state.hasLivePercentage else {
             return false
         }
+
+        // NSNumber bridges JSON booleans to 0/1. Neither type confusion nor
+        // an unrepresentable reset date should produce an active quota.
+        let boolValue = NSNumber(value: true)
+        guard !AIQuotaProviders.parseClaudeUsage(["five_hour": ["utilization": boolValue]]).state.hasLivePercentage,
+              AIQuotaProviders.parseGeminiQuota(["buckets": [["remainingFraction": boolValue]]]) == nil,
+              AIQuotaProviders.parseDate(1e100) == nil else { return false }
+
+        let boundary = AIQuotaProviders.parseCodexUsage(["rate_limit": ["primary_window": ["used_percent": 85]]])
+        let weekly = AIQuotaProviders.parseClaudeUsage(["seven_day": ["utilization": 85.5]])
+        guard let remaining = boundary.displayFraction,
+              AIQuotaLevel.classify(fraction: remaining, lowThresholdPercent: 15) == .low,
+              case .single(let onlyWeek) = weekly.notchGauge(mode: .combined),
+              onlyWeek.period == .weekly,
+              weekly.displayPercent == 15, weekly.summaryLine.contains("周") else { return false }
 
         // Verify case-insensitive prefix & newline sanitization and notDetected Equatable stability
         guard AIQuotaProviders.sanitizeCredential("COOKIE: \"a=1; b=2\"\r\n") == "a=1; b=2",

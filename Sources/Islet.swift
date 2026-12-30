@@ -4,26 +4,28 @@ import Combine
 import ServiceManagement
 
 enum Pane: Int, CaseIterable, Identifiable {
-    case home, scroll, shelf, keys, pin, clipboard, aiQuota, permissions
+    case home, scroll, shelf, keys, pin, clipboard, aiQuota, permissions, duo
     var id: Int { rawValue }
-    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度", "权限管理"][rawValue] }
-    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent", "lock.shield.fill"][rawValue] }
-    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint, .blue][rawValue] }
-    static var modules: [Pane] { [.shelf, .pin, .clipboard, .aiQuota, .scroll, .keys] }
-    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled", "permissions"][rawValue] }
+    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度", "权限管理", "开合动效"][rawValue] }
+    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent", "lock.shield.fill", "laptopcomputer"][rawValue] }
+    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint, .blue, .cyan][rawValue] }
+    static var modules: [Pane] { [.shelf, .pin, .clipboard, .aiQuota, .scroll, .keys, .duo] }
+    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled", "permissions", "duo.enabled"][rawValue] }
 }
 
 @MainActor
 final class IsletModel: ObservableObject {
+    let duo = DuoController()
     let scroll = ScrollEngine()
     let keys = KeyEngine()
     let shelf = ShelfController()
     let screenPin = ScreenPinManager()
-    let clipboard = ClipboardManager()
+    let clipboard: ClipboardManager
+    private let diagnosticStorage: URL?
     let aiQuota = AIQuotaManager()
     let updates = ToolkitUpdates()
     var busyForUpdate: Bool {
-        shelf.count > 0 || shelf.processor.isBusy || screenPin.isCapturing || LANShareServer.shared.isActive || keys.busyForUpdate
+        shelf.transientCount > 0 || shelf.groupTaskActive || shelf.processor.isBusy || screenPin.isCapturing || screenPin.activeCount > 0 || LANShareServer.shared.isActive || keys.busyForUpdate
     }
     private let defaults = UserDefaults.standard
     private var watching: NSKeyValueObservation?
@@ -63,15 +65,26 @@ final class IsletModel: ObservableObject {
         if #available(macOS 27.3, *) { return "系统与 App 保护覆盖" }
         return "辅助功能"
     }
-    init() {
+    init(diagnostics: Bool = false) {
+        let temporary = diagnostics ? FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacToolkit-probe-" + UUID().uuidString, isDirectory: true) : nil
+        diagnosticStorage = temporary
+        clipboard = ClipboardManager(store: ClipboardStore(baseDirectory: temporary))
         defaults.register(defaults: ["mouse.natural": false, "pad.natural": true,
             Pane.scroll.pref: true, Pane.shelf.pref: true, Pane.keys.pref: true,
             Pane.pin.pref: true, Pane.clipboard.pref: true, Pane.aiQuota.pref: true])
         mouseNatural = defaults.bool(forKey: "mouse.natural")
         padNatural = defaults.bool(forKey: "pad.natural")
         modules = Set(Pane.modules.filter { self.defaults.bool(forKey: $0.pref) })
-        for publisher in [scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
-                          shelf.processor.objectWillChange, LANShareServer.shared.objectWillChange,
+        // Settings show busy state, not individual transcode frames or status text.
+        shelf.processor.$isBusy.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &subscriptions)
+        shelf.processor.$isCleaningCache.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &subscriptions)
+        for publisher in [duo.objectWillChange, scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
+                          LANShareServer.shared.objectWillChange,
                           screenPin.objectWillChange, clipboard.objectWillChange, aiQuota.objectWillChange, updates.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
@@ -86,6 +99,11 @@ final class IsletModel: ObservableObject {
         readLogin()
     }
     private func wireModules() {
+        shelf.processor.cacheInUse = { [weak self] in
+            guard let self else { return true }
+            return self.shelf.transientCount > 0 || self.shelf.groupTaskActive || self.screenPin.activeCount > 0 ||
+                self.screenPin.isCapturing || LANShareServer.shared.isActive
+        }
         shelf.clipboardManager = clipboard
         shelf.aiQuotaManager = aiQuota
         shelf.onOpenAIQuotaSettings = { [weak self] in
@@ -97,10 +115,11 @@ final class IsletModel: ObservableObject {
         shelf.processor.onPinImage = { [weak self] url in
             self?.screenPin.pinFile(url)
         }
-        clipboard.onPinImage = { [weak self] image, url in
-            self?.screenPin.pinImage(image, sourceURL: url)
+        clipboard.onPinImage = { [weak self] image, _ in
+            // A clipboard asset can be evicted while a pin or shelf export is still open.
+            self?.screenPin.pinImage(image)
         }
-        clipboard.onSendToShelf = { [weak self] urls in
+        clipboard.onCollectToShelf = { [weak self] urls in
             self?.shelf.addFiles(urls, showShelf: true)
         }
         clipboard.onToggleNotchClipboard = { [weak self] in
@@ -112,11 +131,9 @@ final class IsletModel: ObservableObject {
         clipboard.onHideNotchClipboard = { [weak self] in
             self?.shelf.hideClipboardTab()
         }
-        screenPin.onSendToShelf = { [weak self] urls, showShelf in
-            self?.shelf.addFiles(urls, showShelf: showShelf)
-        }
     }
     private func syncShelfModuleFlags() {
+        screenPin.shelfEnabled = modules.contains(.shelf)
         shelf.setModuleFlags(
             filesEnabled: modules.contains(.shelf),
             clipboardEnabled: modules.contains(.clipboard),
@@ -128,6 +145,9 @@ final class IsletModel: ObservableObject {
     }
     func begin() {
         live = true
+        let base = diagnosticStorage ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        shelf.connectGroups(to: screenPin, directory: base.appendingPathComponent("MacToolkit/MaterialGroups", isDirectory: true))
+        shelf.processor.startCacheMaintenance()
         if !defaults.bool(forKey: "login.initialized") {
             if login || approval {
                 defaults.set(true, forKey: "login.initialized")
@@ -142,14 +162,29 @@ final class IsletModel: ObservableObject {
         }
         legacy = legacyRunning()
         syncShelfModuleFlags()
-        for item in Pane.modules { apply(item) }
+        // One shelf sync suffices at startup. No flags or hotkeys change between modules.
+        screenPin.setEnabled(modules.contains(.pin))
+        clipboard.setEnabled(modules.contains(.clipboard))
+        aiQuota.setEnabled(modules.contains(.aiQuota))
+        shelf.setEnabled(!modules.isDisjoint(with: [.shelf, .clipboard, .aiQuota]))
+        duo.start(enabled: modules.contains(.duo), permission: canCapture)
+        apply(.scroll)
+        apply(.keys)
     }
     func stop() {
+        if let diagnosticStorage {
+            clipboard.store.flush()
+            try? FileManager.default.removeItem(at: diagnosticStorage)
+        }
+        guard live else { return }
         live = false
         watching = nil
+        duo.stop()
+        shelf.snapshotGroupLayouts()
         shelf.processor.stop()
         shelf.stop()
         screenPin.stop()
+        shelf.cleanUpGroupsOnQuit()
         clipboard.stop()
         aiQuota.stop()
         GlobalHotkeyCenter.shared.unregisterAll()
@@ -157,11 +192,15 @@ final class IsletModel: ObservableObject {
         scroll.stop()
     }
     func checkAccess() {
-        canPost = AXIsProcessTrusted() || CGPreflightPostEventAccess()
-        canListen = CGPreflightListenEventAccess()
-        canCapture = CGPreflightScreenCaptureAccess()
-        pasteAccess = NSPasteboard.general.accessBehavior
-        if !needsPost && !needsListen { guidance = "" }
+        let post = AXIsProcessTrusted() || CGPreflightPostEventAccess()
+        let listen = CGPreflightListenEventAccess()
+        let capture = CGPreflightScreenCaptureAccess()
+        let paste = NSPasteboard.general.accessBehavior
+        if canPost != post { canPost = post }
+        if canListen != listen { canListen = listen }
+        if canCapture != capture { canCapture = capture }
+        if pasteAccess != paste { pasteAccess = paste }
+        if !guidance.isEmpty && !needsPost && !needsListen { guidance = "" }
     }
     private func legacyRunning() -> Bool {
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.legacyID).contains { !$0.isTerminated }
@@ -177,12 +216,14 @@ final class IsletModel: ObservableObject {
         scroll.refresh()
         if !legacy { keys.refresh() }
         checkAccess()
+        duo.configure(enabled: modules.contains(.duo), permission: canCapture)
         readLogin()
     }
     func apply(_ item: Pane) {
         guard live else { return }
         let enabled = modules.contains(item)
         switch item {
+        case .duo: duo.configure(enabled: enabled, permission: canCapture)
         case .scroll: scroll.configure(enabled: enabled, mouseNatural: mouseNatural, trackpadNatural: padNatural)
         case .keys: keys.setEnabled(enabled && !legacy)
         case .shelf:
@@ -224,6 +265,7 @@ final class IsletModel: ObservableObject {
         case .shelf: return true
         case .pin: return screenPin.hotkeyRegistered
         case .clipboard: return clipboard.hotkeyRegistered
+        case .duo: return canCapture && duo.hasSensor && duo.hasScreen && duo.error.isEmpty
         case .aiQuota: return true
         default: return false
         }
@@ -253,6 +295,12 @@ final class IsletModel: ObservableObject {
             }
             if short { return clipboard.items.isEmpty ? "已开启" : "\(clipboard.items.count) 条记录" }
             return "快捷键 \(clipboard.hotkey.displayString) 呼出，已记录 \(clipboard.items.count) 条"
+        case .duo:
+            if !canCapture { return "等待录屏权限" }
+            if !duo.hasScreen { return "等待内建屏" }
+            if !duo.error.isEmpty { return short ? "暂时不可用" : duo.error }
+            if !duo.hasSensor { return "未检测到转轴传感器" }
+            return "已开启"
         case .aiQuota:
             return aiQuota.statusSummary
         case .home, .permissions: return ""
@@ -278,10 +326,10 @@ final class IsletModel: ObservableObject {
     func readLogin() {
         let value = SMAppService.mainApp.status
         let changed = login != (value == .enabled) || approval != (value == .requiresApproval)
-        login = value == .enabled
-        approval = value == .requiresApproval
-        if approval { loginHint = "请在系统设置的「登录项与扩展」中允许 Mac 工具集。" }
-        else if changed { loginHint = "" }
+        if login != (value == .enabled) { login = value == .enabled }
+        if approval != (value == .requiresApproval) { approval = value == .requiresApproval }
+        if approval && loginHint.isEmpty { loginHint = "请在系统设置的「登录项与扩展」中允许 Mac 工具集。" }
+        else if !approval && changed { loginHint = "" }
     }
     func changeLogin(_ on: Bool) {
         loginHint = ""
@@ -314,7 +362,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         let args = CommandLine.arguments
         testing = args.contains("--inspect-ui")
         if !testing { migratePreferences() }
-        model = IsletModel()
+        model = IsletModel(diagnostics: testing)
         model.previewAction = { [weak self] in self?.model.shelf.preview() }
         model.aiQuota.onOpenSettings = { [weak self] in self?.open(.aiQuota) }
         model.editRule = { [weak self] rule in
@@ -549,6 +597,13 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         markIconVisible(keysItem)
         keysItem.subtitle = model.status(.keys, short: true)
 
+        let duoItem = menu.addItem(withTitle: Pane.duo.title, action: #selector(openSection(_:)), keyEquivalent: "")
+        duoItem.target = self
+        duoItem.tag = Pane.duo.rawValue
+        duoItem.image = ToolkitIcons.menuBadgeImage(for: .duo)
+        markIconVisible(duoItem)
+        duoItem.subtitle = model.status(.duo, short: true)
+
         // Section 3: Updates, Settings, Quit.
         menu.addItem(.separator())
         if let ver = model.updates.availableVersion {
@@ -563,7 +618,8 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         permissions.tag = Pane.permissions.rawValue
         permissions.image = Self.menuTemplateIcon(symbol: "lock.shield")
         markIconVisible(permissions)
-        if model.missingPermissions > 0 { permissions.subtitle = "有 \(model.missingPermissions) 项待处理" }
+        let missing = model.missingPermissions
+        if missing > 0 { permissions.subtitle = "有 \(missing) 项待处理" }
         let settingsItem = menu.addItem(withTitle: "设置…", action: #selector(openGeneral), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = Self.menuTemplateIcon(symbol: "gearshape")
@@ -725,13 +781,22 @@ struct IsletMain {
                 ("fileProcessor", FileProcessorCoordinator.selfTest()),
                 ("screenPin", ScreenPinManager.selfTest()),
                 ("clipboard", ClipboardManager.selfTest()),
-                ("aiQuota", AIQuotaManager.selfTest())
+                ("aiQuota", AIQuotaManager.selfTest()),
+                ("duo", DuoMotion.selfTest())
             ]
             checks.forEach { print($0.0, $0.1 ? "PASS" : "FAILED") }
             exit(checks.allSatisfy { $0.1 } ? 0 : 1)
         }
+        if args.contains("--duo-status") {
+            _ = NSApplication.shared
+            let enabled = UserDefaults.standard.bool(forKey: Pane.duo.pref)
+            print("duo", enabled, "capture", CGPreflightScreenCaptureAccess(),
+                  "display", DuoSession.builtIn != nil, "sensor", DuoHinge() != nil)
+            return
+        }
         if args.contains("--status") {
-            let m = IsletModel()
+            let m = IsletModel(diagnostics: true)
+            defer { m.stop() }
             print("login",m.login,"approval",m.approval,"post",m.canPost,"listen",m.canListen,"rules",m.keys.rules.count)
             return
         }

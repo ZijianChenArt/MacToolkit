@@ -26,9 +26,7 @@ extension IsletModel {
     }
 
     var permissionChecks: [PermissionCheck] {
-        let usesPanel = !modules.isDisjoint(with: [.shelf, .clipboard, .aiQuota])
-        let needsCapture = !canCapture && (modules.contains(.pin) ||
-            (usesPanel && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency))
+        let needsCapture = !canCapture && (modules.contains(.pin) || modules.contains(.duo))
         let pasteStatus: String
         switch pasteAccess {
         case .alwaysAllow: pasteStatus = "始终允许"
@@ -37,7 +35,7 @@ extension IsletModel {
         default: pasteStatus = "系统默认"
         }
         return [
-            PermissionCheck(title: "录屏与系统录音", detail: "用于截图和面板背景取色。取色时不保存图像。", status: canCapture ? "已允许" : "未允许", missing: needsCapture, allowed: canCapture) { [weak self] in
+            PermissionCheck(title: "录屏与系统录音", detail: "用于截图和开合动效。动效画面不保存。", status: canCapture ? "已允许" : "未允许", missing: needsCapture, allowed: canCapture) { [weak self] in
                 self?.openCaptureAccess()
             },
             PermissionCheck(title: accessName, detail: "调整滚动方向、发送映射按键和自动粘贴。", status: canPost ? "已允许" : "未允许", missing: needsPost, allowed: canPost) { [weak self] in

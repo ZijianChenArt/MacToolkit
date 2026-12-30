@@ -20,14 +20,40 @@ final class FileProcessorCoordinator: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var activeTaskID: UInt64 = 0
 
-    init() {
-        Task.detached(priority: .utility) {
-            FileProcessorCache.cleanupExpired()
-        }
-        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
-            Task.detached(priority: .utility) {
-                FileProcessorCache.cleanupExpired()
+    var cacheInUse: () -> Bool = { false }
+    @Published private(set) var isCleaningCache = false
+    var canCleanCache: Bool { !isBusy && !isCleaningCache && !cacheInUse() }
+
+    // Only the running app owns cache maintenance. UI probes and test controllers
+    // must never purge the running app's files or keep a scheduled timer alive.
+    func startCacheMaintenance() {
+        guard cleanupTimer == nil else { return }
+        cleanCache(expiredOnly: true)
+        let timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                self.cleanCache(expiredOnly: true)
             }
+        }
+        timer.tolerance = 120
+        cleanupTimer = timer
+    }
+
+    func cleanCache(expiredOnly: Bool, completion: (() -> Void)? = nil) {
+        guard canCleanCache else { return }
+        let cutoff = Date().addingTimeInterval(expiredOnly ? -FileProcessorCache.maxAgeSeconds : 0)
+        isCleaningCache = true
+        if !expiredOnly {
+            lastProcessedURLs = []
+            clearStatusWork?.cancel()
+            statusMessage = nil
+        }
+        Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                FileProcessorCache.cleanup(olderThan: cutoff)
+            }.value
+            self?.isCleaningCache = false
+            completion?()
         }
     }
 
@@ -37,12 +63,13 @@ final class FileProcessorCoordinator: ObservableObject {
         activeTask = nil
         isBusy = false
         progress = nil
+        let ownsCache = cleanupTimer != nil
         cleanupTimer?.invalidate()
         cleanupTimer = nil
         clearStatusWork?.cancel()
         clearStatusWork = nil
         LANShareServer.shared.stop()
-        FileProcessorCache.cleanupOnExit()
+        if ownsCache { FileProcessorCache.cleanupOnExit() }
     }
 
     func copyLastResult() {
@@ -87,7 +114,7 @@ final class FileProcessorCoordinator: ObservableObject {
                 [try await GeneralFileProcessor.cleanZip(urls: urls)]
             }
 
-        case .convertFormat, .compressSize, .pinImage:
+        case .convertFormat, .compressSize, .pinImage, .makeGroup, .addToGroup, .showPins, .collectPins:
             break
         }
     }
@@ -122,47 +149,50 @@ final class FileProcessorCoordinator: ObservableObject {
         }
     }
 
-    func convertVideo(url: URL, to target: VideoFormatTarget) {
+    func convertVideos(urls: [URL], to target: VideoFormatTarget) {
+        guard !urls.isEmpty else { return }
         if isBusy {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
         switch target {
         case .mp4:
-            runMediaTask(label: "正在转为 MP4…", input: url, showSizeDelta: true) { report in
+            runMediaBatchTask(label: "正在转为 MP4…", inputs: urls, showSizeDelta: true) { url, report in
                 try await MediaProcessor.convertToMP4(url: url, progress: report)
             }
         case .gif:
-            runMediaTask(label: "正在转为 GIF…", input: url, showSizeDelta: true) { report in
+            runMediaBatchTask(label: "正在转为 GIF…", inputs: urls, showSizeDelta: true) { url, report in
                 try await MediaProcessor.videoToGIF(url: url, progress: report)
             }
         case .mp3:
-            runMediaTask(label: "正在提取 MP3…", input: url, showSizeDelta: false) { report in
+            runMediaBatchTask(label: "正在提取 MP3…", inputs: urls, showSizeDelta: false) { url, report in
                 try await MediaProcessor.extractAudio(url: url, format: .mp3, progress: report)
             }
         case .wav:
-            runMediaTask(label: "正在提取 WAV…", input: url, showSizeDelta: false) { report in
+            runMediaBatchTask(label: "正在提取 WAV…", inputs: urls, showSizeDelta: false) { url, report in
                 try await MediaProcessor.extractAudio(url: url, format: .wav, progress: report)
             }
         }
     }
 
-    func compressVideo(url: URL, preset: VideoCompressPreset, mute: Bool) {
+    func compressVideos(urls: [URL], preset: VideoCompressPreset, mute: Bool) {
+        guard !urls.isEmpty else { return }
         if isBusy {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
-        runMediaTask(label: "正在压缩视频…", input: url, showSizeDelta: true) { report in
+        runMediaBatchTask(label: "正在压缩视频…", inputs: urls, showSizeDelta: true) { url, report in
             try await MediaProcessor.compressVideo(url: url, preset: preset, mute: mute, progress: report)
         }
     }
 
-    func convertAudio(url: URL, to format: AudioOutputFormat) {
+    func convertAudios(urls: [URL], to format: AudioOutputFormat) {
+        guard !urls.isEmpty else { return }
         if isBusy {
             showTransientStatus("正在处理上一个任务，请稍候", error: true)
             return
         }
-        runMediaTask(label: "正在转为 \(format.displayName)…", input: url, showSizeDelta: false) { report in
+        runMediaBatchTask(label: "正在转为 \(format.displayName)…", inputs: urls, showSizeDelta: false) { url, report in
             try await MediaProcessor.extractAudio(url: url, format: format, progress: report)
         }
     }
@@ -196,13 +226,8 @@ final class FileProcessorCoordinator: ObservableObject {
         activeTask = Task { [weak self] in
             do {
                 let outputs = try await work()
-                guard let self, self.activeTaskID == taskID else { return }
-                guard !Task.isCancelled else {
-                    self.activeTask = nil
-                    self.isBusy = false
-                    self.progress = nil
-                    self.statusMessage = nil
-                    self.isError = false
+                guard let self, self.activeTaskID == taskID, !Task.isCancelled else {
+                    FileProcessorCache.discardOutputs(outputs)
                     return
                 }
                 self.activeTask = nil
@@ -211,7 +236,9 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.lastProcessedURLs = outputs
                 if !outputs.isEmpty { self.onOutputsReady?(outputs) }
                 let summary: String
-                if skipLarger && outputs.count < inputs.count {
+                if skipLarger && outputs.isEmpty {
+                    summary = "图片未变小，可换档或调整尺寸重试"
+                } else if skipLarger && outputs.count < inputs.count {
                     summary = "压缩完成 \(outputs.count) 项，跳过 \(inputs.count - outputs.count) 项未变小的图片"
                 } else if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: inputs, outputs: outputs) {
                     summary = "完成 · \(delta)"
@@ -238,12 +265,13 @@ final class FileProcessorCoordinator: ObservableObject {
         }
     }
 
-    private func runMediaTask(
+    private func runMediaBatchTask(
         label: String,
-        input: URL,
+        inputs: [URL],
         showSizeDelta: Bool = false,
-        work: @escaping @Sendable (@escaping @Sendable (Double) -> Void) async throws -> URL
+        work: @escaping @Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL
     ) {
+        guard !inputs.isEmpty else { return }
         clearStatusWork?.cancel()
         activeTaskID &+= 1
         let taskID = activeTaskID
@@ -257,47 +285,59 @@ final class FileProcessorCoordinator: ObservableObject {
             func shouldReport(_ pct: Int) -> Bool {
                 lock.lock()
                 defer { lock.unlock() }
-                if pct == lastPct { return false }
+                if pct <= lastPct { return false }
                 lastPct = pct
                 return true
             }
         }
         let gate = ProgressGate()
-        let onProgress: @Sendable (Double) -> Void = { [weak self] value in
-            let pct = Int((value * 100).rounded())
-            guard gate.shouldReport(pct) else { return }
-            Task { @MainActor in
-                guard let self, self.activeTaskID == taskID, self.isBusy else { return }
-                self.progress = value
-                self.statusMessage = "\(label) \(pct)%"
-            }
-        }
+        let total = inputs.count
         activeTask = Task { [weak self] in
+            var outputs: [URL] = []
             do {
-                let output = try await work(onProgress)
-                guard let self, self.activeTaskID == taskID else { return }
-                guard !Task.isCancelled else {
-                    self.activeTask = nil
-                    self.isBusy = false
-                    self.progress = nil
-                    self.statusMessage = nil
-                    self.isError = false
+                for (index, input) in inputs.enumerated() {
+                    try Task.checkCancellation()
+                    let onProgress: @Sendable (Double) -> Void = { [weak self] value in
+                        guard value.isFinite else { return }
+                        let combined = (Double(index) + min(1.0, max(0.0, value))) / Double(total)
+                        let pct = Int((combined * 100).rounded())
+                        guard gate.shouldReport(pct) else { return }
+                        Task { @MainActor in
+                            guard let self, self.activeTaskID == taskID, self.isBusy else { return }
+                            guard combined >= (self.progress ?? 0) else { return }
+                            self.progress = combined
+                            if total > 1 {
+                                self.statusMessage = "\(label) (\(index + 1)/\(total)) \(pct)%"
+                            } else {
+                                self.statusMessage = "\(label) \(pct)%"
+                            }
+                        }
+                    }
+                    let output = try await work(input, onProgress)
+                    outputs.append(output)
+                }
+                try Task.checkCancellation()
+                guard let self, self.activeTaskID == taskID else {
+                    FileProcessorCache.discardOutputs(outputs)
                     return
                 }
                 self.activeTask = nil
                 self.isBusy = false
                 self.progress = nil
-                self.lastProcessedURLs = [output]
-                self.onOutputsReady?([output])
+                self.lastProcessedURLs = outputs
+                if !outputs.isEmpty { self.onOutputsReady?(outputs) }
                 let summary: String
-                if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: [input], outputs: [output]) {
+                if showSizeDelta, let delta = await Self.formatByteDeltaAsync(inputs: inputs, outputs: outputs) {
                     summary = "完成 · \(delta)"
+                } else if outputs.count == 1, let first = outputs.first {
+                    summary = "完成：\(first.lastPathComponent)"
                 } else {
-                    summary = "完成：\(output.lastPathComponent)"
+                    summary = "处理完成（\(outputs.count) 项）"
                 }
                 guard self.activeTaskID == taskID else { return }
                 self.showTransientStatus(summary, error: false)
             } catch is CancellationError {
+                FileProcessorCache.discardOutputs(outputs)
                 guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
@@ -305,6 +345,7 @@ final class FileProcessorCoordinator: ObservableObject {
                 self.statusMessage = nil
                 self.isError = false
             } catch {
+                FileProcessorCache.discardOutputs(outputs)
                 guard let self, self.activeTaskID == taskID else { return }
                 self.activeTask = nil
                 self.isBusy = false
@@ -335,7 +376,7 @@ final class FileProcessorCoordinator: ObservableObject {
         }.value
     }
 
-    private func showTransientStatus(_ message: String, error: Bool, duration: TimeInterval = 3.5) {
+    func showTransientStatus(_ message: String, error: Bool, duration: TimeInterval = 3.5) {
         clearStatusWork?.cancel()
         statusMessage = message
         isError = error
@@ -364,7 +405,9 @@ final class FileProcessorCoordinator: ObservableObject {
         let pdf1 = URL(fileURLWithPath: "/tmp/a.pdf")
         let pdf2 = URL(fileURLWithPath: "/tmp/b.pdf")
         let mp4 = URL(fileURLWithPath: "/tmp/clip.mp4")
+        let mov = URL(fileURLWithPath: "/tmp/clip2.mov")
         let mp3 = URL(fileURLWithPath: "/tmp/song.mp3")
+        let wav = URL(fileURLWithPath: "/tmp/song2.wav")
         let txt = URL(fileURLWithPath: "/tmp/note.txt")
         let cloudImg = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/test.png")
 
@@ -374,24 +417,28 @@ final class FileProcessorCoordinator: ObservableObject {
               FileTypeDetector.category(for: [pdf1]) == .singlePDF,
               FileTypeDetector.category(for: [pdf1, pdf2]) == .multiPDF,
               FileTypeDetector.category(for: [mp4]) == .video,
+              FileTypeDetector.category(for: [mp4, mov]) == .video,
               FileTypeDetector.category(for: [mp3]) == .audio,
+              FileTypeDetector.category(for: [mp3, wav]) == .audio,
               FileTypeDetector.category(for: [txt]) == .general else {
             return false
         }
-        let allSamples: [[URL]] = [[png], [png, jpg], [pdf1], [pdf1, pdf2], [mp4], [mp3], [txt]]
+        let allSamples: [[URL]] = [[png], [png, jpg], [pdf1], [pdf1, pdf2], [mp4], [mp4, mov], [mp3], [mp3, wav], [txt]]
         guard allSamples.allSatisfy({ FileTypeDetector.actions(for: $0).contains(.cleanZip) }),
               FileTypeDetector.actions(for: [png]) == [.convertFormat, .compressSize, .pinImage, .cleanZip],
               FileTypeDetector.actions(for: [png, jpg]) == [.convertFormat, .compressSize, .cleanZip],
               FileTypeDetector.actions(for: [pdf1]) == [.splitPDFToImages, .cleanZip],
               FileTypeDetector.actions(for: [pdf1, pdf2]) == [.mergePDF, .cleanZip],
               FileTypeDetector.actions(for: [mp4]) == [.convertFormat, .compressSize, .cleanZip],
+              FileTypeDetector.actions(for: [mp4, mov]) == [.convertFormat, .compressSize, .cleanZip],
               FileTypeDetector.actions(for: [mp3]) == [.convertFormat, .cleanZip],
+              FileTypeDetector.actions(for: [mp3, wav]) == [.convertFormat, .cleanZip],
               FileTypeDetector.actions(for: [txt]) == [.cleanZip],
               FileTypeDetector.drawerMode(for: .convertFormat, urls: [png]) == .imageFormat,
               FileTypeDetector.drawerMode(for: .compressSize, urls: [png]) == .imageCompress,
               FileTypeDetector.drawerMode(for: .convertFormat, urls: [mp4]) == .videoFormat,
-              FileTypeDetector.drawerMode(for: .compressSize, urls: [mp4]) == .videoCompress,
-              FileTypeDetector.drawerMode(for: .convertFormat, urls: [mp3]) == .audioFormat,
+              FileTypeDetector.drawerMode(for: .compressSize, urls: [mp4, mov]) == .videoCompress,
+              FileTypeDetector.drawerMode(for: .convertFormat, urls: [mp3, wav]) == .audioFormat,
               FileTypeDetector.drawerMode(for: .cleanZip, urls: [png]) == .archiveFormat,
               FileTypeDetector.drawerMode(for: .cleanZip, urls: [txt]) == .archiveFormat,
               FileTypeDetector.drawerMode(for: .pinImage, urls: [png]) == nil else {
@@ -399,7 +446,8 @@ final class FileProcessorCoordinator: ObservableObject {
         }
 
         // 3. Timestamp parsing & QR generation
-        guard MediaProcessor.parseTimestamp(after: "time=", in: "frame=12 time=00:01:23.50 bitrate=100k") == 83.5,
+        guard PDFProcessor.renderSizeSelfTest(), MediaProcessor.progressParserSelfTest(),
+              MediaProcessor.parseTimestamp(after: "time=", in: "frame=12 time=00:01:23.50 bitrate=100k") == 83.5,
               MediaProcessor.parseTimestamp(after: "Duration: ", in: "  Duration: 00:02:00.00, start: 0.0") == 120.0,
               LANShareServer.generateQRCode(for: "lan-share-test-payload") != nil else {
             return false

@@ -41,7 +41,7 @@ enum AIProviderID: String, CaseIterable, Identifiable, Codable {
         case .codex:       return "自动探测本机 Codex 登录态（~/.codex/auth.json）"
         case .claude:      return "自动探测 Claude Code 登录态或粘贴会话凭证"
         case .antigravity: return "通过官方 agy CLI 自动读取实时额度（共享 Antigravity App 登录态）"
-        case .gemini:      return "通过 Gemini CLI（~/.gemini/oauth_creds.json）读取额度"
+        case .gemini:      return "Gemini CLI 登录文件 ~/.gemini/oauth_creds.json"
         }
     }
 }
@@ -66,14 +66,41 @@ enum AIQuotaConnectionState: Equatable {
     }
 }
 
+enum NotchQuotaMode: String, CaseIterable {
+    case combined, fiveHour, weekly
+
+    var title: String {
+        switch self {
+        case .combined: "合并显示"
+        case .fiveHour: "仅 5 小时"
+        case .weekly: "仅本周"
+        }
+    }
+}
+
+enum NotchQuotaGauge: Equatable {
+    case unavailable
+    case single(AIQuotaWindow)
+    case selected(AIQuotaWindow)
+    case combined(fiveHour: AIQuotaWindow, weekly: AIQuotaWindow)
+}
+
 struct AIQuotaWindow: Equatable {
+    enum Period: String {
+        case fiveHour = "5 小时"
+        case weekly = "本周"
+    }
+
     let label: String
     /// Remaining percentage in range 0.0 ... 1.0
     let remainingFraction: Double
     let resetDate: Date?
+    // Model buckets (e.g. Pro and Flash) are not time windows.
+    var period: Period? = nil
 
     var remainingPercent: Int {
-        Int((min(1.0, max(0.0, remainingFraction)) * 100.0).rounded())
+        // Recover a half-percent boundary lost when dividing by 100 (e.g. 14.5).
+        Int((min(1.0, max(0.0, remainingFraction)) * 100.0).nextUp.rounded())
     }
 
     var shortTag: String {
@@ -87,7 +114,7 @@ struct AIQuotaWindow: Equatable {
         guard let resetDate else { return nil }
         let interval = resetDate.timeIntervalSinceNow
         guard interval > 0 else { return "即将" }
-        let totalMinutes = Int(interval / 60)
+        guard let totalMinutes = Int(exactly: (interval / 60).rounded(.down)) else { return nil }
         if totalMinutes < 60 {
             return "\(max(1, totalMinutes))m"
         }
@@ -102,21 +129,8 @@ struct AIQuotaWindow: Equatable {
     }
 
     var formattedCountdown: String? {
-        guard let resetDate else { return nil }
-        let interval = resetDate.timeIntervalSinceNow
-        guard interval > 0 else { return "即将重置" }
-        let totalMinutes = Int(interval / 60)
-        if totalMinutes < 60 {
-            return "\(max(1, totalMinutes))m 后重置"
-        }
-        let hours = totalMinutes / 60
-        let mins = totalMinutes % 60
-        if hours < 24 {
-            return mins > 0 ? "\(hours)h\(mins)m 后重置" : "\(hours)h 后重置"
-        }
-        let days = hours / 24
-        let remHours = hours % 24
-        return remHours > 0 ? "\(days)天\(remHours)h 后重置" : "\(days)天 后重置"
+        guard let text = shortCountdown else { return nil }
+        return text == "即将" ? "即将重置" : "\(text) 后重置"
     }
 }
 
@@ -139,8 +153,25 @@ struct AIQuotaSnapshot: Identifiable, Equatable {
     }
 
     var displayPercent: Int? {
-        guard let f = displayFraction else { return nil }
-        return Int((f * 100.0).rounded())
+        (primaryWindow ?? secondaryWindow)?.remainingPercent
+    }
+
+    func notchGauge(mode: NotchQuotaMode) -> NotchQuotaGauge {
+        guard state.hasLivePercentage, let first = primaryWindow ?? secondaryWindow else {
+            return .unavailable
+        }
+        // A single limit owns the whole ring, irrespective of the preferred mode.
+        guard let a = primaryWindow, let b = secondaryWindow,
+              let aPeriod = a.period, let bPeriod = b.period, aPeriod != bPeriod else {
+            return .single(first)
+        }
+        let fiveHour = aPeriod == .fiveHour ? a : b
+        let weekly = aPeriod == .weekly ? a : b
+        switch mode {
+        case .combined: return .combined(fiveHour: fiveHour, weekly: weekly)
+        case .fiveHour: return .selected(fiveHour)
+        case .weekly: return .selected(weekly)
+        }
     }
 
     var summaryLine: String {
@@ -154,8 +185,8 @@ struct AIQuotaSnapshot: Identifiable, Equatable {
                 return "\(fmt(primary)) · \(fmt(secondary))"
             }
             var parts: [String] = []
-            if let pct = displayPercent {
-                parts.append("剩 \(pct)%")
+            if let window = primaryWindow ?? secondaryWindow {
+                parts.append("\(window.shortTag) 剩 \(window.remainingPercent)%")
             }
             if let cd = primaryWindow?.formattedCountdown ?? secondaryWindow?.formattedCountdown {
                 parts.append(cd)
@@ -192,9 +223,8 @@ enum AIQuotaLevel {
     case low
 
     static func classify(fraction: Double, lowThresholdPercent: Int) -> AIQuotaLevel {
-        let pct = fraction * 100.0
-        if pct <= Double(lowThresholdPercent) { return .low }
-        if pct <= Double(min(50, max(lowThresholdPercent + 15, 30))) { return .warning }
+        if fraction <= Double(lowThresholdPercent) / 100 { return .low }
+        if fraction <= Double(min(50, max(lowThresholdPercent + 15, 30))) / 100 { return .warning }
         return .normal
     }
 

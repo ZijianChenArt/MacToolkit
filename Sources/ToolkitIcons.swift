@@ -124,6 +124,7 @@ enum ToolkitIcons {
         case .scroll:    return (0x2C8FFF, 0x0066E6)
         case .keys:      return (0x6D6AF8, 0x4942DC)
         case .aiQuota:   return (0x22C58B, 0x0D9468)
+        case .duo:       return (0x51BCFF, 0x3058CC)
         }
     }
 
@@ -166,6 +167,23 @@ enum ToolkitIcons {
         case .scroll:    drawAppleMouse(in: cg)
         case .keys:      drawKeyboard(in: cg)
         case .aiQuota:   drawQuotaGauge(in: cg)
+        case .duo:
+            cg.setLineWidth(6)
+            cg.setLineJoin(.round)
+            cg.setLineCap(.round)
+            cg.addPath(CGPath(roundedRect: CGRect(x: 22, y: 27, width: 56, height: 39),
+                              cornerWidth: 5, cornerHeight: 5, transform: nil))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: 15, y: 72))
+            cg.addLine(to: CGPoint(x: 85, y: 72))
+            cg.strokePath()
+            for (i, width) in [24, 31, 38].enumerated() {
+                cg.setStrokeColor(NSColor.white.withAlphaComponent(0.35 + CGFloat(i) * 0.29).cgColor)
+                cg.setLineWidth(3.5)
+                cg.move(to: CGPoint(x: 50 - width / 2, y: 38 + 8*i))
+                cg.addLine(to: CGPoint(x: 50 + width / 2, y: 38 + 8*i))
+                cg.strokePath()
+            }
         }
     }
 

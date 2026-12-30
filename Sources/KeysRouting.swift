@@ -41,8 +41,14 @@ struct KeyRouting {
     private var pressed: [CGKeyCode: KeyRule] = [:]
     private var consumed: Set<CGKeyCode> = []
     private var chordUsed = false
+    private let candidates: [CGKeyCode: [KeyRule]]
 
-    mutating func read(_ input: RelayInput, rules: [KeyRule], dragging: Bool = false) -> Result {
+    init(rules: [KeyRule]) {
+        // Modifier-only rules also receive the synthetic key used by Options+.
+        candidates = Dictionary(grouping: rules.filter(\.enabled)) { $0.trigger.key ?? .max }
+    }
+
+    mutating func read(_ input: RelayInput, dragging: @autoclosure () -> Bool = false) -> Result {
         var result = Result()
         switch input.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -57,12 +63,14 @@ struct KeyRouting {
             previous = input.held
             previousFlags = input.flags & RelayModifier.sharedFlags
             if input.modifiersCleared { chordUsed = false }
-            if dragging { chordUsed = !input.modifiersCleared }
             // Release as soon as a required modifier leaves a held combination.
             for (code, rule) in pressed where rule.mode == .hold && !rule.trigger.stillHeld(input) {
                 pressed.removeValue(forKey: code)
                 result.actions.append(.release(rule.id))
             }
+            guard let modifierRules = candidates[.max] else { break }
+            let dragging = dragging()
+            if dragging { chordUsed = !input.modifiersCleared }
             if let current = chord {
                 if current.mode == .hold {
                     if dragging || !current.trigger.stillHeld(input) {
@@ -80,8 +88,8 @@ struct KeyRouting {
                 }
             }
             guard !dragging, !chordUsed, chord == nil, !input.modifiersCleared else { break }
-            let matches = rules.filter { rule in
-                guard rule.enabled, rule.trigger.key == nil else { return false }
+            let matches = modifierRules.filter { rule in
+                guard rule.trigger.key == nil else { return false }
                 if rule.trigger.matchesModifierPress(input, previous: prior) { return true }
                 // Some utilities emit only flagsChanged with no sided key code.
                 return previousFlags & ~priorFlags != 0 && previousFlags == rule.trigger.shared &&
@@ -99,19 +107,18 @@ struct KeyRouting {
                 result.consume = true
                 break
             }
-            if dragging { break }
-            let matches = rules.filter {
-                $0.enabled && $0.trigger.matchesKeyDown(input, observed: previous)
-            }
             if input.key != UInt16.max {
                 chordUsed = !input.modifiersCleared
                 if let current = chord, current.mode == .click { chord = nil }
             }
+            // A normal keystroke should not query global mouse state or scan unrelated rules.
+            guard let rules = candidates[input.key] else { break }
+            let matches = rules.filter { $0.trigger.matchesKeyDown(input, observed: previous) }
+            guard let rule = matches.first, !dragging() else { break }
             guard matches.count <= 1 else {
                 result.actions.append(.ambiguous)
                 break
             }
-            guard let rule = matches.first else { break }
             if input.key == UInt16.max {
                 // Options+ may use a synthetic repeated key with no ordinary main key.
                 guard chord?.id != rule.id else {
@@ -130,15 +137,16 @@ struct KeyRouting {
             result.consume = true
             if rule.mode == .hold { result.actions.append(.hold(rule)) }
         case .keyUp:
-            result.consume = consumed.remove(input.key) != nil
+            guard consumed.remove(input.key) != nil else { break }
+            result.consume = true
             var rule = pressed.removeValue(forKey: input.key)
-            if input.key == UInt16.max, result.consume {
+            if input.key == UInt16.max {
                 rule = chord
                 chord = nil
             }
             if let rule {
                 if rule.mode == .hold { result.actions.append(.release(rule.id)) }
-                else if !dragging { result.actions.append(.click(rule)) }
+                else if !dragging() { result.actions.append(.click(rule)) }
             }
         default:
             break
@@ -151,10 +159,10 @@ struct KeyRouting {
         let left = RelayShortcut(modifiers: [.leftControl, .leftShift, .leftCommand])
         let physical = KeyRule(trigger: left, command: .command)
         let second = KeyRule(trigger: .trigger, command: left, mode: .hold)
-        var router = KeyRouting()
         let rules = [physical, second]
+        var router = KeyRouting(rules: rules)
         func send(_ type: CGEventType, _ key: CGKeyCode, _ flags: UInt64, _ repeated: Bool = false) -> Result {
-            router.read(RelayInput(type: type, key: key, flags: flags, repeated: repeated), rules: rules)
+            router.read(RelayInput(type: type, key: key, flags: flags, repeated: repeated))
         }
         guard send(.flagsChanged, 55, 0x16010b).actions.isEmpty,
               send(.flagsChanged, 55, 0).actions == [.click(physical)],
@@ -174,12 +182,13 @@ struct KeyRouting {
         held.mode = .hold
         let down = RelayInput(type: .flagsChanged, key: 55, flags: 0x16010b)
         let up = RelayInput(type: .flagsChanged, key: 55, flags: 0x060103)
-        guard router.read(down, rules: [held]).actions == [.hold(held)],
-              router.read(up, rules: [held]).actions == [.release(held.id)],
-              router.read(down, rules: [held], dragging: true).actions.isEmpty,
+        router = KeyRouting(rules: [held])
+        guard router.read(down).actions == [.hold(held)],
+              router.read(up).actions == [.release(held.id)],
+              router.read(down, dragging: true).actions.isEmpty,
               let encoded = try? JSONEncoder().encode(rules),
               (try? JSONDecoder().decode([KeyRule].self, from: encoded)) == rules else { return false }
-        router = KeyRouting()
+        router = KeyRouting(rules: [held])
         let unsided = RelayInput(type: .flagsChanged, key: .max, flags: 0x160000)
         let cleared = RelayInput(type: .flagsChanged, key: .max, flags: 0)
         var recorder = ShortcutRecording()
@@ -187,24 +196,53 @@ struct KeyRouting {
         recorder.read(cleared, label: nil)
         guard recorder.candidate?.genericOnly == true,
               recorder.candidate?.overlaps(left) == true,
-              router.read(unsided, rules: [held]).actions == [.hold(held)],
-              router.read(cleared, rules: [held]).actions == [.release(held.id)] else { return false }
+              router.read(unsided).actions == [.hold(held)],
+              router.read(cleared).actions == [.release(held.id)] else { return false }
         let other = KeyRule(trigger: RelayShortcut(modifiers: [.rightControl, .rightShift, .rightCommand]),
                             command: .command)
-        guard router.read(unsided, rules: [physical, other]).actions == [.ambiguous],
-              router.read(cleared, rules: [physical, other]).actions.isEmpty,
-              router.read(down, rules: [physical, other]).actions.isEmpty,
-              router.read(cleared, rules: [physical, other]).actions == [.click(physical)] else { return false }
+        router = KeyRouting(rules: [physical, other])
+        guard router.read(unsided).actions == [.ambiguous],
+              router.read(cleared).actions.isEmpty,
+              router.read(down).actions.isEmpty,
+              router.read(cleared).actions == [.click(physical)] else { return false }
 
         // Verify overwriting an active .hold chord on synthetic UInt16.max emits .release first
         let altHeld = KeyRule(trigger: RelayShortcut(modifiers: [.rightOption, .rightCommand], genericOnly: true),
                               command: .command, mode: .hold)
-        router = KeyRouting()
+        router = KeyRouting(rules: [held, altHeld])
         let activateHeld = RelayInput(type: .flagsChanged, key: 55, flags: 0x16010b)
         let synthB = RelayInput(type: .keyDown, key: .max, flags: 0x180000)
-        guard router.read(activateHeld, rules: [held, altHeld]).actions == [.hold(held)],
-              router.read(synthB, rules: [held, altHeld]).actions == [.release(held.id), .hold(altHeld)] else {
+        guard router.read(activateHeld).actions == [.hold(held)],
+              router.read(synthB).actions == [.release(held.id), .hold(altHeld)] else {
             return false
+        }
+        // Disabled rules and unrelated keys must not trigger the mouse-state query.
+        var disabled = physical
+        disabled.enabled = false
+        router = KeyRouting(rules: [disabled, second])
+        var queries = 0
+        func dragging() -> Bool { queries += 1; return false }
+        guard router.read(down, dragging: dragging()).actions.isEmpty,
+              !router.read(RelayInput(type: .keyDown, key: 0, flags: 0), dragging: dragging()).consume,
+              !router.read(RelayInput(type: .keyUp, key: 0, flags: 0), dragging: dragging()).consume,
+              !router.read(RelayInput(type: .keyDown, key: 25, flags: 0), dragging: dragging()).consume,
+              queries == 0,
+              !router.read(RelayInput(type: .keyDown, key: 25, flags: 0x060000), dragging: true).consume,
+              send(.keyDown, 25, 0x060000).actions == [.hold(second)],
+              send(.flagsChanged, 56, 0).actions == [.release(second.id)],
+              send(.keyUp, 25, 0).consume else { return false }
+        let fn = RelayModifier.fn.fullFlag
+        let a = KeyRule(trigger: RelayShortcut(key: 0, modifiers: []), command: .command)
+        let fnA = KeyRule(trigger: RelayShortcut(key: 0, modifiers: [.fn]), command: .trigger)
+        for group in [[a], [fnA], [a, fnA]] {
+            router = KeyRouting(rules: group)
+            _ = send(.flagsChanged, RelayModifier.fn.key, fn)
+            let press = send(.keyDown, 0, fn)
+            guard press.consume == group.contains(fnA), press.actions.isEmpty,
+                  send(.keyUp, 0, fn).actions == (group.contains(fnA) ? [.click(fnA)] : []),
+                  send(.flagsChanged, RelayModifier.fn.key, 0).actions.isEmpty,
+                  send(.keyDown, 0, 0).consume == group.contains(a),
+                  send(.keyUp, 0, 0).actions == (group.contains(a) ? [.click(a)] : []) else { return false }
         }
         return true
     }

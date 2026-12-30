@@ -1,8 +1,20 @@
 # 版本记录
 
+## 1.3.5 · 构建 19
+
+[下载安装包](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.5/MacToolkit-1.3.5.zip) · [使用指南](README.md)
+
+- 截图后点「做标注」，可在原贴图上绘制。颜色和粗细各用一个液态玻璃按钮，向下展开 8 种颜色或 4 档线宽。支持撤销、重做、确认、取消和原分辨率复制。
+- 贴图、标注和托盘按钮共用「清透玻璃」或「常规玻璃」。增强白色背景下的图标对比度，剪贴板每行右侧的操作按钮统一放大到 30 点。
+- 贴图可以收到暂存盘，组成素材组，再按原来的屏幕、位置和大小展开。转换和压缩后的文件可以继续处理。
+- MacBook Air 默认使用性能档，MacBook Pro 默认使用质量档，保留手动选择。质量档的图片从左到右依次上移，缩略图、文字和按钮分别渐显并变清晰。
+- 新增可选的 MacBook 开合动效和预览。自动触发需要兼容的转轴传感器和录屏权限。
+
+公开包使用临时签名，未经 Apple Developer ID 签名和公证。应用内更新通过 Sparkle 校验更新源和安装包签名。
+
 ## 1.3.4 · 构建 18
 
-[下载安装包](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.4/MacToolkit-1.3.4.zip) · [图文使用指南](README.md) · [文件处理实测](docs/file-processing.md)
+[下载安装包](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.4/MacToolkit-1.3.4.zip) · [使用指南](README.md) · [文件处理实测](docs/file-processing.md)
 
 - 外接屏顶部中央增加常驻入口。暂存盘卡片从 80 × 76 点改为 86 × 86 点，放大预览，翻页按钮与卡片居中对齐。
 - 新增极透、清透、均衡、柔雾和磨砂五档玻璃效果。改进拖入提示的文字对比度、菜单图标及 AI 额度显示。

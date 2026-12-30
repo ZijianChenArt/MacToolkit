@@ -51,7 +51,7 @@ enum NotchDrawerMode: Equatable {
         switch self {
         case .imageFormat, .videoFormat, .audioFormat, .archiveFormat, .videoCompress: return 32
         case .imageCompress: return 28 + 7 + 28
-        case .aiQuota: return 94
+        case .aiQuota: return 56 + 7 + 24 // cards, gap, footer
         }
     }
 
@@ -66,6 +66,7 @@ enum NotchDrawerMode: Equatable {
 }
 
 enum FileProcessAction: String, CaseIterable, Identifiable {
+    case makeGroup, addToGroup, showPins, collectPins
     case convertFormat
     case compressSize
     case cleanZip
@@ -78,6 +79,10 @@ enum FileProcessAction: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .makeGroup: return "组成素材组"
+        case .addToGroup: return "加入素材组"
+        case .showPins: return "展开贴图"
+        case .collectPins: return "收到暂存盘"
         case .convertFormat: return "转换格式"
         case .compressSize: return "压缩大小"
         case .cleanZip: return "打包压缩"
@@ -90,6 +95,9 @@ enum FileProcessAction: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
+        case .makeGroup, .addToGroup: return "square.stack.3d.up"
+        case .showPins: return "rectangle.on.rectangle.angled"
+        case .collectPins: return "tray.and.arrow.down"
         case .convertFormat: return "arrow.triangle.2.circlepath"
         case .compressSize: return "arrow.down.right.and.arrow.up.left"
         case .cleanZip: return "archivebox"
@@ -102,6 +110,10 @@ enum FileProcessAction: String, CaseIterable, Identifiable {
 
     var hint: String {
         switch self {
+        case .makeGroup: return "组成素材组，保留原文件位置"
+        case .addToGroup: return "将所选文件加入素材组"
+        case .showPins: return "展开贴图，其他文件留在组内"
+        case .collectPins: return "收到暂存盘，记住每张贴图的位置"
         case .convertFormat: return "展开格式选项，一键转换目标格式"
         case .compressSize: return "展开压缩选项，减小文件体积"
         case .cleanZip: return "展开压缩包格式，支持 ZIP / 7Z / TAR.GZ / TAR.XZ"
@@ -196,6 +208,8 @@ enum FileTypeDetector {
         }
         if urls.allSatisfy(isImage) { return .multiImage }
         if urls.allSatisfy(isPDF) { return .multiPDF }
+        if urls.allSatisfy(isVideo) { return .video }
+        if urls.allSatisfy(isAudio) { return .audio }
         return .general
     }
 
@@ -334,34 +348,31 @@ enum FileProcessorCache {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    static func cleanupExpired() {
-        let fm = FileManager.default
-        let dir = processedDirectory
-        let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
-        guard let items = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: []
-        ) else { return }
-        for item in items {
-            if let values = try? item.resourceValues(forKeys: [.contentModificationDateKey]),
-               let modified = values.contentModificationDate,
-               modified < cutoff {
-                try? fm.removeItem(at: item)
-            }
+    static func discardOutputs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let root = processedDirectory.standardizedFileURL.path + "/"
+        for url in urls where url.isFileURL && url.standardizedFileURL.path.hasPrefix(root) {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
-    static func cleanupAll() {
+    static func cleanup(olderThan cutoff: Date, in directory: URL = processedDirectory) {
         let fm = FileManager.default
-        let dir = processedDirectory
-        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .attributeModificationDateKey]
+        guard let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
         for item in items {
+            // A capture or conversion may have started after cleanup was queued.
+            // A copy may inherit both modification and creation dates. Its last
+            // metadata change also has to predate the cleanup request.
+            guard let values = try? item.resourceValues(forKeys: keys),
+                  let modified = values.contentModificationDate, modified < cutoff,
+                  let created = values.creationDate, created < cutoff,
+                  let changed = values.attributeModificationDate, changed < cutoff else { continue }
             try? fm.removeItem(at: item)
         }
     }
 
     static func cleanupOnExit() {
-        cleanupAll()
+        cleanup(olderThan: .distantFuture)
     }
 }

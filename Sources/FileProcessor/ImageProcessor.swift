@@ -133,6 +133,23 @@ enum ImageProcessor {
     private static let maxStitchDimension = 65_535
     private static let maxStitchPixels: Int64 = 120_000_000
 
+    // Reuse a single ImageIO source for frame count, alpha, orientation,
+    // retained metadata and decoding. A PNG used to be opened up to four times.
+    private struct InputImage {
+        let url: URL
+        let source: CGImageSource
+        let properties: [CFString: Any]?
+
+        init(_ url: URL) throws {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+            }
+            self.url = url
+            self.source = source
+            self.properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        }
+    }
+
     nonisolated static let supportsNativeWebPEncode: Bool = {
         (CGImageDestinationCopyTypeIdentifiers() as? [String])?.contains("org.webmproject.webp") == true
     }()
@@ -142,9 +159,10 @@ enum ImageProcessor {
         do {
             for url in urls {
                 try Task.checkCancellation()
-                let out = try await convertSingle(url: url, options: options)
+                let out = try await convertSingle(input: InputImage(url), options: options)
                 outputs.append(out)
             }
+            try Task.checkCancellation()
             return outputs
         } catch {
             for out in outputs { try? FileManager.default.removeItem(at: out) }
@@ -164,8 +182,8 @@ enum ImageProcessor {
             for url in urls {
                 try Task.checkCancellation()
                 let ext = url.pathExtension.lowercased()
-                if let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 1,
-                   ["gif", "webp", "png", "tif", "tiff"].contains(ext) {
+                let input = try InputImage(url)
+                if ["gif", "webp", "png", "tif", "tiff"].contains(ext), CGImageSourceGetCount(input.source) > 1 {
                     throw FileProcessError.unsupportedInput("多帧图片不能按静态图压缩，以免丢失动画或页面。")
                 }
                 let targetFormat: ImageOutputFormat
@@ -175,8 +193,7 @@ enum ImageProcessor {
                 case "webp":
                     targetFormat = canEncodeWebP ? .webp : .png
                 case "png":
-                    let hasAlpha = imageHasAlpha(at: url)
-                    if hasAlpha {
+                    if input.properties?[kCGImagePropertyHasAlpha] as? Bool == true {
                         targetFormat = canEncodeWebP ? .webp : .png
                     } else {
                         targetFormat = .jpeg
@@ -190,13 +207,17 @@ enum ImageProcessor {
                     maxWidth: maxWidth.pixels,
                     stripMetadata: stripEXIF
                 )
-                let out = try await convertSingle(url: url, options: opts, suffixOverride: "_compressed")
-                if maxWidth == .original, CodecTools.bytes(url) > 0, CodecTools.bytes(out) >= CodecTools.bytes(url) {
-                    try? FileManager.default.removeItem(at: out)
-                    continue
+                let out = try await convertSingle(input: input, options: opts, suffixOverride: "_compressed")
+                if maxWidth == .original {
+                    let originalBytes = CodecTools.bytes(url)
+                    if originalBytes > 0, CodecTools.bytes(out) >= originalBytes {
+                        try? FileManager.default.removeItem(at: out)
+                        continue
+                    }
                 }
                 outputs.append(out)
             }
+            try Task.checkCancellation()
             return outputs
         } catch {
             for out in outputs { try? FileManager.default.removeItem(at: out) }
@@ -204,17 +225,13 @@ enum ImageProcessor {
         }
     }
 
-    nonisolated private static func imageHasAlpha(at url: URL) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-            return false
-        }
-        return (props[kCGImagePropertyHasAlpha] as? Bool) == true
+    nonisolated static func convertSingleSync(url: URL, options: ImageConvertOptions, outputURL: URL? = nil) throws -> URL {
+        try convertSingleSync(input: InputImage(url), options: options, outputURL: outputURL)
     }
 
-    nonisolated static func convertSingleSync(url: URL, options: ImageConvertOptions, outputURL: URL? = nil) throws -> URL {
-        let sourceProps = options.stripMetadata ? nil : loadSourceProperties(from: url)
-        guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
+    private static func convertSingleSync(input: InputImage, options: ImageConvertOptions, outputURL: URL?) throws -> URL {
+        let url = input.url
+        guard let cgImage = loadNormalizedCGImage(from: input, maxWidth: options.maxWidth) else {
             throw FileProcessError.imageLoadFailed(url.lastPathComponent)
         }
         let outURL: URL
@@ -231,17 +248,18 @@ enum ImageProcessor {
             format: options.format,
             quality: options.quality,
             stripMetadata: options.stripMetadata,
-            sourceProperties: sourceProps,
+            sourceProperties: input.properties,
             resized: options.maxWidth != nil
         )
         return outURL
     }
 
     nonisolated private static func convertSingle(
-        url: URL,
+        input: InputImage,
         options: ImageConvertOptions,
         suffixOverride: String? = nil
     ) async throws -> URL {
+        let url = input.url
         let stem = url.deletingPathExtension().lastPathComponent
         let suffix = suffixOverride ?? options.maxWidth.map { "_w\($0)" } ?? "_converted"
         let outURL = FileProcessorCache.uniqueURL(baseName: stem + suffix, ext: options.format.rawValue)
@@ -254,7 +272,7 @@ enum ImageProcessor {
             defer { try? FileManager.default.removeItem(at: tempPNG) }
             do {
                 try autoreleasepool {
-                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: options.maxWidth) else {
+                    guard let cgImage = loadNormalizedCGImage(from: input, maxWidth: options.maxWidth) else {
                         throw FileProcessError.imageLoadFailed(url.lastPathComponent)
                     }
                     try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0, stripMetadata: options.stripMetadata)
@@ -269,8 +287,9 @@ enum ImageProcessor {
 
         do {
             let result = try autoreleasepool {
-                try convertSingleSync(url: url, options: options, outputURL: outURL)
+                try convertSingleSync(input: input, options: options, outputURL: outURL)
             }
+            try Task.checkCancellation()
             try await CodecTools.optimize(result, format: options.format)
             return result
         } catch {
@@ -324,28 +343,23 @@ enum ImageProcessor {
 
     nonisolated static func stripEXIF(urls: [URL]) async throws -> [URL] {
         var outputs: [URL] = []
-        for url in urls {
-            try Task.checkCancellation()
-            let ext = url.pathExtension.lowercased()
-            if ext == "webp" && !supportsNativeWebPEncode && CodecTools.webPAvailable {
-                let stem = url.deletingPathExtension().lastPathComponent
-                let outURL = FileProcessorCache.uniqueURL(baseName: stem + "_noexif", ext: "webp")
-                let tempPNG = FileProcessorCache.uniqueURL(baseName: ".tmp_\(UUID().uuidString)", ext: "png")
-                defer { try? FileManager.default.removeItem(at: tempPNG) }
-                try autoreleasepool {
-                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
-                        throw FileProcessError.imageLoadFailed(url.lastPathComponent)
-                    }
-                    try writeCGImage(cgImage, to: tempPNG, format: .png, quality: 1.0, stripMetadata: true)
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                if url.pathExtension.lowercased() == "webp", !supportsNativeWebPEncode, CodecTools.webPAvailable {
+                    let options = ImageConvertOptions(format: .webp, quality: 0.92, stripMetadata: true)
+                    let output = try await convertSingle(input: InputImage(url), options: options, suffixOverride: "_noexif")
+                    outputs.append(output)
+                } else {
+                    outputs.append(contentsOf: try stripEXIFSync(urls: [url]))
                 }
-                try await MediaProcessor.encodeWebP(from: tempPNG, to: outURL, quality: 0.92)
-                outputs.append(outURL)
-            } else {
-                let single = try stripEXIFSync(urls: [url])
-                outputs.append(contentsOf: single)
             }
+            try Task.checkCancellation()
+            return outputs
+        } catch {
+            for output in outputs { try? FileManager.default.removeItem(at: output) }
+            throw error
         }
-        return outputs
     }
 
     nonisolated static func removeBackground(url: URL) async throws -> URL {
@@ -413,32 +427,36 @@ enum ImageProcessor {
         guard let pdfContext = CGContext(outURL as CFURL, mediaBox: nil, nil) else {
             throw FileProcessError.pdfFailed("创建 PDF 输出文件失败。")
         }
-        var pageCount = 0
-        do {
-            for url in urls {
+        var complete = false
+        defer {
+            pdfContext.closePDF()
+            if !complete { try? FileManager.default.removeItem(at: outURL) }
+        }
+        for url in urls {
+            try Task.checkCancellation()
+            let input = try InputImage(url)
+            // TIFF frames represent document pages. Keep a single poster for
+            // animated images and other formats with auxiliary representations.
+            let isTIFF = CGImageSourceGetType(input.source) as String? == UTType.tiff.identifier
+            let count = isTIFF ? CGImageSourceGetCount(input.source) : 1
+            guard count > 0 else { throw FileProcessError.imageLoadFailed(url.lastPathComponent) }
+            for index in 0..<count {
                 try Task.checkCancellation()
                 try autoreleasepool {
-                    guard let cgImage = loadNormalizedCGImage(from: url, maxWidth: nil) else {
-                        throw FileProcessError.imageLoadFailed(url.lastPathComponent)
+                    defer { if count > 1 { CGImageSourceRemoveCacheAtIndex(input.source, index) } }
+                    guard let cgImage = loadNormalizedCGImage(from: input, maxWidth: nil, index: index) else {
+                        throw FileProcessError.imageLoadFailed("\(url.lastPathComponent) 第 \(index + 1) 页")
                     }
                     var mediaBox = CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
                     pdfContext.beginPDFPage([kCGPDFContextMediaBox as String: Data(bytes: &mediaBox, count: MemoryLayout<CGRect>.size)] as CFDictionary)
                     pdfContext.draw(cgImage, in: mediaBox)
                     pdfContext.endPDFPage()
-                    pageCount += 1
                 }
             }
-            pdfContext.closePDF()
-            guard pageCount > 0 else {
-                try? FileManager.default.removeItem(at: outURL)
-                throw FileProcessError.unsupportedInput("没有可合并的图片。")
-            }
-            return outURL
-        } catch {
-            pdfContext.closePDF()
-            try? FileManager.default.removeItem(at: outURL)
-            throw error
         }
+        try Task.checkCancellation()
+        complete = true
+        return outURL
     }
 
     nonisolated static func stitchVertically(urls: [URL]) async throws -> URL {
@@ -528,18 +546,18 @@ enum ImageProcessor {
         return rotated ? (rawH, rawW) : (rawW, rawH)
     }
 
-    nonisolated private static func loadSourceProperties(from url: URL) -> [CFString: Any]? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    nonisolated private static func loadNormalizedCGImage(from url: URL, maxWidth: Int?) -> CGImage? {
+        guard let input = try? InputImage(url) else { return nil }
+        return loadNormalizedCGImage(from: input, maxWidth: maxWidth)
     }
 
-    nonisolated private static func loadNormalizedCGImage(from url: URL, maxWidth: Int?) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    private static func loadNormalizedCGImage(from input: InputImage, maxWidth: Int?, index: Int = 0) -> CGImage? {
+        let source = input.source
+        let props = index == 0 ? input.properties : CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
         let rawW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
         let rawH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
         guard rawW > 0, rawH > 0 else {
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+            return CGImageSourceCreateImageAtIndex(source, index, nil)
         }
         let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
         let rotated = (5...8).contains(orientation)
@@ -547,7 +565,7 @@ enum ImageProcessor {
         let orientedH = rotated ? rawW : rawH
 
         if orientation == 1 && (maxWidth == nil || maxWidth! <= 0 || orientedW <= maxWidth!) {
-            if let direct = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            if let direct = CGImageSourceCreateImageAtIndex(source, index, nil) {
                 return direct
             }
         }
@@ -564,8 +582,8 @@ enum ImageProcessor {
         } else {
             options[kCGImageSourceThumbnailMaxPixelSize] = max(rawW, rawH)
         }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, index, nil)
     }
 
     nonisolated private static func flattenOntoWhite(_ image: CGImage) -> CGImage {

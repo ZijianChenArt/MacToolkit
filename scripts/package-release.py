@@ -64,10 +64,14 @@ def check_app(app, allow_adhoc=False):
         val = info[key]
         require(isinstance(val, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", val), f"无效的 {key}")
     require((app / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file(), "缺少 Sparkle")
+    duo_license = "Contents/Resources/Duo-LICENSE.txt"
+    require((app / duo_license).is_file() and not (app / duo_license).is_symlink()
+            and (app / duo_license).read_bytes() == (ROOT / "Resources/Duo-LICENSE.txt").read_bytes(),
+            "缺少开合动效许可文本或内容不匹配")
     # Only this project's runtime files and the signed upstream framework belong in the ZIP.
     files = {"Contents/Info.plist", "Contents/MacOS/MacToolkit", "Contents/_CodeSignature/CodeResources",
              "Contents/Resources/AppIcon.icns", "Contents/Resources/Assets.car",
-             "Contents/Resources/Case.svg", "Contents/Resources/Sparkle-LICENSE.txt"}
+             "Contents/Resources/Case.svg", "Contents/Resources/Sparkle-LICENSE.txt", duo_license}
     for path in app.rglob("*"):
         if path.is_symlink():
             require(not path.readlink().is_absolute() and path.resolve(strict=True).is_relative_to(app),
