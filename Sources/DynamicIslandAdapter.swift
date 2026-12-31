@@ -286,16 +286,30 @@ final class DynamicIslandCoordinator: ObservableObject {
             as? [[String: Any]] ?? []
         var right = center + width / 2
         let idleRight = right
+        var menuPID: pid_t?
         for row in rows {
             guard let layer = row[kCGWindowLayer as String] as? Int, layer >= 20,
                   let owner = row[kCGWindowOwnerName as String] as? String,
                   let info = row[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: info),
-                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-                  let state = classifyWindow(owner: owner, layer: layer, bounds: rect, screenTop: screenTop,
+                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+            // MenuBarAgent can host the island inside a screen-sized window.
+            // Keep its PID even though the window itself is too wide to classify.
+            if owner == "MenuBarAgent", rect.contains(CGPoint(x: center, y: screenTop + height / 2)) {
+                menuPID = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            }
+            guard let state = classifyWindow(owner: owner, layer: layer, bounds: rect, screenTop: screenTop,
                       screenWidth: screenWidth, idleCenterX: center, idleWidth: width, cutoutHeight: height)
             else { continue }
             switch state {
+            case .expanded: return .expanded
+            case .compactActivity(let edge): right = max(right, edge)
+            case .idle: break
+            }
+        }
+        if let menuPID, let item = menuBarIsland(pid: menuPID, screenTop: screenTop,
+                                                screenWidth: screenWidth, center: center, width: width, height: height) {
+            switch item {
             case .expanded: return .expanded
             case .compactActivity(let edge): right = max(right, edge)
             case .idle: break
@@ -310,7 +324,10 @@ final class DynamicIslandCoordinator: ObservableObject {
         owner: String, layer: Int, bounds: CGRect, screenTop: CGFloat,
         screenWidth: CGFloat, idleCenterX: CGFloat, idleWidth: CGFloat, cutoutHeight: CGFloat
     ) -> SystemIslandState? {
-        guard layer >= 20, bounds.width >= 16, bounds.width < screenWidth * 0.70,
+        // WindowServer exposes the pointer as a window. Its right edge moves
+        // with the user, so it must never feed back into the satellite position.
+        guard layer != Int(CGWindowLevelForKey(.cursorWindow)),
+              layer >= 20, bounds.width >= 16, bounds.width < screenWidth * 0.70,
               bounds.height >= 16, bounds.minY >= screenTop - 4,
               bounds.minY <= screenTop + 26 else { return nil }
         let normalized = owner.lowercased().replacingOccurrences(of: " ", with: "")
@@ -340,84 +357,55 @@ final class DynamicIslandCoordinator: ObservableObject {
             return .expanded
         }
         guard bounds.maxX > idleRight + 2 else { return nil }
-        return .compactActivity(rightEdge: bounds.maxX.rounded())
+        return .compactActivity(rightEdge: bounds.maxX.rounded(.up))
     }
 
-    private func probeMenuBarAgentAX(
-        screen: NSScreen,
-        idleCenterX: CGFloat,
-        idleWidth: CGFloat,
-        cutoutHeight: CGFloat
-    ) -> SystemIslandState? {
-        guard let agent = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == "com.apple.MenuBarAgent" || $0.localizedName == "MenuBarAgent"
-        }) else { return nil }
-        let root = AXUIElementCreateApplication(agent.processIdentifier)
-        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
-        let cgScreenTop = primaryMaxY - screen.frame.maxY
-        let idleLeft = idleCenterX - idleWidth / 2
-        let idleRight = idleCenterX + idleWidth / 2
+    // Called on the existing background probe. Inspect only the direct items
+    // of the full-screen host, without reading labels or walking other menus.
+    nonisolated private static func menuBarIsland(pid: pid_t, screenTop: CGFloat, screenWidth: CGFloat,
+                                                  center: CGFloat, width: CGFloat, height: CGFloat) -> SystemIslandState? {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var children: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXChildrenAttribute as CFString, &children) == .success,
+              let windows = children as? [AXUIElement] else { return nil }
 
-        var expandedInfo: String?
-        var widestRight: CGFloat = idleRight
-        var compactInfo: String?
-        var visited = 0
+        func read(_ element: AXUIElement, extra: String) -> (CGRect, Any)? {
+            var result: CFArray?
+            let keys = [kAXPositionAttribute, kAXSizeAttribute, extra] as CFArray
+            guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &result) == .success,
+                  let values = result as? [AnyObject], values.count == 3,
+                  CFGetTypeID(values[0]) == AXValueGetTypeID(),
+                  CFGetTypeID(values[1]) == AXValueGetTypeID() else { return nil }
+            var point = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(values[0] as! AXValue, .cgPoint, &point),
+                  AXValueGetValue(values[1] as! AXValue, .cgSize, &size) else { return nil }
+            return (CGRect(origin: point, size: size), values[2])
+        }
 
-        func walk(_ element: AXUIElement, depth: Int) {
-            guard depth <= 4, visited < 80, expandedInfo == nil else { return }
-            visited += 1
-
-            var posRef: CFTypeRef?
-            var sizeRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
-               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-               let posVal = posRef, let sizeVal = sizeRef {
-                var pt = CGPoint.zero
-                var sz = CGSize.zero
-                if AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
-                   AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) {
-                    let isFullScreen = sz.width >= screen.frame.width * 0.72
-                    if !isFullScreen, sz.width > 24, sz.height >= 16,
-                       pt.y >= cgScreenTop - 4, pt.y <= cgScreenTop + 26 {
-                        let midX = pt.x + sz.width / 2
-                        let intersects = (pt.x + sz.width) > idleLeft && pt.x < idleRight
-                        if intersects && abs(midX - idleCenterX) <= 160 {
-                            var roleRef: CFTypeRef?
-                            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
-                            let role = roleRef as? String ?? "AX"
-                            if sz.height > max(50, cutoutHeight + 14) {
-                                expandedInfo = "\(role) \(Int(sz.width))×\(Int(sz.height))"
-                                return
-                            }
-                            if sz.width > idleWidth + 10 {
-                                widestRight = max(widestRight, pt.x + sz.width)
-                                compactInfo = "\(role) \(Int(sz.width))×\(Int(sz.height))"
-                            }
-                        }
-                    }
-                }
-            }
-
-            var kidsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &kidsRef) == .success,
-               let kids = kidsRef as? [AXUIElement] {
-                for kid in kids.prefix(24) {
-                    walk(kid, depth: depth + 1)
-                    if expandedInfo != nil { return }
+        let camera = CGPoint(x: center, y: screenTop + height / 2)
+        var edge = center + width / 2
+        for window in windows.prefix(12) {
+            guard let (host, children) = read(window, extra: kAXChildrenAttribute),
+                  host.contains(camera), host.width >= screenWidth * 0.7, host.height > height + 14,
+                  let items = children as? [AXUIElement] else { continue }
+            for item in items.prefix(12) {
+                guard let (frame, role) = read(item, extra: kAXRoleAttribute),
+                      role as? String == kAXMenuBarItemRole, frame.contains(camera),
+                      let state = classifyWindow(owner: "MenuBarAgent", layer: 26, bounds: frame,
+                                                 screenTop: screenTop, screenWidth: screenWidth,
+                                                 idleCenterX: center, idleWidth: width, cutoutHeight: height)
+                else { continue }
+                switch state {
+                case .expanded: return .expanded
+                case .compactActivity(let right): edge = max(edge, right)
+                case .idle: break
                 }
             }
         }
-
-        walk(root, depth: 0)
-        if let expandedInfo {
-            lastDetectedSummary = "AX 实时检测：系统展开（\(expandedInfo)）"
-            return .expanded
-        }
-        if let compactInfo {
-            lastDetectedSummary = "AX 实时检测：灵动岛变宽（\(compactInfo)，右边界 \(Int(widestRight))）"
-            return .compactActivity(rightEdge: widestRight.rounded())
-        }
-        return nil
+        return edge > center + width / 2 ? .compactActivity(rightEdge: edge) : nil
     }
 
     func dumpMenuBarAgentDiagnostic() {
@@ -640,13 +628,22 @@ final class DynamicIslandCoordinator: ObservableObject {
         guard hud == .compactActivity(rightEdge: 973),
               stateA.reservingVolumeHUD(center: 900, width: 70) == .compactActivity(rightEdge: 980),
               stateC.reservingVolumeHUD(center: 900, width: 70) == .expanded else { return false }
-        let indicator = classify("Window Server", 2147483630, CGRect(x: 930, y: 13, width: 29, height: 29))
-        let shifted = classify("Window Server", 2147483630, CGRect(x: 990, y: 13, width: 29, height: 29))
+        let cursor = Int(CGWindowLevelForKey(.cursorWindow))
+        for x: CGFloat in [938, 968, 995, 1022] {
+            guard classify("Window Server", cursor, CGRect(x: x, y: 21, width: 28, height: 40)) == nil,
+                  classify("Window Server", cursor, CGRect(x: x, y: 13, width: 29, height: 29)) == nil else { return false }
+        }
+        let indicator = classify("Window Server", 1000, CGRect(x: 930, y: 13, width: 29, height: 29))
+        let shifted = classify("Window Server", 1000, CGRect(x: 990, y: 13, width: 29, height: 29))
         let expanded = classify("MenuBarAgent", 25, CGRect(x: 780, y: 4, width: 240, height: 110))
         let timer = classify("MenuBarAgent", 25, CGRect(x: 800, y: 8, width: 200, height: 38))
+        let embedded = classify("MenuBarAgent", 26, CGRect(x: 832.14, y: 7.14, width: 136.31, height: 40.47))
+        let host = classify("MenuBarAgent", 26, CGRect(x: 0, y: 0, width: 1800, height: 1182))
+        let camera = classify("MenuBarAgent", 26, CGRect(x: 865, y: 7, width: 70, height: 40))
         let adjacent = classify("Control Center", 25, CGRect(x: 944, y: 8, width: 38, height: 38))
-        let unrelated = classify("Window Server", 2147483630, CGRect(x: 1640, y: 13, width: 29, height: 29))
+        let unrelated = classify("Window Server", 1000, CGRect(x: 1640, y: 13, width: 29, height: 29))
         return stateA != stateB && stateB != stateC && demoQuotaSnapshots().count == 2
+            && embedded == .compactActivity(rightEdge: 969) && host == nil && camera == nil
             && indicator == .compactActivity(rightEdge: 959)
             && shifted == .compactActivity(rightEdge: 1019)
             && expanded == .expanded && unrelated == nil
