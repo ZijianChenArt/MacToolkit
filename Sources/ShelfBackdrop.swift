@@ -11,8 +11,7 @@ enum ShelfBackdrop {
     private static let top: [(position: CGFloat, alpha: CGFloat)] = [
         (0, 0.72), (0.04, 0.88), (0.11, 0.99)
     ]
-    // On the clipboard the original lens showed through from 40% down,
-    // with no black overlay on the lower rim. Keep the title band dark.
+    // Preserve the native optical edges and leave the lower rim unshaded.
     private static let fade: [(position: CGFloat, alpha: CGFloat)] = [
         (0.40, 0.938), (0.54, 0.917), (0.64, 0.873), (0.73, 0.78),
         (0.80, 0.67), (0.88, 0.42), (0.95, 0.14), (1, 0)
@@ -31,16 +30,29 @@ enum ShelfBackdrop {
             fade.map { NSNumber(value: Double(1 - (1 - $0.position) * span / 0.60)) }
     }
 
+    // The tray grows upwards from a fixed optical edge. A taller list or
+    // drawer adds solid black area instead of stretching the glass band.
+    static let fadeDepth: CGFloat = 80
+    private static let panelStops: [(position: Double, alpha: CGFloat)] = [
+        (0, 1), (0.20, 0.98), (0.38, 0.94), (0.53, 0.90), (0.66, 0.82),
+        (0.80, 0.55), (0.91, 0.22), (0.97, 0.05), (1, 0)
+    ]
+    static let panelLocations = panelStops.map { NSNumber(value: $0.position) }
+    static let panelColors = panelStops.map { NSColor.black.withAlphaComponent($0.alpha).cgColor }
+
+    static func fadeStart(height: CGFloat) -> CGFloat {
+        1 - min(0.5, fadeDepth / max(1, height))
+    }
+
     static func configure(_ layer: CAGradientLayer) {
-        layer.startPoint = CGPoint(x: 0.5, y: 0)
+        layer.locations = panelLocations
+        layer.colors = panelColors
+        layer.startPoint = CGPoint(x: 0.5, y: 0.5)
         layer.endPoint = CGPoint(x: 0.5, y: 1)
-        layer.colors = expandedColors
     }
 
     // The drag hint retains its own translucent glass treatment.
     private static let expandedColors = (top + fade).map { NSColor.black.withAlphaComponent($0.alpha).cgColor }
-    // The lightweight tray omits the extra camera and shoulder glass layers.
-    static let notchPlateColors = Array(repeating: capsuleColor, count: top.count) + Array(expandedColors.dropFirst(top.count))
     private static let compactAlphas: [CGFloat] = [0.53, 0.59, 0.64, 0.71, 0.69, 0.67, 0.64, 0.62, 0.56, 0.48, 0.42]
 
     static func externalColors(expansion: CGFloat) -> [CGColor] {

@@ -18,6 +18,18 @@ enum TrayEntrance {
         return t * t * (3 - 2 * t)
     }
 
+    // Only soften the excursion past the resting position. The correction
+    // and its derivative both reach zero as the spring crosses the target.
+    enum Row {
+        case header, search
+
+        func correction(_ y: CGFloat) -> CGFloat {
+            guard y < 0 else { return 0 }
+            let reduction: CGFloat = self == .header ? 0.44 : 0.39
+            return reduction * y * y / (0.5 - y)
+        }
+    }
+
     // Keep the settling travel in points. Once the spring has 16% left,
     // only the short reference movement remains. The extra distance of a
     // wider tray or a lower row eases to zero with a matching slope there.
@@ -34,6 +46,7 @@ enum TrayEntrance {
 @MainActor
 final class ClipboardMotion: ObservableObject {
     struct Offsets: Equatable {
+        var header: CGFloat = 0
         var search: CGFloat = 0
         var rows: CGFloat = 0
         var footer: CGFloat = 0
@@ -69,7 +82,7 @@ enum ClipboardPart {
     case header(Int), headerSymbol(Int), headerTitle(Int)
     case field, magnifier, query, clear, filter(Int), filterTitle(Int)
     case card(Int), thumbnail(Int), pin(Int), title(Int), source(Int), time(Int)
-    case fileTile(Int), fileTool(Int)
+    case fileTile(Int), fileTool(Int), filePager(Int)
     case action(Int, Int), hint, shortcut(Int, text: Bool = true), quota, quotaValue(Int, Int)
     case quotaCard(Int, standalone: Bool), quotaControls(standalone: Bool)
 
@@ -78,10 +91,6 @@ enum ClipboardPart {
         var opacity: CGFloat = 1
         var scale: CGFloat = 1
         var blur: CGFloat = 0
-
-        // A label already inherits the focus of its enclosing surface.
-        // Skip the extra offscreen pass at the faint ends of its own fade.
-        var visibleBlur: CGFloat { opacity > 0.20 && blur >= 0.75 ? blur : 0 }
 
         // A defocused label has less contrast. Fade it in over the same
         // interval when there is no blur pass, including on reversal.
@@ -125,7 +134,7 @@ enum ClipboardPart {
         case .magnifier:           return Timing(0.137, 5, 0.16, 10, blur: 0.7)
         case .query:               return Timing(0.158, 7, 0.18, 9, blur: 1)
         case .clear:               return Timing(0.180, 8, 0.16, 9.4, blur: 1)
-        case .filter(let i):
+        case .filter(let i), .filePager(let i):
             let x = CGFloat(i)
             return Timing(filter(i), 8 + 5 * x, 0.18, 8.8 - 0.27 * x, blur: 1.65)
         case .filterTitle(let i):  return Timing(filter(i) + 0.016, 5 + 0.6 * CGFloat(i), 0.16, 8.2, blur: 1)
@@ -163,7 +172,7 @@ enum ClipboardPart {
     // but a second width scale would detach the rim from the backing.
     var isGlass: Bool {
         switch self {
-        case .header, .field, .filter, .card, .fileTile, .fileTool, .hint, .quota, .quotaCard, .quotaControls: return true
+        case .header, .field, .filter, .filePager, .card, .fileTile, .fileTool, .hint, .quota, .quotaCard, .quotaControls: return true
         default: return false
         }
     }
@@ -221,7 +230,7 @@ enum ClipboardPart {
         case .magnifier:           return Exit(0.105, 0.33, 3, 0.23, 3.1)
         case .query:               return Exit(0.085, 0.37, 4, 0.18, 3.4)
         case .clear:               return Exit(0.060, 0.29, 3, 0.25, 3.2)
-        case .filter(let i):       return Exit(0.09 - column(i), 0.31, 5, 0.16, 2.4)
+        case .filter(let i), .filePager(let i):       return Exit(0.09 - column(i), 0.31, 5, 0.16, 2.4)
         case .filterTitle(let i):  return Exit(0.08 - column(i), 0.28, 3, 0.23, 3.4)
         case .fileTile(let i):     return Exit(delay(i) * 0.60, 0.38 - 0.02 * row(i), 18 + 2 * row(i), 0.16, 2.6)
         case .fileTool(let i):     return Exit(0.06 - 0.012 * row(i), 0.26, 7, 0.15, 2.5)
@@ -272,10 +281,17 @@ enum ClipboardPart {
         let limit: CGFloat
         switch self {
         case .header: limit = 0.95
-        case .filter: limit = 1.85
+        case .filter, .filePager: limit = 1.85
         default: limit = 3
         }
-        let rise = dy < 0 ? limit * tanh(dy / limit) : dy
+        var rise = dy < 0 ? limit * tanh(dy / limit) : dy
+        switch self {
+        case .header, .headerSymbol, .headerTitle:
+            rise += TrayEntrance.Row.header.correction(rise)
+        case .field, .magnifier, .query, .clear, .filter, .filterTitle:
+            rise += TrayEntrance.Row.search.correction(rise)
+        default: break
+        }
         // Only opacity starts earlier. Preserve the focus curve (also used
         // for contrast in the lightweight tier) and the longer glass tail.
         let focus = isGlass || text
@@ -293,38 +309,15 @@ enum ClipboardPart {
     }
 }
 
-// These labels already sit inside a moving control. Keep the lightweight
-// branch independent of the display clock, even when switching tiers live.
-private struct ClipboardDetailModifier: ViewModifier {
-    @ObservedObject private var appearance = GlassAppearance.shared
-    let part: ClipboardPart
-
-    func body(content: Content) -> some View {
-        if appearance.lightweight {
-            content
-        } else {
-            content.modifier(ClipboardPartModifier(part: part))
-        }
-    }
-}
-
 private struct ClipboardPartModifier: ViewModifier {
     @EnvironmentObject var motion: ClipboardMotion
     let part: ClipboardPart
     var sharedLabel = false
     func body(content: Content) -> some View {
         let sample = part.sample(motion.offsets, sharedLabel: sharedLabel)
-        if GlassAppearance.shared.lightweight {
-            content.scaleEffect(x: part.isGlass ? 1 : sample.scale, y: sample.scale)
-                .offset(y: sample.y)
-                .opacity(sample.withoutBlur.opacity)
-        } else {
-            // Only the inner elements scale horizontally.
-            content.scaleEffect(x: part.isGlass ? 1 : sample.scale, y: sample.scale)
-                .blur(radius: sample.visibleBlur)
-                .offset(y: sample.y)
-                .opacity(sample.opacity)
-        }
+        content.scaleEffect(x: part.isGlass ? 1 : sample.scale, y: sample.scale)
+            .offset(y: sample.y)
+            .opacity(sample.opacity)
     }
 }
 
@@ -339,42 +332,23 @@ struct ClipboardCardBacking: ViewModifier {
     }
 }
 
-// A GlassEffectContainer composites its own reflection above the labels.
-// Defocus that final pass too, using the clock of a representative control.
-private struct ClipboardGlassFocus: ViewModifier {
-    @EnvironmentObject var motion: ClipboardMotion
-    let part: ClipboardPart
-    func body(content: Content) -> some View {
-        if GlassAppearance.shared.lightweight {
-            content
-        } else {
-            content.compositingGroup()
-                .blur(radius: part.sample(motion.offsets).visibleBlur)
-        }
-    }
-}
-
 extension View {
-    func clipboardGlassFocus(_ part: ClipboardPart) -> some View {
-        modifier(ClipboardGlassFocus(part: part))
-    }
-
     func clipboardPart(_ part: ClipboardPart, sharedLabel: Bool = false) -> some View {
         modifier(ClipboardPartModifier(part: part, sharedLabel: sharedLabel))
     }
 
     func clipboardDetail(_ part: ClipboardPart) -> some View {
-        modifier(ClipboardDetailModifier(part: part))
+        modifier(ClipboardPartModifier(part: part))
     }
 }
 
 struct ClipboardEntrance: ViewModifier {
     @ObservedObject var motion: ClipboardMotion
     let offset: KeyPath<ClipboardMotion.Offsets, CGFloat>
-    let opacity: KeyPath<ClipboardMotion.Offsets, CGFloat>
+    var opacity: KeyPath<ClipboardMotion.Offsets, CGFloat>? = nil
 
     func body(content: Content) -> some View {
         content.offset(y: motion.offsets[keyPath: offset])
-            .opacity(motion.offsets[keyPath: opacity])
+            .opacity(opacity.map { motion.offsets[keyPath: $0] } ?? 1)
     }
 }

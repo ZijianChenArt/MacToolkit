@@ -12,46 +12,73 @@ enum ClipboardFilterTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// A single tonal ramp spans the visible list. Keep the neutral contribution
-// independent of opacity so cards also read against a black desktop.
+// Panel position supplies most of the ramp. Each card adds a small local
+// change, so adjacent cards pick up almost where the preceding one ended.
 struct ClipboardRowShade {
     let white: CGFloat
     let opacity: CGFloat
 
-    init(at position: CGFloat, hovering: Bool) {
-        let t = min(1, max(0, position))
-        opacity = 0.84 - 0.54 * t
-        white = (0.17 + 0.058 * t + (hovering ? 0.035 : 0)) / opacity
+    init(at position: CGFloat, hovering: Bool, bottom: Bool = false) {
+        let t = 0.93 * min(1, max(0, position)) + (bottom ? 0.07 : 0)
+        opacity = 0.68 - 0.44 * t
+        let contribution = 0.125 + 0.105 * t + (hovering ? 0.025 : 0)
+        white = min(1, contribution / opacity)
     }
 
     var color: Color { Color(white: white).opacity(opacity) }
+}
+
+struct InformationCardFill: View {
+    static let space = "clipboardInformationArea"
+    var hovering = false
+
+    var body: some View {
+        GeometryReader { area in
+            // The scroll viewport and the fixed quota drawer belong to the
+            // same coordinate space. A standalone drawer uses its own bounds.
+            let panel = area.bounds(of: .named(Self.space)) ?? area.frame(in: .local)
+            let height = max(1, panel.height)
+            let top = -panel.minY / height
+            let bottom = (area.size.height - panel.minY) / height
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(LinearGradient(colors: [
+                    ClipboardRowShade(at: top, hovering: hovering).color,
+                    ClipboardRowShade(at: bottom, hovering: hovering, bottom: true).color
+                ], startPoint: .top, endPoint: .bottom))
+        }
+        .allowsHitTesting(false)
+    }
 }
 
 // Keep lazy rows alive while they pass behind the fixed controls. The
 // transition belongs to the scroll viewport, independent of row layout.
 struct ClipboardEdges: Equatable {
     static let footer = ShelfLayout.clipboardGap + ShelfLayout.mainControl + ShelfLayout.verticalInset
-    // Both renderers use the same distances from the start of the fade.
-    // Extending only the faint tail keeps the shortcut and quota labels legible.
+    // Keep the first fade pixel fixed above the footer. The final pixel
+    // travels with the glass rim, independently of the optional optical blur.
     struct BottomFade {
         static let standard = BottomFade(extra: 0)
         static let withQuota = BottomFade(extra: ShelfLayout.drawerExtra(.aiQuota))
-
         let inset: CGFloat
         let height: CGFloat
         let stops: [(y: CGFloat, opacity: CGFloat)]
 
-        private init(extra: CGFloat) {
+        init(extra: CGFloat) {
             inset = footer + extra
-            let base = footer + 8
-            height = base + extra
-            var points: [(CGFloat, CGFloat)] = [(0, 1), (base / 3, 0.73), (2 * base / 3, 0.25)]
-            if extra > 0 { points.append((base, 0.08)) }
-            points.append((height, 0))
-            stops = points
+            height = inset + 8
+            // Lose most text contrast before the shortcuts. The softer
+            // tail still spans the full drawer, right down to the glass edge.
+            let controls = min(height * 0.50, ShelfLayout.clipboardGap + 20)
+            stops = [(0, 1), (controls * 0.40, 0.68), (controls * 0.72, 0.29),
+                     (controls, 0.16), ((controls + height) / 2, 0.085), (height, 0)]
         }
     }
     // The ramp can extend beyond the viewport. Only the visible part is sampled.
+    static let searchReach = ShelfLayout.mainControl + ShelfLayout.clipboardGap
+    // The scroll viewport and opacity mask must both reach above the field,
+    // even when the separate variable-radius blur is disabled.
+    static let searchOverhang: CGFloat = 3
+    static let searchInset = searchReach + searchOverhang
     static let upperTransition: CGFloat = 176
     static let lowerTransition: CGFloat = 156
     // Include the gap beside the cards in both the filter and its fade.
@@ -64,8 +91,7 @@ struct ClipboardEdges: Equatable {
     }
 
     static func topFade(headerReach: CGFloat) -> CGFloat {
-        let top = max(ShelfLayout.clipboardGap, headerReach)
-        return top + (headerReach > 0 ? rowInset : 8)
+        firstRowTop(topInset: max(searchInset, headerReach))
     }
 
     let upper: CGRect
@@ -80,7 +106,12 @@ struct ClipboardEdges: Equatable {
         func shift(_ distance: CGFloat) -> CGFloat {
             (depth + 4) * (1 - min(1, max(0, distance / 23)))
         }
-        if insets.top > ShelfLayout.clipboardGap {
+        if insets.top == Self.searchInset {
+            // Underlap the search field. Keep the first card sharp at rest.
+            let overlap = min(depth, 18) * min(1, max(0, above / 23))
+            upper = CGRect(x: 0, y: 0, width: width,
+                           height: Self.firstRowTop(topInset: insets.top) + overlap)
+        } else if insets.top > ShelfLayout.clipboardGap {
             // Pin the transition to the first card's resting position, even during bounce.
             upper = CGRect(x: 0, y: 0, width: width, height: Self.firstRowTop(topInset: insets.top))
         } else {
@@ -102,6 +133,16 @@ private struct ClipboardScrollProbe: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        // Keep the two steady drawer geometries plus the end-of-list states.
+        // The cache contains only immutable filter inputs, never clipboard pixels.
+        private struct Field {
+            let viewport: CGRect
+            let inner, span: CGFloat
+            let filter: CIFilter
+        }
+        private var fields = [Field]()
+        private let feather = CAGradientLayer()
+
         func place(_ rect: CGRect, atTop: Bool) {
             guard let superview else { return }
             isHidden = rect.isEmpty
@@ -113,25 +154,40 @@ private struct ClipboardScrollProbe: NSViewRepresentable {
             // A background filter takes its mask in the scroll view's
             // coordinate space. Core Image computes the per-pixel radius.
             let inner = atTop ? rect.maxY : rect.minY + 5
-            let gradient = CIFilter.smoothLinearGradient()
-            gradient.point0 = CGPoint(x: 0, y: inner)
-            let span = atTop ? -ClipboardEdges.upperTransition : ClipboardEdges.lowerTransition
-            gradient.point1 = CGPoint(x: 0, y: inner + span)
-            gradient.color0 = .black
-            gradient.color1 = .white
-            let blur = CIFilter.maskedVariableBlur()
-            blur.mask = gradient.outputImage?.cropped(to: superview.bounds)
-            blur.radius = 11
-            backgroundFilters = [blur]
+            let span = atTop ? -min(ClipboardEdges.upperTransition, rect.height * 1.45)
+                             : max(ClipboardEdges.lowerTransition, rect.height - 5)
+            let viewport = superview.bounds
+            if let index = fields.firstIndex(where: {
+                $0.viewport == viewport && $0.inner == inner && $0.span == span
+            }) {
+                if index != 0 {
+                    let field = fields.remove(at: index)
+                    fields.insert(field, at: 0)
+                    backgroundFilters = [field.filter]
+                }
+            } else {
+                let gradient = CIFilter.smoothLinearGradient()
+                gradient.point0 = CGPoint(x: 0, y: inner)
+                gradient.point1 = CGPoint(x: 0, y: inner + span)
+                gradient.color0 = .black
+                gradient.color1 = .white
+                let blur = CIFilter.maskedVariableBlur()
+                blur.mask = gradient.outputImage?.cropped(to: viewport)
+                blur.radius = 11
+                if fields.count == 4 { fields.removeLast() }
+                fields.insert(Field(viewport: viewport, inner: inner, span: span, filter: blur), at: 0)
+                backgroundFilters = [blur]
+            }
 
             // Feather the zero-radius margin at the native pixel boundary.
             let margin = min(1, 16 / rect.height)
-            let mask = CAGradientLayer()
-            mask.frame = bounds
-            mask.colors = [NSColor.white.cgColor, NSColor.white.withAlphaComponent(0).cgColor]
-            mask.startPoint = CGPoint(x: 0.5, y: atTop ? 1 - margin : margin)
-            mask.endPoint = CGPoint(x: 0.5, y: atTop ? 1 : 0)
-            layer?.mask = mask
+            if layer?.mask !== feather {
+                feather.colors = [NSColor.white.cgColor, NSColor.white.withAlphaComponent(0).cgColor]
+                layer?.mask = feather
+            }
+            feather.frame = bounds
+            feather.startPoint = CGPoint(x: 0.5, y: atTop ? 1 - margin : margin)
+            feather.endPoint = CGPoint(x: 0.5, y: atTop ? 1 : 0)
         }
     }
 
@@ -271,9 +327,25 @@ private struct ClipboardScrollProbe: NSViewRepresentable {
     static func dismantleNSView(_ view: Probe, coordinator: ()) { view.detach() }
 }
 
+private struct ClipboardBottomMask: View {
+    @Environment(\.trayMotion) private var motion
+    let reserved: ClipboardEdges.BottomFade
+
+    var body: some View {
+        let visible = min(reserved.height, motion?.clipboardFadeHeight ?? reserved.height)
+        let fade = ClipboardEdges.BottomFade(extra: visible - ClipboardEdges.BottomFade.standard.height)
+        LinearGradient(stops: fade.stops.map {
+            .init(color: .black.opacity($0.opacity), location: $0.y / visible)
+        }, startPoint: .top, endPoint: .bottom)
+        .frame(height: visible)
+        .frame(height: reserved.height, alignment: .top)
+        .transaction { $0.animation = nil }
+    }
+}
+
 private struct ClipboardScrollEdges: ViewModifier {
     let headerReach: CGFloat
-    private var top: CGFloat { max(ShelfLayout.clipboardGap, headerReach) }
+    private var top: CGFloat { max(ClipboardEdges.searchInset, headerReach) }
     private var topFade: CGFloat {
         ClipboardEdges.topFade(headerReach: headerReach)
     }
@@ -293,17 +365,20 @@ private struct ClipboardScrollEdges: ViewModifier {
             .mask {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        // Finish fading behind the search bar so rows never reappear above it.
-                        LinearGradient(colors: [.clear, .black.opacity(0.09), .black.opacity(0.34),
-                                                .black.opacity(0.66), .black.opacity(0.91), .black],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: min(topFade, ShelfLayout.mainControl + ShelfLayout.clipboardGap + ClipboardEdges.rowInset))
+                        // Fade the last traces behind the search controls. A taller
+                        // notch viewport remains completely clear above this strip.
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black.opacity(0.06), location: 0.35),
+                            .init(color: .black.opacity(0.14), location: 0.60),
+                            .init(color: .black.opacity(0.30), location: 0.74),
+                            .init(color: .black.opacity(0.72), location: 0.88),
+                            .init(color: .black, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                            .frame(height: ClipboardEdges.topFade(headerReach: 0))
                             .frame(height: topFade, alignment: .bottom)
                         Color.black
-                        LinearGradient(stops: bottom.stops.map {
-                            .init(color: .black.opacity($0.opacity), location: $0.y / bottom.height)
-                        }, startPoint: .top, endPoint: .bottom)
-                            .frame(height: bottom.height)
+                        ClipboardBottomMask(reserved: bottom)
                     }
                     Color.black.frame(width: ClipboardEdges.scrollerWidth)
                 }
@@ -383,13 +458,33 @@ final class ClipboardPopupState: ObservableObject {
 
 }
 
+private struct IslandListEdge: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            // A native soft scroll edge can still paint a row beneath the shortcuts.
+            content.mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 10)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct NotchClipboardView: View {
+    var island = false
     @ObservedObject var manager: ClipboardManager
     @ObservedObject var state: ClipboardPopupState
     @ObservedObject var chromeModel: NotchChromeModel
+    @Environment(\.trayMotion) private var materialMotion
     let listHeight: CGFloat
     var headerReach: CGFloat = 0
-    private var underNotch: Bool { headerReach > 0 }
     let onDismiss: () -> Void
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -414,7 +509,11 @@ struct NotchClipboardView: View {
         let filtered = state.filtered(from: manager)
         let selection = state.selectedID ?? filtered.first?.id
         let showQuota = chromeModel.activeDrawer == .aiQuota && chromeModel.aiQuotaEnabled && !chromeModel.aiQuotaSnapshots.isEmpty
-        let bottom: ClipboardEdges.BottomFade = showQuota ? .withQuota : .standard
+        let liveBlur = appearance.usesEdgeBlur && !reduceTransparency
+        // Keep the expanded scroll viewport during contraction. Only its mask
+        // tracks the spring, so the list is never laid out once per frame.
+        let reserveDrawer = showQuota || materialMotion?.reserveClipboardDrawer == true
+        let bottom: ClipboardEdges.BottomFade = reserveDrawer ? .withQuota : .standard
         VStack(spacing: ShelfLayout.clipboardGap) {
             // Search capsule and filter pills use native macOS 26 Liquid Glass.
             HStack(alignment: .center, spacing: 10) {
@@ -449,15 +548,15 @@ struct NotchClipboardView: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: ShelfLayout.mainControl)
-                .frostedControlGlass(in: Capsule())
+                .frostedControlGlass(in: Capsule(), part: .search)
                 .compositingGroup()
                 .clipboardPart(.field)
 
-                TrayGlassGroup {
+                TrayGlassGroup(parts: TrayPart.filters) {
                     HStack(alignment: .center, spacing: 6) {
                         ForEach(ClipboardFilterTab.allCases.enumerated(), id: \.element.id) { column, tab in
                             NotchFilterPill(
-                                column: column, title: tab.rawValue,
+                                column: column, tab: tab,
                                 selected: state.filter == tab
                             ) {
                                 guard state.filter != tab else { return }
@@ -470,7 +569,6 @@ struct NotchClipboardView: View {
                         }
                     }
                 }
-                .clipboardGlassFocus(.filter(2))
                 .fixedSize()
             }
             .padding(.trailing, ShelfLayout.clipboardScrollerGutter)
@@ -492,19 +590,12 @@ struct NotchClipboardView: View {
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 16)
-                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), part: .empty)
                 .clipboardPart(.card(0))
                 .frame(maxWidth: .infinity)
                 .frame(height: listHeight)
                 .padding(.trailing, ShelfLayout.clipboardScrollerGutter)
                 .modifier(ClipboardEntrance(motion: state.motion, offset: \.rows, opacity: \.rowsOpacity))
-            } else if appearance.lightweight {
-                FlatClipboardList(manager: manager, state: state, matches: filtered, selection: selection,
-                                  overGlass: appearance.lowTrayGlass && !reduceTransparency,
-                                  glassLevel: appearance.level, bottom: bottom)
-                    .padding(.bottom, -bottom.inset)
-                    .frame(height: listHeight)
-                    .animation(nil, value: showQuota)
             } else {
                 ScrollViewReader { proxy in
                     GeometryReader { area in
@@ -531,7 +622,7 @@ struct NotchClipboardView: View {
                                 }
                             }
                             .background {
-                                ClipboardScrollProbe(blur: appearance.usesEdgeBlur && !reduceTransparency, chromeModel: chromeModel)
+                                ClipboardScrollProbe(blur: liveBlur, chromeModel: chromeModel)
                                     .allowsHitTesting(false)
                                     .accessibilityHidden(true)
                             }
@@ -568,7 +659,7 @@ struct NotchClipboardView: View {
                         .foregroundStyle(Color.primary.opacity(0.92))
                         .padding(.horizontal, 10)
                         .frame(height: ShelfLayout.mainControl)
-                        .modifier(NotchFooterGlass(underNotch: underNotch, hint: true))
+                        .modifier(NotchFooterGlass(hint: true))
                         .clipboardPart(.hint, sharedLabel: true)
                     Spacer()
                     if chromeModel.aiQuotaEnabled && !chromeModel.aiQuotaSnapshots.isEmpty {
@@ -592,13 +683,14 @@ struct NotchClipboardView: View {
             .modifier(ClipboardEntrance(motion: state.motion, offset: \.footer, opacity: \.footerOpacity))
         }
         .environment(\.colorScheme, .dark)
+        .coordinateSpace(name: InformationCardFill.space)
         .environmentObject(state.motion)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
-            DispatchQueue.main.async { if !state.defersSearchFocus { searchFocused = true } }
+            searchFocused = false
         }
         .onChange(of: state.focusTrigger) { _, _ in
-            DispatchQueue.main.async { if !state.defersSearchFocus { searchFocused = true } }
+            searchFocused = false
         }
         .onChange(of: selection, initial: true) { _, current in
             if state.selectedID == nil, let current { state.selectedID = current }
@@ -613,7 +705,8 @@ struct NotchClipboardView: View {
 
 private struct NotchFilterPill: View {
     let column: Int
-    let title: String
+    let tab: ClipboardFilterTab
+    private var title: String { tab.rawValue }
     let selected: Bool
     let action: () -> Void
     @State private var hovering = false
@@ -637,7 +730,7 @@ private struct NotchFilterPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .frostedControlGlass(in: Capsule(), tint: selected ? .white.opacity(0.28) : nil)
+        .frostedControlGlass(in: Capsule(), part: .filter(tab), tint: selected ? .white.opacity(0.28) : nil)
         .alwaysHover { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
     }
@@ -650,6 +743,7 @@ enum ClipboardActionLayout {
 }
 
 private struct NotchRowIconButton: View {
+    let part: TrayPart
     let symbol: String
     let help: String
     var destructive: Bool = false
@@ -664,7 +758,7 @@ private struct NotchRowIconButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Circle(), tint: hovering ? (destructive ? .red : .accentColor) : nil)
+        .frostedControlGlass(in: Circle(), part: part, tint: hovering ? (destructive ? .red : .accentColor) : nil)
         .fixedSize()
         .accessibilityLabel(help)
         .notchTooltip(help, preferAbove: true) { hovering = $0 }
@@ -728,10 +822,10 @@ private struct ClipboardRowView: View {
 
                     Spacer(minLength: 8)
                 }
-                // Give rising labels room to rebound inside the same drawing group
-                // on both displays. Keep hit targets and row actions outside it.
+                // Keep the same group padding, but let the compositor reuse text
+                // layers instead of redrawing a row-sized bitmap on every tick.
                 .padding(.vertical, 18).padding(.horizontal, 8)
-                .drawingGroup()
+                .compositingGroup()
                 .padding(.horizontal, -8).padding(.vertical, -18)
                 .contentShape(Rectangle())
             }
@@ -742,20 +836,20 @@ private struct ClipboardRowView: View {
             if hovering || selected {
                 HStack(alignment: .center, spacing: ClipboardActionLayout.gap) {
                     if screenPinEnabled && item.kind == .image {
-                        NotchRowIconButton(symbol: FileProcessAction.pinImage.symbol, help: FileProcessAction.pinImage.title, action: onPinImage)
+                        NotchRowIconButton(part: .pinImage, symbol: FileProcessAction.pinImage.symbol, help: FileProcessAction.pinImage.title, action: onPinImage)
                             .clipboardPart(.action(index, 0))
                     }
                     if shelfEnabled {
-                        NotchRowIconButton(symbol: FileProcessAction.collectPins.symbol, help: FileProcessAction.collectPins.title, action: onCollectToShelf)
+                        NotchRowIconButton(part: .add, symbol: FileProcessAction.collectPins.symbol, help: FileProcessAction.collectPins.title, action: onCollectToShelf)
                             .clipboardPart(.action(index, 1))
                     }
                     NotchRowIconButton(
-                        symbol: item.isPinned ? "pin.slash" : "pin",
+                        part: .pin, symbol: item.isPinned ? "pin.slash" : "pin",
                         help: item.isPinned ? "取消置顶" : "置顶",
                         action: onTogglePin
                     )
                     .clipboardPart(.action(index, 2))
-                    NotchRowIconButton(symbol: "trash", help: "删除记录", destructive: true, action: onDelete)
+                    NotchRowIconButton(part: .delete, symbol: "trash", help: "删除记录", destructive: true, action: onDelete)
                         .clipboardPart(.action(index, 3))
                 }
             }
@@ -763,25 +857,16 @@ private struct ClipboardRowView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .background {
-            if !reduceTransparency {
-                // Both displays sample one gradient across the viewport.
-                // Keep the outer glass visible through the gaps between rows.
-                GeometryReader { area in
-                    let viewport = area.bounds(of: .scrollView) ?? area.frame(in: .local)
-                    let height = max(1, viewport.height)
-                    let top = -viewport.minY / height
-                    let bottom = (area.size.height - viewport.minY) / height
-                    rowShape.fill(LinearGradient(colors: [
-                        ClipboardRowShade(at: top, hovering: hovering).color,
-                        ClipboardRowShade(at: bottom, hovering: hovering).color
-                    ], startPoint: .top, endPoint: .bottom))
+            TraySurface(enabled: glass.enabled(.row) && !reduceTransparency) {
+                if reduceTransparency {
+                    rowShape.fill(Color(white: scheme == .light ? 0.95 : 0.25))
+                } else {
+                    InformationCardFill(hovering: hovering)
                 }
-                .modifier(ClipboardCardBacking(index: index))
-                .allowsHitTesting(false)
-            } else {
-                rowShape.fill(Color(white: scheme == .light ? 0.95 : 0.25))
-                    .modifier(ClipboardCardBacking(index: index))
+            } optical: {
+                Color.clear.glassEffect(glass.material, in: rowShape)
             }
+            .modifier(ClipboardCardBacking(index: index))
         }
         .environment(\.isClearGlassPanel, glass.level == .clear)
         .overlay {

@@ -72,6 +72,9 @@ enum MediaProcessor {
         if let bundleExec = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("ffmpeg").path {
             candidates.append(bundleExec)
         }
+        if let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(support.appendingPathComponent("MacToolkit/bin/ffmpeg").path)
+        }
         candidates.append("/opt/homebrew/bin/ffmpeg")
         candidates.append("/usr/local/bin/ffmpeg")
 

@@ -35,6 +35,7 @@ final class DuoController: NSObject, ObservableObject {
     private var observations = Set<AnyCancellable>()
     private var hinge: DuoHinge?
     private var lidObserver: DuoLidObserver?
+    @Published private(set) var lidOnly = false
     private var cycle = DuoCycle.ready
     private var rest = 0.0
     private var target = 0.0
@@ -114,7 +115,7 @@ final class DuoController: NSObject, ObservableObject {
 
     func configure(enabled: Bool, permission: Bool) {
         guard enabled != self.enabled || permission != self.permission ||
-                (enabled && permission && hinge == nil && !suspended) else { return }
+                (enabled && permission && hinge == nil && !lidOnly && !suspended) else { return }
         self.enabled = enabled
         self.permission = permission
         reset()
@@ -151,6 +152,7 @@ final class DuoController: NSObject, ObservableObject {
             if lidClosed { cycle = .closed }
         } else {
             lidObserver = nil
+            lidOnly = false
             if !enabled || cycle == .closed { cycle = .ready }
         }
         let screen = DuoSession.builtIn
@@ -160,7 +162,7 @@ final class DuoController: NSObject, ObservableObject {
         if !onLock { deferToUnlock = false }
         // The Mac and its display can report waking separately. Don't rewind
         // or interrupt an in-flight reveal on an unchanged screen.
-        if enabled, permission, !asleep, !inactive, console != nil, opening, !previewing, hinge != nil, cycle != .closed,
+        if enabled, permission, !asleep, !inactive, console != nil, opening, !previewing, (hinge != nil || lidOnly), cycle != .closed,
            let screen, let session, session.matches(screen), session.isLockScreen == onLock,
            !onLock || lockOpening { return }
         if opening && !previewing && motion == nil && enabled && permission && session?.isLockScreen == false {
@@ -176,14 +178,23 @@ final class DuoController: NSObject, ObservableObject {
         guard !lidClosed, console != nil, hasScreen, let hinge = DuoHinge() else {
             // The display, login session and sensor may lag the wake event.
             let delays = cycle == .closed ? [40, 80, 160, 320, 640] : [1000]
-            if attempt < delays.count && (hasScreen || cycle == .closed) && (!lidClosed || waking) {
+            if !lidOnly && attempt < delays.count && (hasScreen || cycle == .closed) && (!lidClosed || waking) {
                 retry = Task { [weak self] in
                     do { try await Task.sleep(for: .milliseconds(delays[attempt])) } catch { return }
                     self?.reset(attempt: attempt + 1, waking: waking)
                 }
+            } else if !lidClosed, hasScreen, console != nil, lidObserver != nil {
+                // With no angle reports, only a confirmed lid cycle may trigger a reveal.
+                lidOnly = true
+                if cycle == .closed && !onLock {
+                    cycle = .ready
+                    target = threshold + DuoCycle.openMargin
+                    begin(preview: false, opening: true)
+                }
             }
             return
         }
+        lidOnly = false
         DuoRenderer.prepare()
         self.hinge = hinge
         hasSensor = true

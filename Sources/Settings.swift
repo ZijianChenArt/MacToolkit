@@ -183,7 +183,7 @@ struct SettingsRoot: View {
 
     var filtered: [Pane] {
         let terms = [
-            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 清透玻璃 常规玻璃 滚动边缘模糊 透明 外观 Liquid Glass 外接 屏幕 刘海 顶部 胶囊 默认显示 AI 额度 暂存盘 剪贴板 性能档 质量档 档位 动效 托盘效果 最低档 中档 最高档",
+            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 清透玻璃 常规玻璃 滚动边缘模糊 透明 外观 Liquid Glass 外接 屏幕 刘海 顶部 胶囊 默认显示 AI 额度 暂存盘 剪贴板 动效 托盘效果 托盘材质测试 仅底板",
             "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
             "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览 背景 亮暗 录屏 权限 自适应",
             "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
@@ -191,7 +191,8 @@ struct SettingsRoot: View {
             "剪贴板 历史 搜索 置顶 纯文本 粘贴 隐私 快捷键 缓存",
             "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度",
             "权限管理 辅助功能 系统与 App 保护覆盖 录屏 输入监控 剪贴板 局域网 自动化 文件与文件夹 登录项",
-            "Duo 开盖 合盖 开合 转轴 角度 折叠 屏幕 模糊 动效 MacBook"
+            "Duo 开盖 合盖 开合 转轴 角度 折叠 屏幕 模糊 动效 MacBook",
+            "语音 小球 悬浮 语音转文字 听写 光标 竖线 液态玻璃 快捷键 麦克风"
         ]
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ([.home, .permissions] + Pane.modules).filter {
@@ -226,7 +227,7 @@ struct SettingsRoot: View {
                     Section {
                         if filtered.contains(.home) { sidebarRow(.home) }
                         if filtered.contains(.permissions) {
-                            sidebarRow(.permissions).badge(m.missingPermissions)
+                            sidebarRow(.permissions, badge: m.missingPermissions)
                         }
                     }
                 }
@@ -259,11 +260,12 @@ struct SettingsRoot: View {
                 case .clipboard: clipboardView
                 case .aiQuota: AIQuotaSettingsView(m: m)
                 case .duo: DuoSettings(m: m, duo: m.duo)
+                case .voiceOrb: VoiceOrbSettingsView(m: m)
                 }
             }
             .formStyle(.grouped)
             .id(m.pane)
-            .navigationTitle(m.pane == .home ? "" : m.pane.title)
+            .navigationTitle(m.pane.title)
             .toolbar {
                 ToolbarItemGroup(placement: .navigation) {
                     Button { m.goBack() } label: {
@@ -295,12 +297,13 @@ struct SettingsRoot: View {
         }
     }
 
-    private func sidebarRow(_ pane: Pane) -> some View {
+    private func sidebarRow(_ pane: Pane, badge: Int = 0) -> some View {
         HStack(spacing: 9) {
             ToolkitIconView(pane: pane, size: 22)
             Text(pane.title)
                 .lineLimit(1)
         }
+        .badge(badge)
         .tag(pane)
     }
 
@@ -319,49 +322,7 @@ struct SettingsRoot: View {
     // MARK: - Pane 0: 通用
     @ViewBuilder var home: some View {
         Section {
-            VStack(spacing: 6) {
-                ToolkitIconView(pane: .home, size: 46)
-                    .padding(.bottom, 2)
-                Text("通用")
-                    .font(.system(size: 20, weight: .bold))
-                Text("管理各项功能模块、登录启动与软件更新。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-        }
-
-        Section {
-            ForEach(Pane.modules) { pane in
-                Button {
-                    m.navigate(pane)
-                } label: {
-                    HStack(spacing: 10) {
-                        ToolkitIconView(pane: pane, size: 24)
-                        Text(pane.title)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(m.status(pane, short: true))
-                            .font(.system(size: 12))
-                            .foregroundStyle(
-                                m.modules.contains(pane) && !m.running(pane)
-                                    ? Color.orange
-                                    : Color.secondary
-                            )
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-
-        Section {
-            TrayQualitySettings()
+            TrayAppearanceSettings()
             Picker(selection: Binding(
                 get: { m.shelf.idleDisplay },
                 set: { m.shelf.idleDisplay = $0 }
@@ -370,31 +331,20 @@ struct SettingsRoot: View {
                     Text(mode.title).tag(mode)
                 }
             } label: {
-                Text("外接屏默认显示")
-                Text("未暂存文件时，外接屏顶部胶囊默认显示的内容")
+                Text("顶部收起时显示")
+                Text("仅设置收起时的内容。暂存盘为空时优先打开剪贴板")
             }
             if m.shelf.idleDisplay == .aiQuota {
-                Toggle(isOn: Binding(
-                    get: { m.shelf.showAIQuotaInNotch },
-                    set: { m.shelf.showAIQuotaInNotch = $0 }
+                Picker("圆环显示周期", selection: Binding(
+                    get: { m.shelf.notchQuotaMode },
+                    set: { m.shelf.notchQuotaMode = $0 }
                 )) {
-                    Text("在刘海屏收起时显示 AI 额度")
-                    Text("平台图标外圈显示剩余额度，只有一种额度时使用整圈")
-                }
-                if m.shelf.showAIQuotaInNotch {
-                    Picker(selection: Binding(
-                        get: { m.shelf.notchQuotaMode },
-                        set: { m.shelf.notchQuotaMode = $0 }
-                    )) {
-                        ForEach(NotchQuotaMode.allCases, id: \.self) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    } label: {
-                        Text("刘海额度图标")
-                        Text("合并时上弧显示 5 小时额度，下弧显示本周额度")
+                    ForEach(NotchQuotaMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
                     }
                 }
             }
+            DynamicIslandSettingsRows()
         }
 
         Section {
@@ -817,44 +767,32 @@ struct SettingsRoot: View {
     }
 }
 
-private struct TrayQualitySettings: View {
+private struct DynamicIslandSettingsRows: View {
+    @ObservedObject private var coordinator = DynamicIslandCoordinator.shared
+
+    var body: some View {
+        if DynamicIslandCoordinator.isHardwareDynamicIslandMac || coordinator.cutoutMode == .dynamicIsland {
+            Picker("系统使用灵动岛时", selection: $coordinator.conflictPolicy) {
+                ForEach(DynamicIslandConflictPolicy.allCases) { policy in
+                    Text(policy.title).tag(policy)
+                }
+            }
+        }
+    }
+}
+
+private struct TrayAppearanceSettings: View {
     @ObservedObject private var glass = GlassAppearance.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("托盘效果")
-                Text(glass.quality.detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            Picker("托盘效果", selection: $glass.quality) {
-                ForEach(GlassAppearance.Quality.allCases, id: \.self) { quality in
-                    Text(quality.title).tag(quality)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 192)
-            .help("仅在这台 Mac 上生效")
+        Toggle(isOn: $glass.qualityEdgeBlur) {
+            Text("滚动边缘模糊")
+            Text(reduceTransparency ? "系统已开启「减少透明度」，列表边缘仅渐隐。" : "让剪贴板列表的上下边缘逐渐模糊。关闭后仅渐隐。")
         }
-        if glass.lightweight {
-            Toggle(isOn: $glass.lowTrayGlass) {
-                Text("托盘液态玻璃")
-                Text(reduceTransparency ? "系统已开启「减少透明度」，托盘使用纯黑背景。" : "在展开的托盘背景和按钮上使用液态玻璃。")
-            }
-            .disabled(reduceTransparency)
-        } else {
-            Toggle(isOn: $glass.qualityEdgeBlur) {
-                Text("滚动边缘模糊")
-                Text(reduceTransparency ? "系统已开启「减少透明度」，列表边缘仅渐隐。" : "让剪贴板列表的上下边缘逐渐模糊。关闭后仅渐隐。")
-            }
-            .disabled(reduceTransparency)
-        }
+        .disabled(reduceTransparency)
         LiquidGlassSettingsRow()
+        TrayMaterialTests()
     }
 }
 
@@ -866,14 +804,14 @@ private struct LiquidGlassSettingsRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("液态玻璃材质")
                     .font(.system(size: 13))
-                Text("贴图、标注和托盘共用。清透保留更多背景细节，常规让背景更柔和。")
+                Text("适用于托盘中启用玻璃的元素，以及贴图和标注。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
             VStack(spacing: 10) {
-                if !glass.lightweight { previewCard }
+                previewCard
                 Picker("液态玻璃材质", selection: $glass.level) {
                     ForEach(GlassAppearance.Level.allCases, id: \.self) { level in
                         Text(level.title).tag(level)
@@ -973,13 +911,13 @@ private struct LiquidGlassSettingsRow: View {
                         selected: true, hovering: false, labelColor: .white,
                         fillOpacity: 0.14, borderOpacity: 0.32
                     ))
-                    .frostedControlGlass(in: Capsule(), interactive: false)
+                    .frostedControlGlass(in: Capsule(), part: .files, interactive: false)
 
                     Image(systemName: "camera.viewfinder")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
                         .frame(width: 24, height: 24)
-                        .frostedControlGlass(in: Circle(), interactive: false)
+                        .frostedControlGlass(in: Circle(), part: .capture, interactive: false)
 
                     HStack(spacing: 4) {
                         Image(systemName: "magnifyingglass")
@@ -992,7 +930,7 @@ private struct LiquidGlassSettingsRow: View {
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 24)
-                    .frostedControlGlass(in: Capsule(), interactive: false)
+                    .frostedControlGlass(in: Capsule(), part: .search, interactive: false)
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
@@ -1024,11 +962,18 @@ private struct LiquidGlassSettingsRow: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
                 .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
-                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .frostedCardGlass(in: RoundedRectangle(cornerRadius: 11, style: .continuous), part: .row)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
             }
-            .glassEffect(glass.material, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                if glass.enabled(.plate) {
+                    Color.clear.glassEffect(glass.material, in: shape)
+                } else {
+                    shape.fill(.black)
+                }
+            }
             .padding(.horizontal, 6)
             .padding(.top, 6)
             .padding(.bottom, 34)

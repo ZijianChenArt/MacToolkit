@@ -125,6 +125,7 @@ enum ToolkitIcons {
         case .keys:      return (0x6D6AF8, 0x4942DC)
         case .aiQuota:   return (0x22C58B, 0x0D9468)
         case .duo:       return (0x51BCFF, 0x3058CC)
+        case .voiceOrb:  return (0xFF5D8F, 0xE0245E)
         }
     }
 
@@ -184,6 +185,8 @@ enum ToolkitIcons {
                 cg.addLine(to: CGPoint(x: 50 + width / 2, y: 38 + 8*i))
                 cg.strokePath()
             }
+        case .voiceOrb:
+            drawVoiceMic(in: cg)
         }
     }
 
@@ -507,6 +510,26 @@ enum ToolkitIcons {
         cg.restoreGState()
 
         cg.fillEllipse(in: CGRect(x: cx - 5.2, y: cy - 5.2, width: 10.4, height: 10.4))
+    }
+
+    // Symmetrical microphone capsule + U-cradle + base stand for Voice Orb.
+    private static func drawVoiceMic(in cg: CGContext) {
+        let capsule = CGPath(roundedRect: CGRect(x: 40, y: 20, width: 20, height: 36), cornerWidth: 10, cornerHeight: 10, transform: nil)
+        cg.addPath(capsule)
+        cg.fillPath()
+
+        cg.saveGState()
+        cg.setLineWidth(5.8)
+        cg.setLineCap(.round)
+        cg.addArc(center: CGPoint(x: 50, y: 46), radius: 18, startAngle: 0, endAngle: .pi, clockwise: false)
+        cg.strokePath()
+        cg.move(to: CGPoint(x: 50, y: 64))
+        cg.addLine(to: CGPoint(x: 50, y: 77))
+        cg.strokePath()
+        cg.move(to: CGPoint(x: 37, y: 77))
+        cg.addLine(to: CGPoint(x: 63, y: 77))
+        cg.strokePath()
+        cg.restoreGState()
     }
 }
 

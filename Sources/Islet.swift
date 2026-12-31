@@ -4,13 +4,13 @@ import Combine
 import ServiceManagement
 
 enum Pane: Int, CaseIterable, Identifiable {
-    case home, scroll, shelf, keys, pin, clipboard, aiQuota, permissions, duo
+    case home, scroll, shelf, keys, pin, clipboard, aiQuota, permissions, duo, voiceOrb
     var id: Int { rawValue }
-    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度", "权限管理", "开合动效"][rawValue] }
-    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent", "lock.shield.fill", "laptopcomputer"][rawValue] }
-    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint, .blue, .cyan][rawValue] }
-    static var modules: [Pane] { [.shelf, .pin, .clipboard, .aiQuota, .scroll, .keys, .duo] }
-    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled", "permissions", "duo.enabled"][rawValue] }
+    var title: String { ["通用", "滚动方向", "暂存盘", "按键映射", "截图贴图", "剪贴板历史", "AI 额度", "权限管理", "开合动效", "语音小球"][rawValue] }
+    var symbol: String { ["slider.horizontal.3", "computermouse.fill", "tray.and.arrow.down.fill", "keyboard.fill", "camera.viewfinder", "doc.on.clipboard.fill", "gauge.with.dots.needle.67percent", "lock.shield.fill", "laptopcomputer", "waveform.circle.fill"][rawValue] }
+    var hue: Color { [.blue, .blue, .teal, .indigo, .orange, .purple, .mint, .blue, .cyan, .pink][rawValue] }
+    static var modules: [Pane] { [.shelf, .pin, .clipboard, .voiceOrb, .aiQuota, .scroll, .keys, .duo] }
+    var pref: String { ["general", "scroll.enabled", "shelf.enabled", "keys.enabled", "pin.enabled", "clipboard.enabled", "aiQuota.enabled", "permissions", "duo.enabled", "voiceOrb.enabled"][rawValue] }
 }
 
 @MainActor
@@ -23,6 +23,7 @@ final class IsletModel: ObservableObject {
     let clipboard: ClipboardManager
     private let diagnosticStorage: URL?
     let aiQuota = AIQuotaManager()
+    let voiceOrb = VoiceOrbManager()
     let updates = ToolkitUpdates()
     var busyForUpdate: Bool {
         shelf.transientCount > 0 || shelf.groupTaskActive || shelf.processor.isBusy || screenPin.isCapturing || screenPin.activeCount > 0 || LANShareServer.shared.isActive || keys.busyForUpdate
@@ -72,7 +73,8 @@ final class IsletModel: ObservableObject {
         clipboard = ClipboardManager(store: ClipboardStore(baseDirectory: temporary))
         defaults.register(defaults: ["mouse.natural": false, "pad.natural": true,
             Pane.scroll.pref: true, Pane.shelf.pref: true, Pane.keys.pref: true,
-            Pane.pin.pref: true, Pane.clipboard.pref: true, Pane.aiQuota.pref: true])
+            Pane.pin.pref: true, Pane.clipboard.pref: true, Pane.aiQuota.pref: true,
+            Pane.voiceOrb.pref: true])
         mouseNatural = defaults.bool(forKey: "mouse.natural")
         padNatural = defaults.bool(forKey: "pad.natural")
         modules = Set(Pane.modules.filter { self.defaults.bool(forKey: $0.pref) })
@@ -85,7 +87,8 @@ final class IsletModel: ObservableObject {
         }.store(in: &subscriptions)
         for publisher in [duo.objectWillChange, scroll.objectWillChange, keys.objectWillChange, shelf.objectWillChange,
                           LANShareServer.shared.objectWillChange,
-                          screenPin.objectWillChange, clipboard.objectWillChange, aiQuota.objectWillChange, updates.objectWillChange] {
+                          screenPin.objectWillChange, clipboard.objectWillChange, aiQuota.objectWillChange,
+                          voiceOrb.objectWillChange, updates.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         }
         screenPin.$hotkey.dropFirst().sink { [weak self] _ in
@@ -166,6 +169,7 @@ final class IsletModel: ObservableObject {
         screenPin.setEnabled(modules.contains(.pin))
         clipboard.setEnabled(modules.contains(.clipboard))
         aiQuota.setEnabled(modules.contains(.aiQuota))
+        voiceOrb.setEnabled(modules.contains(.voiceOrb))
         shelf.setEnabled(!modules.isDisjoint(with: [.shelf, .clipboard, .aiQuota]))
         duo.start(enabled: modules.contains(.duo), permission: canCapture)
         apply(.scroll)
@@ -187,6 +191,7 @@ final class IsletModel: ObservableObject {
         shelf.cleanUpGroupsOnQuit()
         clipboard.stop()
         aiQuota.stop()
+        voiceOrb.stop()
         GlobalHotkeyCenter.shared.unregisterAll()
         keys.stop()
         scroll.stop()
@@ -217,6 +222,7 @@ final class IsletModel: ObservableObject {
         if !legacy { keys.refresh() }
         checkAccess()
         duo.configure(enabled: modules.contains(.duo), permission: canCapture)
+        voiceOrb.refresh()
         readLogin()
     }
     func apply(_ item: Pane) {
@@ -240,6 +246,8 @@ final class IsletModel: ObservableObject {
             aiQuota.setEnabled(enabled)
             syncShelfModuleFlags()
             shelf.setEnabled(modules.contains(.shelf) || modules.contains(.clipboard) || modules.contains(.aiQuota))
+        case .voiceOrb:
+            voiceOrb.setEnabled(enabled)
         case .home, .permissions: break
         }
     }
@@ -265,8 +273,9 @@ final class IsletModel: ObservableObject {
         case .shelf: return true
         case .pin: return screenPin.hotkeyRegistered
         case .clipboard: return clipboard.hotkeyRegistered
-        case .duo: return canCapture && duo.hasSensor && duo.hasScreen && duo.error.isEmpty
+        case .duo: return canCapture && (duo.hasSensor || duo.lidOnly) && duo.hasScreen && duo.error.isEmpty
         case .aiQuota: return true
+        case .voiceOrb: return canPost && voiceOrb.config != nil
         default: return false
         }
     }
@@ -299,15 +308,18 @@ final class IsletModel: ObservableObject {
             if !canCapture { return "等待录屏权限" }
             if !duo.hasScreen { return "等待内建屏" }
             if !duo.error.isEmpty { return short ? "暂时不可用" : duo.error }
+            if duo.lidOnly { return "兼容模式：仅在开盖解锁后播放" }
             if !duo.hasSensor { return "未检测到转轴传感器" }
             return "已开启"
         case .aiQuota:
             return aiQuota.statusSummary
+        case .voiceOrb:
+            return voiceOrb.statusText
         case .home, .permissions: return ""
         }
     }
     var needsPost: Bool {
-        !canPost && (modules.contains(.scroll) || modules.contains(.clipboard) ||
+        !canPost && (modules.contains(.scroll) || modules.contains(.clipboard) || modules.contains(.voiceOrb) ||
             (modules.contains(.keys) && !legacy && keys.rules.contains(where: \.enabled)))
     }
     var needsListen: Bool { modules.contains(.keys) && canPost && !legacy && !canListen && keys.status.contains("输入监控") }
@@ -365,6 +377,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         model = IsletModel(diagnostics: testing)
         model.previewAction = { [weak self] in self?.model.shelf.preview() }
         model.aiQuota.onOpenSettings = { [weak self] in self?.open(.aiQuota) }
+        model.voiceOrb.onRequestSettings = { [weak self] in self?.open(.voiceOrb) }
         model.editRule = { [weak self] rule in
             guard let self, let window = self.settings else { return }
             KeyRulesView.presentEditor(for: rule, engine: self.model.keys, in: window)
@@ -374,9 +387,21 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         configureMenu()
         model.begin()
         model.updates.start(model)
-        if model.missingPermissions > 0 || args.contains("--permissions") {
+        if args.contains("--simulate-dynamic-island") {
+            let coordinator = DynamicIslandCoordinator.shared
+            coordinator.cutoutMode = .dynamicIsland
+            coordinator.injectDemoQuota = true
+            coordinator.simulatedState = .live
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                coordinator.showSimulationHUD {
+                    self?.model.shelf.showClipboardTab()
+                }
+            }
+        } else if model.missingPermissions > 0 || args.contains("--permissions") {
             UserDefaults.standard.set(true, forKey: "launched")
             open(.permissions)
+        } else if args.contains("--voice-orb") {
+            open(.voiceOrb)
         } else if args.contains("--shelf-settings") {
             open(.shelf)
         } else if first || args.contains("--settings") {
@@ -535,8 +560,8 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         menu.minimumWidth = 264
 
         func markIconVisible(_ item: NSMenuItem) {
-            if #available(macOS 27.0, *) {
-                item.preferredImageVisibility = .visible
+            if #available(macOS 27.0, *), item.responds(to: Selector(("setPreferredImageVisibility:"))) {
+                item.setValue(1, forKey: "preferredImageVisibility")
             }
         }
 
@@ -603,6 +628,13 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         duoItem.image = ToolkitIcons.menuBadgeImage(for: .duo)
         markIconVisible(duoItem)
         duoItem.subtitle = model.status(.duo, short: true)
+
+        let voiceItem = menu.addItem(withTitle: Pane.voiceOrb.title, action: #selector(openSection(_:)), keyEquivalent: "")
+        voiceItem.target = self
+        voiceItem.tag = Pane.voiceOrb.rawValue
+        voiceItem.image = ToolkitIcons.menuBadgeImage(for: .voiceOrb)
+        markIconVisible(voiceItem)
+        voiceItem.subtitle = model.status(.voiceOrb, short: true)
 
         // Section 3: Updates, Settings, Quit.
         menu.addItem(.separator())
@@ -671,7 +703,7 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             // Keep the SwiftUI minimum active when the host installs its toolbar and restores the frame.
             host.sizingOptions = [.minSize]
             host.safeAreaRegions = []
-            let window = NSWindow(contentRect: NSRect(x:0, y:0, width:740, height:670),
+            let window = ToolkitSettingsWindow(contentRect: NSRect(x:0, y:0, width:740, height:670),
                 styleMask:[.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
                 backing: .buffered, defer:false)
             window.title = ""
@@ -782,7 +814,9 @@ struct IsletMain {
                 ("screenPin", ScreenPinManager.selfTest()),
                 ("clipboard", ClipboardManager.selfTest()),
                 ("aiQuota", AIQuotaManager.selfTest()),
-                ("duo", DuoMotion.selfTest())
+                ("duo", DuoMotion.selfTest()),
+                ("dynamicIsland", DynamicIslandCoordinator.selfTest()),
+                ("voiceOrb", VoiceOrbManager.selfTest())
             ]
             checks.forEach { print($0.0, $0.1 ? "PASS" : "FAILED") }
             exit(checks.allSatisfy { $0.1 } ? 0 : 1)
@@ -815,5 +849,16 @@ struct IsletMain {
         let delegate = IsletApp()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+private final class ToolkitSettingsWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "w", attachedSheet == nil {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }

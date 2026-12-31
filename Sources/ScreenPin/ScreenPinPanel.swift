@@ -15,7 +15,36 @@ private enum PinCommand {
 
 @MainActor
 private final class PinOverlayModel: ObservableObject {
-    @Published var isHovering = false
+    @Published var showsControls = false
+    private var controlsTimeout: Timer?
+
+    func pointerInside(_ inside: Bool) {
+        // A finger can be on the image while the mouse is elsewhere.
+        guard controlsTimeout == nil else { return }
+        showsControls = inside
+    }
+
+    func revealControls() {
+        guard !isMarking else { return }
+        controlsTimeout?.invalidate()
+        showsControls = true
+        let timer = Timer(timeInterval: 3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hideControls() }
+        }
+        controlsTimeout = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func extendControlsIfNeeded() {
+        if controlsTimeout != nil { revealControls() }
+    }
+
+    func hideControls() {
+        controlsTimeout?.invalidate()
+        controlsTimeout = nil
+        showsControls = false
+    }
+
     @Published var editingRect: CGRect?
     var isMarking: Bool { editingRect != nil }
     @Published var shelfEnabled = true
@@ -100,7 +129,7 @@ private struct PinOverlayView: View {
         let rows = marking ? PinMarkupCanvas.Picker.allCases.map {
             PinBrushRow($0, active: canvas.picker, windowWidth: model.windowSize.width)
         } : []
-        let showToolbar = marking || (model.isHovering && layout.fitsToolbar)
+        let showToolbar = marking || (model.showsControls && layout.fitsToolbar)
         let size = marking ? PinOverlayLayout.diameter : layout.buttonSize
         ZStack(alignment: .bottom) {
             if !marking {
@@ -117,8 +146,8 @@ private struct PinOverlayView: View {
                         destructive: true, helpText: PinCommand.close + " · Esc", tooltipAbove: false
                     ) { model.onClose?() }
                 }
-                .opacity(model.isHovering ? 1 : 0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.isHovering)
+                .opacity(model.showsControls ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.showsControls)
                 .frame(maxHeight: .infinity, alignment: .top)
             }
             if showToolbar {
@@ -664,7 +693,7 @@ final class PinWindow: NSPanel, NSSharingServiceDelegate {
 
     func setHoveringForPreview(_ hovering: Bool) {
         withAnimation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: 0.14)) {
-            overlayModel.isHovering = hovering
+            overlayModel.showsControls = hovering
         }
     }
 
@@ -724,6 +753,7 @@ final class PinWindow: NSPanel, NSSharingServiceDelegate {
         guard !overlayModel.isMarking, let area = (screen ?? NSScreen.main)?.visibleFrame else { return }
         ShelfTooltipPanel.shared.hide()
         (contentView as? PinContentView)?.cancelDrag()
+        overlayModel.hideControls()
         restingFrame = frame
         canvas.beginEditing()
 
@@ -859,7 +889,18 @@ final class PinWindow: NSPanel, NSSharingServiceDelegate {
         showHUD("隔空投送失败", symbol: "exclamationmark.triangle.fill")
     }
 
+    override func sendEvent(_ event: NSEvent) {
+        // Keep controls alive through a second interaction with a child button.
+        if event.type == .leftMouseDown {
+            overlayModel.extendControlsIfNeeded()
+        } else if #available(macOS 27, *), event.type == .directTouch, event.touches(matching: .began, in: nil).isEmpty == false {
+            overlayModel.extendControlsIfNeeded()
+        }
+        super.sendEvent(event)
+    }
+
     func dismissPin() {
+        overlayModel.hideControls()
         endMarkup()
         hudWork?.cancel()
         hudWork = nil
@@ -965,6 +1006,9 @@ private final class PinContentView: NSView {
         overlayHost.wantsLayer = true
         overlayHost.layer?.masksToBounds = false
         addSubview(overlayHost)
+        // ShelfTouch accepts direct taps on the photo only, leaving the
+        // toolbar, markup canvas and ordinary trackpad events untouched.
+        ShelfTouch.install(ShelfTap(target: self, action: #selector(tappedPhoto)), on: self)
 
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -1006,7 +1050,7 @@ private final class PinContentView: NSView {
             if local.y < PinOverlayLayout.pickerHeight && ownerWindow?.canvas.picker == nil { return nil }
             return local.y < PinOverlayLayout.editHeight ? overlayHost.hitTest(local) : nil
         }
-        if overlayModel.isHovering {
+        if overlayModel.showsControls {
             let layout = PinOverlayLayout(size: bounds.size)
             let fold = overlayModel.shelfEnabled && layout.fitsFold && layout.cornerRect(leading: true).contains(local)
             if fold || layout.cornerRect(leading: false).contains(local),
@@ -1026,16 +1070,16 @@ private final class PinContentView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    @objc private func tappedPhoto() {
+        overlayModel.revealControls()
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        withAnimation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: 0.14)) {
-            overlayModel.isHovering = true
-        }
+        overlayModel.pointerInside(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        withAnimation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: 0.14)) {
-            overlayModel.isHovering = false
-        }
+        overlayModel.pointerInside(false)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1086,18 +1130,15 @@ private final class PinContentView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if didDrag { NSCursor.pop() }
-        dragStartMouseLocation = nil
-        dragStartWindowOrigin = nil
-        didDrag = false
+        let tapped = dragStartMouseLocation != nil && !didDrag && event.clickCount == 1
+        cancelDrag()
+        if tapped { overlayModel.revealControls() }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil && didDrag {
-            NSCursor.pop()
-            dragStartMouseLocation = nil
-            dragStartWindowOrigin = nil
-            didDrag = false
+        if newWindow == nil {
+            cancelDrag()
+            overlayModel.hideControls()
         }
         super.viewWillMove(toWindow: newWindow)
     }

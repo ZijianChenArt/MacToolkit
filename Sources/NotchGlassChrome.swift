@@ -78,7 +78,7 @@ struct NotchHeaderGlassView: View {
         HStack(alignment: .center, spacing: 8) {
             if let group = model.groupTitle, model.activeTab == .files {
                 HStack(spacing: 6) {
-                    NotchHeaderIconPill(column: 0, symbol: "chevron.left", helpText: "返回暂存盘（Esc）") { model.onBack?() }
+                    NotchHeaderIconPill(part: .back, column: 0, symbol: "chevron.left", helpText: "返回暂存盘（Esc）") { model.onBack?() }
                         .clipboardPart(.header(0))
                     Text(group).font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1).truncationMode(.middle).frame(maxWidth: compact ? 82 : 180, alignment: .leading)
@@ -87,7 +87,7 @@ struct NotchHeaderGlassView: View {
                         .fixedSize().clipboardPart(.headerTitle(1))
                 }
             } else if model.filesEnabled && model.clipboardEnabled {
-                TrayGlassGroup {
+                TrayGlassGroup(parts: [.files, .clipboard]) {
                     HStack(spacing: 8) {
                         NotchHeaderTabPill(
                             column: 0, title: model.filesTabTitle,
@@ -114,7 +114,6 @@ struct NotchHeaderGlassView: View {
                         .clipboardPart(.header(1), sharedLabel: true)
                     }
                 }
-                .clipboardGlassFocus(.header(1))
             } else if model.filesEnabled {
                 HStack(spacing: 6) {
                     Text("文件暂存")
@@ -157,17 +156,17 @@ struct NotchHeaderGlassView: View {
 
             Spacer(minLength: 16)
 
-            TrayGlassGroup {
+            TrayGlassGroup(parts: TrayPart.headerTools) {
                 HStack(spacing: 8) {
                     if model.loosePins && model.screenPinEnabled && model.filesEnabled && model.activeTab == .files {
-                        NotchHeaderIconPill(column: 1, symbol: FileProcessAction.collectPins.symbol, helpText: FileProcessAction.collectPins.title + " · 未分组贴图") {
+                        NotchHeaderIconPill(part: .collect, column: 1, symbol: FileProcessAction.collectPins.symbol, helpText: FileProcessAction.collectPins.title + " · 未分组贴图") {
                             model.onCollect?()
                         }
                         .clipboardPart(.header(1))
                     }
                     if model.screenPinEnabled {
                         NotchHeaderIconPill(
-                            column: 2, symbol: "camera.viewfinder",
+                            part: .capture, column: 2, symbol: "camera.viewfinder",
                             helpText: "截图并悬浮贴图（\(model.screenPinHotkey)）"
                         ) {
                             model.onScreenshot?()
@@ -188,7 +187,7 @@ struct NotchHeaderGlassView: View {
                     }
 
                     NotchHeaderIconPill(
-                        column: 4, symbol: "chevron.up",
+                        part: .close, column: 4, symbol: "chevron.up",
                         helpText: "收起面板（Esc）"
                     ) {
                         model.onClose?()
@@ -197,7 +196,6 @@ struct NotchHeaderGlassView: View {
                     .clipboardPart(.header(4))
                 }
             }
-            .clipboardGlassFocus(.header(3))
         }
         .padding(.horizontal, horizontalPadding)
         .frame(maxWidth: .infinity)
@@ -238,7 +236,7 @@ private struct NotchHeaderTabPill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Capsule(), tint: selected ? .white.opacity(0.28) : nil)
+        .frostedControlGlass(in: Capsule(), part: column == 0 ? .files : .clipboard, tint: selected ? .white.opacity(0.28) : nil)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .notchTooltip(helpText, preferAbove: false) { hovering = $0 }
@@ -264,7 +262,7 @@ struct NotchPageCircleButton: View {
         .buttonStyle(.plain)
         .fixedSize()
         .disabled(!enabled)
-        .frostedControlGlass(in: Circle())
+        .frostedControlGlass(in: Circle(), part: .page)
         .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: true) { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -272,6 +270,7 @@ struct NotchPageCircleButton: View {
 }
 
 private struct NotchHeaderIconPill: View {
+    let part: TrayPart
     let column: Int
     let symbol: String
     let helpText: String
@@ -289,7 +288,7 @@ private struct NotchHeaderIconPill: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .frostedControlGlass(in: Circle())
+        .frostedControlGlass(in: Circle(), part: part)
         .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: false) { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -333,7 +332,7 @@ private struct NotchHeaderClearPill: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Capsule())
+        .frostedControlGlass(in: Capsule(), part: .clear)
         .accessibilityLabel(helpText)
         .notchTooltip(helpText, preferAbove: false) { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -343,7 +342,7 @@ private struct NotchHeaderClearPill: View {
 // Match the two footer controls without nesting two native glass surfaces.
 // Only the actionable capsules respond to pointer movement and presses.
 struct NotchFooterGlass: ViewModifier {
-    let underNotch: Bool
+    var part: TrayPart = .shortcuts
     var active = false
     var hint = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -352,34 +351,22 @@ struct NotchFooterGlass: ViewModifier {
     var feedbackTint: Color?
     var feedback = false
 
-    private var glint: some View {
-        Capsule().strokeBorder(
-            LinearGradient(colors: [.white.opacity(0.27), .white.opacity(0.06), .white.opacity(0.52)],
-                           startPoint: .top, endPoint: .bottom),
-            lineWidth: 0.65
-        ).allowsHitTesting(false)
-    }
-
     func body(content: Content) -> some View {
-        if appearance.usesLowTrayGlass && (hint || feedback) && !reduceTransparency {
-            // Passive text can share the tray backdrop.
+        if hint || part == .refresh || part == .settings || feedback {
             content
-                .background(.black.opacity(0.25), in: Capsule())
-                .overlay { glint }
+                .background {
+                    TraySurface(enabled: appearance.enabled(part) && !reduceTransparency) {
+                        TrayButtonFace(shape: Capsule())
+                    } optical: {
+                        Capsule().fill(.black.opacity(0.22))
+                            .glassEffect(appearance.controlGlass(tint: feedbackTint, interactive: !hint && !feedback),
+                                         in: Capsule())
+                            .overlay(Capsule().strokeBorder(TrayButtonFace<Capsule>.rim, lineWidth: 0.65))
+                    }
+                }
                 .environment(\.colorScheme, .dark)
-        } else if feedback {
-            content.frostedControlGlass(in: Capsule(), tint: feedbackTint, interactive: false)
-        } else if underNotch && !reduceTransparency && appearance.usesButtonGlass {
-            let surface = appearance.controlGlass(tint: active ? .accentColor.opacity(0.26) : nil, interactive: !hint)
-            content
-                .background(.black.opacity(0.25), in: Capsule())
-                .glassEffect(surface, in: Capsule())
-                .overlay { glint }
-                .environment(\.colorScheme, .dark)
-        } else if hint {
-            content.frostedCardGlass(in: Capsule())
         } else {
-            content.frostedControlGlass(in: Capsule(), tint: active ? .white.opacity(0.22) : nil)
+            content.frostedControlGlass(in: Capsule(), part: part, tint: active ? .white.opacity(0.22) : nil)
         }
     }
 }
@@ -459,6 +446,7 @@ struct NotchActionBarGlassView: View {
 }
 
 struct NotchInlineDrawerContent: View {
+    @Environment(\.trayMotion) private var motion
     @ObservedObject var model: NotchChromeModel
     let drawer: NotchDrawerMode
 
@@ -475,6 +463,7 @@ struct NotchInlineDrawerContent: View {
                 controls.clipboardPart(.quota, sharedLabel: true)
             }
         }
+        .environment(\.trayMotion, motion?.drawer ?? motion)
         .transition(drawer == .aiQuota ? .opacity : .opacity.combined(with: .offset(y: -5)))
     }
 
@@ -658,49 +647,45 @@ struct NotchInlineDrawerContent: View {
     }
 }
 
-// These cards sit over the clearest part of the tray. Use one neutral
-// backing in both tiers, leaving the live refraction to the outer lens.
+// Only the card backing changes material. Quota labels remain in place.
 private struct QuotaCardSurface: ViewModifier {
+    let part: TrayPart
+    @ObservedObject private var appearance = GlassAppearance.shared
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        content
-            .background {
-                shape.fill(LinearGradient(
-                    colors: [Color(white: 0.245), Color(white: 0.19)],
-                    startPoint: .top, endPoint: .bottom
-                )).opacity(opaque ? 1 : 0.78)
+        content.background {
+            TraySurface(enabled: appearance.enabled(part) && !opaque) {
+                if opaque { shape.fill(Color(white: 0.25)) }
+                else { InformationCardFill() }
+            } optical: {
+                Color.clear.glassEffect(appearance.material, in: shape)
             }
-            .overlay {
-                shape.strokeBorder(.white.opacity(0.13), lineWidth: 0.65)
-                    .allowsHitTesting(false)
-            }
+        }
     }
 }
 
 private struct QuotaPillSurface: ViewModifier {
+    let part: TrayPart
     @ObservedObject private var appearance = GlassAppearance.shared
     @Environment(\.accessibilityReduceTransparency) private var opaque
-    var passive = false
     var active = false
     var hovering = false
 
     func body(content: Content) -> some View {
-        let fill = hovering ? 0.32 : (active ? 0.27 : 0.14)
-        let pill = content
-            .background(Color(white: fill).opacity(opaque ? 1 : 0.74), in: Capsule())
-            .environment(\.colorScheme, .dark)
-        if passive {
-            pill
-        } else if !appearance.usesButtonGlass || opaque {
-            pill.overlay {
-                Capsule().strokeBorder(.white.opacity(active ? 0.42 : 0.22), lineWidth: 0.7)
-                    .allowsHitTesting(false)
+        let tint: Color? = active ? .white.opacity(0.20) : (hovering ? .white.opacity(0.16) : nil)
+        content
+            .background {
+                TraySurface(enabled: !opaque && appearance.enabled(part)) {
+                    TrayButtonFace(shape: Capsule(), tint: tint)
+                } optical: {
+                    Capsule().fill(.black.opacity(0.22))
+                        .glassEffect(appearance.controlGlass(tint: tint, interactive: true), in: Capsule())
+                        .overlay(Capsule().strokeBorder(TrayButtonFace<Capsule>.rim, lineWidth: 0.65))
+                }
             }
-        } else {
-            pill.glassEffect(appearance.controlGlass(), in: Capsule())
-        }
+            .environment(\.colorScheme, .dark)
     }
 }
 
@@ -729,12 +714,12 @@ struct NotchAIQuotaOnlyView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .modifier(QuotaPillSurface())
+                    .modifier(NotchFooterGlass(part: .settings))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.vertical, 10)
                 .padding(.horizontal, 16)
-                .modifier(QuotaCardSurface())
+                .modifier(QuotaCardSurface(part: .quotaEmpty))
                 .clipboardPart(.quotaCard(0, standalone: true))
             } else {
                 NotchAIQuotaDrawerView(model: model, standalone: true)
@@ -746,6 +731,7 @@ struct NotchAIQuotaOnlyView: View {
 }
 
 private struct NotchAIQuotaDrawerView: View {
+    @ObservedObject private var appearance = GlassAppearance.shared
     @ObservedObject var model: NotchChromeModel
     var standalone = false
 
@@ -761,12 +747,18 @@ private struct NotchAIQuotaDrawerView: View {
             HStack(alignment: .center, spacing: 8) {
                 if !model.aiQuotaLastUpdated.isEmpty {
                     Text(model.aiQuotaLastUpdated)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.primary.opacity(0.90))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.9), radius: 1.5, y: 0.5)
                         .monospacedDigit()
-                        .padding(.horizontal, 9)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
                         .frame(height: ShelfLayout.inlineControl)
-                        .modifier(QuotaPillSurface(passive: true))
+                        .background {
+                            TraySurface(enabled: appearance.enabled(.timestamp)) { Color.clear } optical: {
+                                Color.clear.glassEffect(appearance.material, in: Capsule())
+                            }
+                        }
                 }
                 Spacer()
                 Button {
@@ -785,7 +777,7 @@ private struct NotchAIQuotaDrawerView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.aiQuotaRefreshing)
-                .modifier(QuotaPillSurface())
+                .modifier(NotchFooterGlass(part: .refresh))
 
                 Button {
                     model.onOpenAIQuotaSettings?()
@@ -802,7 +794,7 @@ private struct NotchAIQuotaDrawerView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .modifier(QuotaPillSurface())
+                .modifier(NotchFooterGlass(part: .settings))
             }
             .frame(height: 24)
             .clipboardPart(.quotaControls(standalone: standalone))
@@ -886,7 +878,7 @@ struct NotchInlineAIQuotaCapsule: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .modifier(QuotaPillSurface(active: isActive, hovering: hovering))
+        .modifier(QuotaPillSurface(part: .quota, active: isActive, hovering: hovering))
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityLabel(isActive ? "收起 AI 额度" : "展开 AI 额度")
         .accessibilityValue(snapshots.map { "\($0.provider.displayName) \($0.summaryLine)" }.joined(separator: "，"))
@@ -904,7 +896,7 @@ struct NotchInlineAIQuotaCapsule: View {
                 .monospacedDigit()
                 .lineLimit(1)
                 .foregroundStyle(isLow ? scheme.lowQuotaColor : Color.primary.opacity(textOpacity))
-                .shadow(color: .black.opacity(isLow ? 0.45 : 0.30), radius: GlassAppearance.shared.lightweight ? 0 : 0.8, y: 0.4)
+                .shadow(color: .black.opacity(isLow ? 0.45 : 0.30), radius: 0.8, y: 0.4)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.primary.opacity(0.20))
@@ -955,7 +947,7 @@ private struct NotchAIQuotaMiniCard: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .modifier(QuotaCardSurface())
+        .modifier(QuotaCardSurface(part: .provider(snap.provider)))
         .notchTooltip("\(snap.provider.displayName)：\(snap.summaryLine)", preferAbove: true)
     }
 
@@ -1021,7 +1013,7 @@ private struct NotchFFmpegMissingHint: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 28)
-        .frostedControlGlass(in: Capsule(), tint: .orange.opacity(0.20), interactive: false)
+        .frostedControlGlass(in: Capsule(), part: .warning, tint: .orange.opacity(0.20), interactive: false)
         .frame(height: NotchDrawerMode.videoFormat.height)
     }
 }
@@ -1050,7 +1042,7 @@ private struct NotchDrawerOptionPill: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Capsule(), tint: selected ? .white.opacity(0.22) : nil)
+        .frostedControlGlass(in: Capsule(), part: .option, tint: selected ? .white.opacity(0.22) : nil)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(helpText)
         .notchTooltip(helpText, preferAbove: true) { hovering = $0 }
@@ -1087,7 +1079,7 @@ private struct NotchDrawerTogglePill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Capsule(), tint: isOn ? .white.opacity(0.18) : nil)
+        .frostedControlGlass(in: Capsule(), part: .toggle, tint: isOn ? .white.opacity(0.18) : nil)
         .accessibilityLabel(title)
         .accessibilityValue(isOn ? "已开启" : "已关闭")
         .accessibilityHint(helpText)
@@ -1118,7 +1110,7 @@ private struct NotchDrawerPrimaryPill: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .frostedControlGlass(in: Capsule(), tint: Color.accentColor.opacity(0.65))
+        .frostedControlGlass(in: Capsule(), part: .primary, tint: Color.accentColor.opacity(0.65))
         .alwaysHover { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
     }
@@ -1150,7 +1142,7 @@ private struct NotchOverflowMenuPill: View {
         .buttonStyle(.plain)
         .frame(width: ShelfLayout.mainControl, height: ShelfLayout.mainControl)
         .fixedSize()
-        .modifier(NotchFooterGlass(underNotch: false))
+        .modifier(NotchFooterGlass(part: .more))
         .accessibilityLabel("更多操作")
         .notchTooltip("更多操作", preferAbove: true) { hovering = $0 }
         .animation(GlassAppearance.shared.reduceMotion ? nil : .easeOut(duration: hovering ? 0.04 : 0.08), value: hovering)
@@ -1188,7 +1180,7 @@ private struct NotchGlassActionPill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .modifier(NotchFooterGlass(underNotch: underNotch, active: isActive))
+        .modifier(NotchFooterGlass(part: .action(action), active: isActive))
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityHint(action.hint)
         .notchTooltip(action.hint, preferAbove: true) { hovering = $0 }
@@ -1261,6 +1253,6 @@ private struct NotchStatusGlassBar: View {
         .background(isError ? Color.orange.opacity(0.26) : .clear, in: Capsule())
         .overlay(Capsule().strokeBorder(isError ? Color.orange.opacity(0.55) : .clear, lineWidth: 0.75))
         .clipShape(Capsule())
-        .modifier(NotchFooterGlass(underNotch: false, feedbackTint: isError ? .orange.opacity(0.45) : nil, feedback: true))
+        .modifier(NotchFooterGlass(part: .feedback, feedbackTint: isError ? .orange.opacity(0.45) : nil, feedback: true))
     }
 }

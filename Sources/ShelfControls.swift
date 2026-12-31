@@ -404,9 +404,9 @@ final class ShelfTooltipPanel {
     }
 
     private func applyBackdropStyle() {
-        let opaque = GlassAppearance.shared.flatButtons
+        let opaque = !GlassAppearance.shared.enabled(.tooltip)
         showingFlat = opaque
-        label.shadow?.shadowBlurRadius = GlassAppearance.shared.lightweight ? 0 : 1.5
+        label.shadow?.shadowBlurRadius = 1.5
         if opaque {
             glassView?.removeFromSuperview()
             glassView = nil
@@ -477,7 +477,7 @@ final class ShelfTooltipPanel {
 
     private func present(_ text: String, relativeTo view: NSView, preferAbove: Bool) {
         let appearance = GlassAppearance.shared
-        if showingFlat != appearance.flatButtons || (!showingFlat && glassView?.style != appearance.nsGlassStyle) {
+        if showingFlat == appearance.enabled(.tooltip) || (!showingFlat && glassView?.style != appearance.nsGlassStyle) {
             applyBackdropStyle()
         }
         guard let window = view.window,
@@ -556,6 +556,8 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
 
     private var glassView: NSGlassEffectView?
     private let bgLayer = CALayer()
+    private let rim = CAGradientLayer()
+    private let rimMask = CAShapeLayer()
     private let iconView = NSImageView()
     private var destructive = true
     private var hovering = false
@@ -563,9 +565,12 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
     private var parentSelected = false
     private var pressed = false
 
+    var glassActive = false
+    private let part: TrayPart
     init(hint: String = "", tooltipAbove: Bool = false, idleAlpha: CGFloat = 0.55,
-         size: Size = .tile, action: (() -> Void)? = nil) {
+         size: Size = .tile, part: TrayPart = .removeFile, action: (() -> Void)? = nil) {
         self.hint = hint
+        self.part = part
         self.size = size
         self.tooltipAbove = tooltipAbove
         self.idleAlpha = idleAlpha
@@ -573,6 +578,7 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
 
         let diameter = size == .clipboard ? ClipboardActionLayout.diameter : Self.diameter
         super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        ShelfTouch.install(ShelfTap(target: self, action: #selector(tapControl)), on: self)
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -581,8 +587,13 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         layer?.shadowRadius = 3.5
         layer?.shadowOffset = CGSize(width: 0, height: -1)
 
-        bgLayer.borderWidth = 0.75
         layer?.addSublayer(bgLayer)
+        rim.colors = [0.27, 0.06, 0.52].map { NSColor.white.withAlphaComponent($0).cgColor }
+        rimMask.fillColor = nil
+        rimMask.strokeColor = NSColor.white.cgColor
+        rimMask.lineWidth = 0.65
+        rim.mask = rimMask
+        bgLayer.addSublayer(rim)
 
         iconView.imageScaling = .scaleProportionallyDown
         let symbolShadow = NSShadow()
@@ -638,6 +649,9 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         CATransaction.setDisableActions(true)
         bgLayer.frame = bounds
         bgLayer.cornerRadius = radius
+        rim.frame = bounds
+        rimMask.frame = bounds
+        rimMask.path = CGPath(ellipseIn: bounds.insetBy(dx: 0.325, dy: 0.325), transform: nil)
         layer?.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
         CATransaction.commit()
 
@@ -650,13 +664,16 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         )
     }
 
+    func updateGlassOpacity(_ amount: CGFloat) { glassView?.alphaValue = amount }
+
     func updateAppearance(animated: Bool = false) {
         let glassAppearance = GlassAppearance.shared
-        let opaque = glassAppearance.flatButtons
-        layer?.shadowOpacity = glassAppearance.lightweight ? 0 : 0.38
+        let opaque = !glassActive || !glassAppearance.enabled(part)
+        layer?.shadowOpacity = 0.38
         if !opaque, glassView == nil {
             let glass = NSGlassEffectView(frame: bounds)
             glass.cornerRadius = bounds.width / 2
+            glass.isHidden = true
             addSubview(glass, positioned: .below, relativeTo: iconView)
             glassView = glass
         }
@@ -673,7 +690,8 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
         } else if hovering {
             bg = (destructive ? NSColor.systemRed : .controlAccentColor).withAlphaComponent(0.86)
         } else {
-            bg = opaque ? NSColor(calibratedWhite: 0.12, alpha: 1) : .clear
+            bg = glassAppearance.flatControls ? NSColor(white: 0.15, alpha: 1) :
+                (opaque ? NSColor.black.withAlphaComponent(0.25) : .clear)
         }
         let border = NSColor.white.withAlphaComponent((hovering || pressed) ? 0.65 : 0.36)
         let fg = (hovering || pressed) ? NSColor.white : NSColor.white.withAlphaComponent(0.94)
@@ -688,6 +706,8 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
             CATransaction.setDisableActions(true)
         }
         bgLayer.backgroundColor = bg.cgColor
+        rim.isHidden = !opaque
+        bgLayer.borderWidth = opaque ? 0 : 0.75
         bgLayer.borderColor = border.cgColor
         let scale: CGFloat = pressed ? 0.92 : 1.0
         if let layer {
@@ -739,6 +759,15 @@ final class CircularCloseButton: NSView, PointerHoverTarget {
 
     override func mouseExited(with event: NSEvent) {
         AlwaysHoverTracker.shared.syncNow()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    @objc private func tapControl() {
+        ShelfTooltipPanel.shared.hide(for: self)
+        actionHandler?()
     }
 
     override func mouseDown(with event: NSEvent) {

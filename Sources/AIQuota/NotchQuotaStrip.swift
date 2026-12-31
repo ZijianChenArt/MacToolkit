@@ -25,7 +25,7 @@ private struct NotchIndicator: ViewModifier {
     let motion: NotchIndicatorMotion
     func body(content: Content) -> some View {
         content.scaleEffect(motion.scale)
-            .blur(radius: GlassAppearance.shared.lightweight ? 0 : motion.blur)
+            .blur(radius: motion.blur)
             .offset(y: motion.y)
             .opacity(motion.opacity)
     }
@@ -48,7 +48,8 @@ struct NotchQuotaStrip: View, Equatable {
     var expansion: CGFloat = 0
 
     var body: some View {
-        let side = min(Self.diameter, max(0, height - 4))
+        let maxRing: CGFloat = height >= 34 ? 28 : Self.diameter
+        let side = min(maxRing, max(0, height - (height >= 34 ? 10 : 4)))
         HStack(spacing: Self.spacing) {
             ForEach(snapshots.enumerated(), id: \.element.id) { index, snapshot in
                 let gauge = snapshot.notchGauge(mode: mode)

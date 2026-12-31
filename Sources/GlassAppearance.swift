@@ -1,95 +1,37 @@
 import AppKit
-import IOKit
 import SwiftUI
 
 @MainActor
 final class GlassAppearance: ObservableObject {
     static let shared = GlassAppearance()
     static let defaultsKey = "ui.liquidGlassFrost"
-    static let qualityKey = "shelf.effectQuality"
-    static let edgeBlurKey = "shelf.qualityEdgeBlur"
-    static let lowTrayGlassKey = "shelf.lowTrayGlass"
-
-    enum Quality: String, CaseIterable {
-        // Keep the on-disk identifiers used by existing installations.
-        case low, high
-
-        // Use the product family, not the processor, display or fan count.
-        // On recent Macs the hardware identifier alone omits the family.
-        static func recommended(productName: String?, model: String?) -> Self {
-            if let productName {
-                if productName.hasPrefix("MacBook Air") { return .low }
-                if productName.hasPrefix("MacBook Pro") { return .high }
-            }
-            guard let model else { return .high }
-            if model.hasPrefix("MacBookAir") { return .low }
-            // Apple silicon fallback when the product name is unavailable.
-            // https://support.apple.com/102869
-            switch model {
-            case "Mac14,2", "Mac14,15", "Mac15,12", "Mac15,13",
-                 "Mac16,12", "Mac16,13", "Mac17,3", "Mac17,4": return .low
-            default: return .high
-            }
-        }
-
-        static let machineDefault: Self = {
-            func property(_ path: String, _ key: String) -> String? {
-                let entry = IORegistryEntryFromPath(kIOMainPortDefault, path)
-                guard entry != 0 else { return nil }
-                defer { IOObjectRelease(entry) }
-                let value = IORegistryEntryCreateCFProperty(entry, key as CFString, nil, 0)?.takeRetainedValue()
-                if let data = value as? Data {
-                    return String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
-                }
-                return value as? String
-            }
-            return recommended(productName: property("IODeviceTree:/product", "product-name"),
-                               model: property("IODeviceTree:/", "model"))
-        }()
-
-        var title: String {
-            switch self {
-            case .low: "性能档"
-            case .high: "质量档"
-            }
-        }
-
-        var detail: String {
-            switch self {
-            case .low: "保留位移、缩放和渐显，列表边缘渐隐。"
-            case .high: "保留液态玻璃，图标和文字错开出现，逐渐变清晰。"
-            }
-        }
+    static let edgeBlurKey = "shelf.materials.edgeBlur"
+    private static let materialsKey = "shelf.materials.glass"
+    @Published private(set) var trayMaterials: Set<String> {
+        didSet { UserDefaults.standard.set(trayMaterials.sorted(), forKey: Self.materialsKey) }
     }
 
-    @Published var quality: Quality {
-        didSet {
-            guard oldValue != quality else { return }
-            // Record the legacy edge preference before switching tiers.
-            UserDefaults.standard.set(qualityEdgeBlur, forKey: Self.edgeBlurKey)
-            UserDefaults.standard.set(lowTrayGlass, forKey: Self.lowTrayGlassKey)
-            UserDefaults.standard.set(quality.rawValue, forKey: Self.qualityKey)
-        }
+    func enabled(_ part: TrayPart) -> Bool {
+        trayMaterials.contains(part.id) && !flatControls
     }
+
+    func setGlass(_ value: Bool, for part: TrayPart) {
+        if value { trayMaterials.insert(part.id) } else { trayMaterials.remove(part.id) }
+    }
+
+    func setTrayMaterials(_ ids: Set<String>) {
+        trayMaterials = ids
+        qualityEdgeBlur = false
+    }
+
     @Published var qualityEdgeBlur: Bool {
         didSet {
             guard qualityEdgeBlur != oldValue else { return }
             UserDefaults.standard.set(qualityEdgeBlur, forKey: Self.edgeBlurKey)
         }
     }
-    var usesEdgeBlur: Bool { quality == .high && qualityEdgeBlur }
-    @Published var lowTrayGlass: Bool {
-        didSet {
-            if oldValue != lowTrayGlass { UserDefaults.standard.set(lowTrayGlass, forKey: Self.lowTrayGlassKey) }
-        }
-    }
-    var lightweight: Bool { quality == .low }
-    var usesButtonGlass: Bool { !lightweight || lowTrayGlass }
-    var flatButtons: Bool { !usesButtonGlass || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
-    var usesLowTrayGlass: Bool {
-        lightweight && lowTrayGlass && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-    }
-    var flatControls: Bool { lightweight || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
+    var usesEdgeBlur: Bool { qualityEdgeBlur }
+    var flatControls: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     enum Level: CaseIterable {
@@ -113,15 +55,9 @@ final class GlassAppearance: ObservableObject {
     }
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: Self.qualityKey)
-        let initial = saved == "medium" ? Quality.high : saved.flatMap(Quality.init(rawValue:)) ?? .machineDefault
-        quality = initial
-        // Existing choices, including the former medium tier, take precedence.
-        // Leave automatic defaults unwritten until the user makes a selection.
-        qualityEdgeBlur = UserDefaults.standard.object(forKey: Self.edgeBlurKey) as? Bool
-            ?? (saved == Quality.high.rawValue || saved == Quality.low.rawValue)
-        lowTrayGlass = UserDefaults.standard.object(forKey: Self.lowTrayGlassKey) as? Bool
-            ?? (saved == nil && initial == .low)
+        trayMaterials = Set(UserDefaults.standard.stringArray(forKey: Self.materialsKey) ?? [TrayPart.plate.id])
+            .intersection(TrayPart.allIDs)
+        qualityEdgeBlur = UserDefaults.standard.bool(forKey: Self.edgeBlurKey)
         level = Level(saved: UserDefaults.standard.object(forKey: Self.defaultsKey) as? Double ?? 0.5)
     }
 
@@ -145,9 +81,30 @@ final class GlassAppearance: ObservableObject {
     }
 }
 
+// Shared by the toolbar, row actions, keyboard hint and quota controls.
+// The stroke is inset so a change of material never affects the hit area.
+struct TrayButtonFace<S: InsettableShape>: View {
+    let shape: S
+    var tint: Color?
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    static var rim: LinearGradient {
+        LinearGradient(colors: [.white.opacity(0.27), .white.opacity(0.06), .white.opacity(0.52)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+
+    var body: some View {
+        shape.fill(opaque ? Color(white: 0.15) : .black.opacity(0.25))
+            .overlay { if let tint { shape.fill(tint.opacity(0.55)) } }
+            .overlay(shape.strokeBorder(Self.rim, lineWidth: 0.65))
+            .allowsHitTesting(false)
+    }
+}
+
 struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
     @ObservedObject private var glass = GlassAppearance.shared
     let shape: S
+    let part: TrayPart
     let isCard: Bool
     let tint: Color?
     let interactive: Bool
@@ -166,12 +123,7 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     private func surface(_ content: Content) -> some View {
-        if glass.lightweight && (isCard || !glass.usesButtonGlass) {
-            let fill = selected || hovering ? 0.28 : (isCard ? 0.16 : 0.20)
-            content.background(shape.fill(Color(white: scheme == .light ? 1 - fill : fill)))
-        } else if isCard {
-            // Pure hardware-composited smoked translucent surface (zero per-card CABackdropLayer).
-            // The outer ShelfCanvas NSGlassEffectView already provides live Liquid Glass refraction.
+        if isCard && !glass.enabled(part) {
             let base = 0.30
             let normal = selected ? max(0.18, base - 0.07) : (hovering ? max(0.21, base - 0.03) : base)
             let protected = scheme == .light ? 0.61 : 0.76
@@ -191,39 +143,33 @@ struct FrostedGlassSurface<S: InsettableShape>: ViewModifier {
                         }
                     }
                 }
-        } else if reduceTransparency {
-            content
-                .background {
-                    shape.fill(tint ?? Color(white: scheme == .light ? 0.94 : 0.20))
-                }
         } else {
             let backing = scheme == .light ? Color.white : Color.black
-            // Regular panel glass can lift a dark desktop to mid-gray above a light list.
             let strength = clipboardToolbar || glass.level == .clear ? 0.46 : 0.24
-            content
-                .background {
+            content.background {
+                TraySurface(enabled: glass.enabled(part) && !reduceTransparency) {
+                    TrayButtonFace(shape: shape, tint: tint)
+                } optical: {
                     shape.fill(backing.opacity(needsContrast ? 0.82 : strength))
+                        .overlay {
+                            if glass.level == .clear {
+                                shape.strokeBorder(Color.primary.opacity(scheme == .light ? 0.16 : 0.26), lineWidth: 0.75)
+                            }
+                        }
+                        .glassEffect(glass.controlGlass(tint: tint, interactive: interactive), in: shape)
                 }
-                .overlay {
-                    if glass.level == .clear {
-                        shape.strokeBorder(Color.primary.opacity(scheme == .light ? 0.16 : 0.26), lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .glassEffect(
-                    glass.controlGlass(tint: tint, interactive: interactive),
-                    in: shape
-                )
+            }
         }
     }
 }
 
 struct TrayGlassGroup<Content: View>: View {
     @ObservedObject private var glass = GlassAppearance.shared
+    var parts: [TrayPart] = TrayPart.drawer
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        if !glass.usesButtonGlass {
+        if !parts.contains(where: { glass.enabled($0) }) {
             content()
         } else {
             GlassEffectContainer(spacing: 0) { content() }
@@ -231,10 +177,23 @@ struct TrayGlassGroup<Content: View>: View {
     }
 }
 
+private struct IsClearGlassPanelKey: EnvironmentKey { static let defaultValue = false }
+private struct GlassNeedsContrastKey: EnvironmentKey { static let defaultValue = false }
+private struct ClipboardToolbarKey: EnvironmentKey { static let defaultValue = false }
+
 extension EnvironmentValues {
-    @Entry var isClearGlassPanel = false
-    @Entry var glassNeedsContrast = false
-    @Entry var clipboardToolbar = false
+    var isClearGlassPanel: Bool {
+        get { self[IsClearGlassPanelKey.self] }
+        set { self[IsClearGlassPanelKey.self] = newValue }
+    }
+    var glassNeedsContrast: Bool {
+        get { self[GlassNeedsContrastKey.self] }
+        set { self[GlassNeedsContrastKey.self] = newValue }
+    }
+    var clipboardToolbar: Bool {
+        get { self[ClipboardToolbarKey.self] }
+        set { self[ClipboardToolbarKey.self] = newValue }
+    }
 }
 
 // Keep the selected label and its fill together so both invert on a clear
@@ -266,11 +225,13 @@ struct GlassChoiceLabel: ViewModifier {
 extension View {
     func frostedControlGlass<S: InsettableShape>(
         in shape: S,
+        part: TrayPart,
         tint: Color? = nil,
         interactive: Bool = true
     ) -> some View {
         modifier(FrostedGlassSurface(
             shape: shape,
+            part: part,
             isCard: false,
             tint: tint,
             interactive: interactive,
@@ -281,12 +242,14 @@ extension View {
 
     func frostedCardGlass<S: InsettableShape>(
         in shape: S,
+        part: TrayPart,
         selected: Bool = false,
         hovering: Bool = false,
         interactive: Bool = false
     ) -> some View {
         modifier(FrostedGlassSurface(
             shape: shape,
+            part: part,
             isCard: true,
             tint: nil,
             interactive: interactive,

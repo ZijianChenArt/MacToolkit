@@ -239,7 +239,10 @@ final class FlatHistoryScroll: NSScrollView {
         // partial scroll doesn't need to refill the row pool.
         defer {
             if input.overGlass {
-                let list = listBounds
+                // Include the toolbar above the viewport and the drawer below.
+                var list = clip
+                list.origin.y -= ClipboardEdges.searchReach
+                list.size.height += ClipboardEdges.searchReach - ShelfLayout.verticalInset
                 for index in visibleSlots(in: clip) { rows[index]?.shade(in: list) }
             }
         }
@@ -400,6 +403,9 @@ private final class HistoryRow: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        let tap = ShelfTap(target: self, action: #selector(tapRow))
+        tap.onContact = { [weak self] in self?.touchedID = self?.id }
+        ShelfTouch.install(tap, on: self)
         wantsLayer = true
         layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous
@@ -509,14 +515,14 @@ private final class HistoryRow: NSView {
     // Reuse the backing layer and a bounded palette. Scrolling only changes
     // the two stops on visible cards, never the labels or thumbnail views.
     private static let steps = 256
-    private static func palette(hovering: Bool) -> [CGColor] {
+    private static func palette(hovering: Bool, bottom: Bool) -> [CGColor] {
         (0...steps).map { index in
-            let shade = ClipboardRowShade(at: CGFloat(index) / CGFloat(steps), hovering: hovering)
+            let shade = ClipboardRowShade(at: CGFloat(index) / CGFloat(steps), hovering: hovering, bottom: bottom)
             return CGColor(srgbRed: shade.white, green: shade.white, blue: shade.white, alpha: shade.opacity)
         }
     }
-    private static let idleColors = palette(hovering: false)
-    private static let hoverColors = palette(hovering: true)
+    private static let idleColors = (palette(hovering: false, bottom: false), palette(hovering: false, bottom: true))
+    private static let hoverColors = (palette(hovering: true, bottom: false), palette(hovering: true, bottom: true))
     private var topStop = 0
     private var bottomStop = 0
 
@@ -536,7 +542,7 @@ private final class HistoryRow: NSView {
         if overGlass {
             let palette = hovered ? Self.hoverColors : Self.idleColors
             if surface.backgroundColor != nil { surface.backgroundColor = nil }
-            surface.colors = [palette[topStop], palette[bottomStop]]
+            surface.colors = [palette.0[topStop], palette.1[bottomStop]]
         } else {
             surface.colors = nil
             surface.backgroundColor = NSColor(white: hovered ? 0.22 : 0.15, alpha: 1).cgColor
@@ -600,6 +606,11 @@ private final class HistoryRow: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let view = super.hitTest(point) else { return nil }
         return buttons.first { !$0.isHidden && (view === $0 || view.isDescendant(of: $0)) } ?? self
+    }
+    private var touchedID: UUID?
+    @objc private func tapRow() {
+        defer { touchedID = nil }
+        if let touchedID, touchedID == id { perform(.paste, id: touchedID) }
     }
     private var pressedID: UUID?
     override func mouseDown(with event: NSEvent) { pressedID = id }

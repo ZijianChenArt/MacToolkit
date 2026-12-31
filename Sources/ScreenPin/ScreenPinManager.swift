@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Darwin
 
 struct CaptureDragTracker {
     private var armed: Bool
@@ -226,8 +227,8 @@ final class ScreenPinManager: ObservableObject {
         let holder = captureHolder
         holder.reset()
 
-        // Track drag start/end during interactive capture via 60Hz HID button/location polling
-        // because WindowServer's `screencapture -i` overlay swallows global NSEvent mouse monitors.
+        // Fallback for captures without selection metadata. The system overlay
+        // can consume mouse events, and direct touch need not move the pointer.
         let isLeftButtonDown: @MainActor @Sendable () -> Bool = {
             ((NSEvent.pressedMouseButtons & 1) != 0) || CGEventSource.buttonState(.hidSystemState, button: .left)
         }
@@ -297,7 +298,10 @@ final class ScreenPinManager: ObservableObject {
             let pixelSize = PinWindow.bestPixelSize(of: image)
             let origin: NSPoint?
             let resolvedScreen: NSScreen?
-            if tracker.didDrag, let start = tracker.completedStart {
+            if let selection = Self.selectionPlacement(at: tempURL, pixelSize: pixelSize) {
+                resolvedScreen = selection.screen
+                origin = selection.origin
+            } else if tracker.didDrag, let start = tracker.completedStart {
                 let end = tracker.completedEnd ?? tracker.lastKnownPoint
                 let mid = NSPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
                 resolvedScreen = NSScreen.screens.first { $0.frame.contains(mid) }
@@ -347,6 +351,43 @@ final class ScreenPinManager: ObservableObject {
                 try? FileManager.default.removeItem(at: tempURL)
             }
         }
+    }
+
+    // Read the completed screenshot directly: Spotlight may not have indexed
+    // it yet. Only selection captures have a crop that excludes window shadows.
+    private static func captureAttribute(_ key: String, at url: URL) -> Any? {
+        var bytes = [UInt8](repeating: 0, count: 1024)
+        let count = bytes.withUnsafeMutableBytes {
+            getxattr(url.path, "com.apple.metadata:" + key, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        guard count > 0 else { return nil }
+        return try? PropertyListSerialization.propertyList(from: Data(bytes.prefix(count)), format: nil)
+    }
+
+    static func selectionRect(_ values: [NSNumber], primaryTop: CGFloat) -> NSRect? {
+        guard values.count == 4, values.allSatisfy({ $0.doubleValue.isFinite }) else { return nil }
+        let width = values[2].doubleValue, height = values[3].doubleValue
+        guard width > 0, height > 0 else { return nil }
+        // The screenshot uses points from the primary screen's top left.
+        return NSRect(x: values[0].doubleValue, y: primaryTop - values[1].doubleValue - height,
+                      width: width, height: height)
+    }
+
+    private static func selectionPlacement(at url: URL, pixelSize: NSSize) -> (screen: NSScreen, origin: NSPoint)? {
+        let screens = NSScreen.screens
+        guard let top = screens.first?.frame.maxY,
+              captureAttribute("kMDItemScreenCaptureType", at: url) as? String == "selection",
+              let values = captureAttribute("kMDItemScreenCaptureGlobalRect", at: url) as? [NSNumber],
+              let rect = selectionRect(values, primaryTop: top) else { return nil }
+        func overlap(_ screen: NSScreen) -> CGFloat {
+            let area = screen.frame.intersection(rect)
+            return area.isNull ? 0 : area.width * area.height
+        }
+        guard let screen = screens.max(by: { overlap($0) < overlap($1) }), overlap(screen) > 0 else { return nil }
+        let fitted = PinWindow.fittedSize(forPixelSize: pixelSize, screenScale: screen.backingScaleFactor,
+                                          visibleFrame: screen.visibleFrame)
+        // Keep the centre fixed even when the pin is resized to fit the screen.
+        return (screen, NSPoint(x: rect.midX - fitted.width / 2, y: rect.midY - fitted.height / 2))
     }
 
     static func computeInPlaceOrigin(
@@ -578,6 +619,14 @@ final class ScreenPinManager: ObservableObject {
         guard abs(pinchedDown.clampedScale - minExpected) < 0.0001 else { return false }
         let downRatio = pinchedDown.size.width / max(1, pinchedDown.size.height)
         guard abs(downRatio - (500.0 / 40.0)) < 0.5 else { return false }
+
+        // System selection coordinates are in points, including on Retina and
+        // on displays above, below or to the left of the primary display.
+        guard selectionRect([100, 400, 300, 200], primaryTop: 900) == NSRect(x: 100, y: 300, width: 300, height: 200),
+              selectionRect([-420, -280, 300, 200], primaryTop: 900)?.origin == NSPoint(x: -420, y: 980),
+              selectionRect([100, 1100, 300, 200], primaryTop: 900)?.origin == NSPoint(x: 100, y: -400),
+              selectionRect([1, 2, 0, 4], primaryTop: 900) == nil,
+              selectionRect([1, 2], primaryTop: 900) == nil else { return false }
 
         // In-place pinning origin matches captured rect for all 4 drag directions
         let screenRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
