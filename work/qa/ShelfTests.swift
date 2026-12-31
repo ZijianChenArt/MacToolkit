@@ -1089,6 +1089,11 @@ private enum ShelfQARunner {
                      "legacy settings preserve the original outer material")
         checks.check(levels == [.clear, .regular] && levels.allSatisfy { GlassAppearance.Level(saved: $0.savedValue) == $0 },
                      "both system glass selections round-trip")
+        if CommandLine.arguments.contains("--shared-tray") {
+            ShelfCanvas.qaSharedTray(checks)
+            print("RESULT total=\(checks.total) failed=\(checks.failed)")
+            exit(checks.failed == 0 ? 0 : 1)
+        }
         let controller = ShelfController()
         Task { @MainActor in
             do { try await controller.qaRun(checks) }
@@ -1107,13 +1112,19 @@ private extension ShelfCanvas {
         checks.context = "notch motion"
         let reach = ShelfLayout.verticalInset + ShelfLayout.compactControl + ShelfLayout.bodyGap +
             ShelfLayout.mainControl + ShelfLayout.clipboardGap
-        checks.check(ClipboardEdges.topFade(headerReach: reach) == reach + ClipboardEdges.rowInset,
-                     "notch fade stops at the first resting card")
-        checks.check(ClipboardEdges.topFade(headerReach: 0) == ShelfLayout.clipboardGap + 8,
-                     "external fade covers the search gap and first eight points")
+        for camera: CGFloat in [0, 32, 38] {
+            let inset = ClipboardEdges.topInset(cameraHeight: camera)
+            checks.check(ClipboardEdges.firstRowTop(topInset: inset) == reach + ClipboardEdges.rowInset,
+                         "the top fade spans the entire header and search area")
+        }
+        let upperStops = ClipboardEdges.topStops
+        checks.check(upperStops.first?.position == 0 && upperStops.first?.opacity == 0 &&
+                     upperStops.dropFirst().allSatisfy { $0.opacity > 0 } && upperStops.last?.opacity == 1,
+                     "rows disappear only at the upper rim")
         let footer = ShelfLayout.clipboardGap + ShelfLayout.mainControl + ShelfLayout.verticalInset
         for fade in [ClipboardEdges.BottomFade.standard, .withQuota] {
-            checks.check(footer == 48 && ClipboardEdges.footer == footer && fade.height == fade.inset + 8 &&
+            checks.check(ClipboardEdges.footer == footer &&
+                         fade.height == fade.inset - ShelfLayout.clipboardGap + 6 &&
                          fade.stops.first?.opacity == 1 && fade.stops.last?.y == fade.height &&
                          fade.stops.last?.opacity == 0 && fade.stops.dropLast().allSatisfy { $0.opacity > 0 },
                          "both lists reach zero only at the glass edge without moving the last row")
@@ -1136,7 +1147,7 @@ private extension ShelfCanvas {
         var matrix: CATransform3D { canvas.content.layer!.sublayerTransform }
         // Defocus only the individual controls during transitions.
         func focus(_ part: ClipboardPart) -> CGFloat {
-            part.sample(canvas.clipboardState.motion.offsets).visibleBlur
+            part.sample(canvas.clipboardState.motion.offsets).blur
         }
         var radius: CGFloat { focus(.header(0)) }
         let rim = canvas.notchRim.layer
@@ -1191,7 +1202,7 @@ private extension ShelfCanvas {
         sample(0.14)
         let enteringBlur = radius
         let offsets = canvas.clipboardState.motion.offsets
-        checks.check(enteringBlur > 2.6 && canvas.glass.contentFilters.isEmpty && canvas.content.contentFilters.isEmpty &&
+        checks.check(enteringBlur > 2.6 && canvas.plate.contentFilters.isEmpty && canvas.content.contentFilters.isEmpty &&
                      canvas.content.alphaValue > 0 && canvas.glassClip.alphaValue == 1,
                      "only the controls defocus with the lens fully visible")
         checks.check(matrix.m11 == matrix.m22 && matrix.m11 < 1 && matrix.m42 > 0 &&
@@ -1461,7 +1472,7 @@ private extension ShelfCanvas {
                      "lower cards lag the lens and the footer leaves first")
         sample(3.0 / 9)
         checks.check(canvas.cameraCore.frame.height > canvas.currentGlassRect.height && canvas.cameraVeil.shadowRadius > 10 &&
-                     focus(.headerTitle(2)) > 2.5 && canvas.glass.contentFilters.isEmpty && canvas.content.contentFilters.isEmpty &&
+                     focus(.headerTitle(2)) > 2.5 && canvas.plate.contentFilters.isEmpty && canvas.content.contentFilters.isEmpty &&
                      ClipboardPart.header(1).sample(canvas.pose.clipboard).opacity == 0,
                      "black returns behind the entries while rim remains in focus")
         sample(0.23)
@@ -1610,29 +1621,21 @@ private extension ShelfCanvas {
         canvas.initialPose = canvas.pose
         canvas.destination = 0
         var alpha: [CGFloat] = []
-        var outsets: [CGFloat] = []
         var black: [CGFloat] = []
         var anchored = true
         for step in 0...24 {
             sample(CGFloat(step) / 24)
             alpha.append(canvas.alphaValue)
             black.append(canvas.notchBlackout.isHidden ? 0 : canvas.notchBlackout.alphaValue)
-            outsets.append(-canvas.glass.frame.minX)
-            let viewport = canvas.motionViewport.frame.offsetBy(dx: canvas.glass.frame.minX, dy: canvas.glass.frame.minY)
-            anchored = anchored && viewport == canvas.glassClip.bounds && canvas.glassClip.alphaValue == 1
+            anchored = anchored && canvas.motionViewport.frame == canvas.glassClip.bounds &&
+                canvas.glassClip.alphaValue == 1 && canvas.lens.frame == canvas.glassClip.bounds
         }
-        checks.check(alpha.first == 1 && alpha.last == 0 && zip(alpha, alpha.dropFirst()).allSatisfy {
-            $0 >= $1 && $0 - $1 < 0.12
-        }, "floating panel blends into the live capsule without a final opacity step")
+        checks.check(alpha.allSatisfy { $0 == 1 }, "solid capsule never fades during contraction")
         checks.check(canvas.currentGlassRect.size == CGSize(width: 132, height: ShelfLayout.badgeHeight) &&
-                     canvas.glass.alphaValue == 1 && canvas.panelShade.opacity == 1,
-                     "no bare active glass at compact size")
-        checks.check(anchored && outsets.first == 0 && outsets.last == ShelfBackdrop.capsuleGlassOutset &&
-                     zip(outsets, outsets.dropFirst()).allSatisfy { $0 <= $1 && $1 - $0 < 0.5 },
-                     "external rim recedes gradually without moving the content or fading the glass")
+                     canvas.glassClip.isHidden, "no bare active glass at compact size")
+        checks.check(anchored, "content follows the outline without fading the glass")
         checks.check(canvas.glassClip.layer?.masksToBounds == true && canvas.glassRimHighlight.opacity == 0 &&
-                     canvas.glassRimThickness.opacity == 0 && canvas.glass.frame.minY < 0,
-                     "compact external glass clips the native rim and has no painted outline")
+                     canvas.glassRimThickness.opacity == 0, "compact glass has no painted outline")
         checks.check(black.first == 0 && black.suffix(6).allSatisfy { $0 == 1 } &&
                      zip(black, black.dropFirst()).allSatisfy { $1 >= $0 && $1 - $0 < 0.25 },
                      "external background reaches solid black before the last quarter of the close")
@@ -1642,18 +1645,18 @@ private extension ShelfCanvas {
                      canvas.notchBlackout.layer?.cornerRadius == ShelfLayout.badgeHeight / 2,
                      "the final moving silhouette matches the resting capsule without active glass")
         sample(0.55)
-        let turningFrame = canvas.glass.frame
+        let turningFrame = canvas.glassClip.frame
         let turningBlack = canvas.notchBlackout.alphaValue
         canvas.destination = 1
         canvas.initialPose = canvas.pose
         sample(0)
-        checks.check(turningFrame.minX < 0 && canvas.glass.frame == turningFrame,
+        checks.check(canvas.glassClip.frame == turningFrame,
                      "reversing a close preserves the visible rim")
         checks.check(!canvas.glassClip.isHidden && turningBlack > 0 && turningBlack < 1 &&
                      canvas.notchBlackout.alphaValue == turningBlack, "turning mid-close keeps the black tint")
         sample(1)
         checks.check(!canvas.glassClip.isHidden && canvas.notchBlackout.isHidden &&
-                     canvas.glassClip.layer?.masksToBounds == false && canvas.glass.frame == canvas.glassClip.bounds,
+                     canvas.glassClip.layer?.masksToBounds == true && canvas.plateHost.frame == canvas.glassClip.bounds,
                      "expanded external tray restores the full native glass")
         canvas.opaqueBackdrop = true
         sample(1)
@@ -1759,7 +1762,7 @@ private extension ShelfCanvas {
             abs(CGFloat(stops[4].doubleValue + stops[1].doubleValue) - 1) < 0.001 &&
             mask.contains(CGPoint(x: hold, y: 1)) && mask.contains(CGPoint(x: geom.width - hold, y: 1))
     }
-    var qaGlass: NSGlassEffectView? { glass }
+    var qaGlass: NSGlassEffectView? { plate }
     func qaProcessingButtons(height: CGFloat) -> [NSView] {
         guard let host = actionBarHost else { return [] }
         return host.qaChildren.filter {
@@ -1774,35 +1777,24 @@ private extension ShelfCanvas {
             .sorted { $0.frame.minX < $1.frame.minX }
     }
     var qaGlassContent: NSView? {
-        if floating { return glass.contentView }
-        guard lens.superview === glassClip, glass.superview === glassClip, lens.alphaValue == 1,
-              lens.frame == glass.frame, glassClip.subviews.last === lens else { return nil }
+        guard lens.superview === glassClip, plate.superview === plateHost, plateHost.superview === glassClip,
+              lens.alphaValue == 1, lens.frame == glassClip.bounds, glassClip.subviews.last === lens else { return nil }
         return lens
     }
-    var qaNoPanelPlate: Bool {
-        glass.alphaValue == 1 && panelShade.opacity == 0 && shoulderPanelShade.opacity == 0
-    }
+    var qaNoPanelPlate: Bool { plate.isHidden || glassClip.isHidden }
     var qaPanelPlate: Bool {
-        if opaqueBackdrop { return qaNoPanelPlate }
-        let style = GlassAppearance.shared.nsGlassStyle
-        guard qaGlassContent != nil, glass.alphaValue == 1, shoulderGlass.alphaValue == 1,
-              glass.style == style, shoulderGlass.style == style,
-              glass.tintColor == nil, shoulderGlass.tintColor == nil,
-              panelShade.opacity == 1, shoulderPanelShade.opacity == (floating ? 0 : 1),
-              panelShade.frame == shade.frame, shoulderPanelShade.frame == shoulderShade.frame,
-              let colors = panelShade.colors as? [CGColor],
-              let stops = panelShade.locations, colors.count == stops.count,
-              stops == ShelfBackdrop.locations(height: panelShade.frame.height),
-              stops == shoulderPanelShade.locations,
-              let center = stops.lastIndex(where: { $0.doubleValue <= 0.55 }),
-              let top = colors.first, let bottom = colors.last else { return false }
-        let allBlack = colors.dropLast().allSatisfy { color in
+        if !GlassAppearance.shared.enabled(.plate) { return qaNoPanelPlate }
+        guard qaGlassContent != nil, !plate.isHidden, plate.alphaValue == 1,
+              plate.style == GlassAppearance.shared.nsGlassStyle, plate.tintColor == nil,
+              !plateShade.isHidden, plateShade.frame == shade.frame,
+              plateShade.locations == ShelfBackdrop.panelLocations,
+              let colors = plateShade.colors as? [CGColor],
+              colors.count == ShelfBackdrop.panelLocations.count,
+              colors.first?.alpha == 1, colors.last?.alpha == 0 else { return false }
+        return colors.dropLast().allSatisfy { color in
             guard let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return false }
             return max(rgb.redComponent, rgb.greenComponent, rgb.blueComponent) < 0.001 && color.alpha > 0
-        }
-        return allBlack && top.alpha < colors[center].alpha && colors[center].alpha > 0.9 &&
-            bottom.alpha == 0 && abs(colors[colors.count - 2].alpha - 0.14) < 0.001 &&
-            zip(colors[center...], colors.dropFirst(center + 1)).allSatisfy { $0.alpha >= $1.alpha }
+        } && zip(colors, colors.dropFirst()).allSatisfy { $0.alpha >= $1.alpha }
     }
     var qaHeaderVisible: Bool { headerHost?.isHiddenOrHasHiddenAncestor == false }
     var qaTabOpacity: CGFloat {

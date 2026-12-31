@@ -330,7 +330,6 @@ struct ShelfAnchor {
         satelliteWidth: CGFloat
     ) {
         guard isDynamicIsland else { return }
-        let topEdge = screenMaxY + topOverhang
         let coord = DynamicIslandCoordinator.shared
         let gap = coord.pillHorizontalGap
         let pillH = satellitePillHeight
@@ -351,8 +350,14 @@ struct ShelfAnchor {
             approach = .zero
             return
         }
-        badge = NSRect(x: (edge + gap).rounded(), y: pillY, width: max(pillH, satelliteWidth), height: pillH)
-        badgeHitRect = NSRect(x: badge.minX, y: badge.minY, width: badge.width, height: pillH + topGap + topOverhang)
+        placeSatellite(NSRect(x: (edge + gap).rounded(), y: pillY, width: max(pillH, satelliteWidth), height: pillH))
+    }
+
+    // Hit testing follows the window, never the future destination of a slide.
+    mutating func placeSatellite(_ frame: NSRect) {
+        badge = frame
+        let topEdge = screenMaxY + topOverhang
+        badgeHitRect = NSRect(x: badge.minX, y: badge.minY, width: badge.width, height: topEdge - badge.minY)
         idleHoverRect = badgeHitRect
         let hoverBottom = badge.minY - 56
         hover = NSRect(x: badge.minX - 32, y: hoverBottom, width: badge.width + 64, height: topEdge - hoverBottom)
@@ -532,7 +537,7 @@ final class ShelfController: NSObject, ObservableObject {
         }
         DynamicIslandCoordinator.shared.onStateChanged = { [weak self] in
             guard let self, self.enabled else { return }
-            self.pollDynamicIslandStates(animated: true, forceRefresh: true)
+            self.pollDynamicIslandStates(forceRefresh: true)
         }
     }
 
@@ -645,17 +650,40 @@ final class ShelfController: NSObject, ObservableObject {
     private func anticipateVolumeHUD() {
         guard enabled, DynamicIslandCoordinator.shared.simulatedState == .live else { return }
         volumeHUDUntil = CACurrentMediaTime() + 1.65
-        var changed = false
         for display in displays where display.anchor.isDynamicIsland {
             let next = display.systemIslandState.reservingVolumeHUD(center: display.anchor.center,
                                                                    width: display.anchor.cutoutWidth)
-            if next != display.systemIslandState {
-                display.systemIslandState = next
-                changed = true
+            // A volume key is an estimate, not a measurement of the final edge.
+            // Repeated key events must not restart the settling interval.
+            if display.pendingEdge == nil { receiveIslandState(next, on: display) }
+        }
+    }
+
+    private func receiveIslandState(_ state: SystemIslandState, on display: ShelfDisplay) {
+        let current = display.systemIslandState
+        if state == current && display.pendingEdge == nil { return }
+        if state != .expanded, current != .expanded, display.badge.isVisible,
+           DynamicIslandCoordinator.shared.conflictPolicy == .shiftRight,
+           !GlassAppearance.shared.reduceMotion {
+            let now = CACurrentMediaTime()
+            var pending = display.pendingEdge ?? PendingIslandEdge(state, at: now)
+            if !pending.isReady(state, at: now) {
+                display.pendingEdge = pending
+                // Only accelerate the existing background probe during a change.
+                // Never issue an accessibility query from the display link.
+                if let timer = dynamicIslandTimer, timer.fireDate.timeIntervalSinceNow > 0.06 {
+                    timer.fireDate = Date(timeIntervalSinceNow: 0.06)
+                }
+                return
             }
         }
-        if changed { refreshBadges() }
+        display.pendingEdge = nil
+        if current != state {
+            display.systemIslandState = state
+            refreshBadges()
+        }
     }
+
     private var receivingSequence: Int?
     private var preparingDrop = false
     private var armed = false
@@ -943,17 +971,17 @@ final class ShelfController: NSObject, ObservableObject {
                   (event.data1 >> 8) & 0xff == 0x0a else { return }
             MainActor.assumeIsolated { self?.anticipateVolumeHUD() }
         }
-        pollDynamicIslandStates(animated: false)
+        pollDynamicIslandStates(forceRefresh: true)
         let timer = Timer(timeInterval: 0.40, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.pollDynamicIslandStates(animated: true)
+                self?.pollDynamicIslandStates()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         dynamicIslandTimer = timer
     }
 
-    private func pollDynamicIslandStates(animated: Bool, forceRefresh: Bool = false) {
+    private func pollDynamicIslandStates(forceRefresh: Bool = false) {
         guard enabled else { return }
         let coordinator = DynamicIslandCoordinator.shared
         var changed = false
@@ -979,13 +1007,11 @@ final class ShelfController: NSObject, ObservableObject {
                     let state = CACurrentMediaTime() < self.volumeHUDUntil
                         ? observed.reservingVolumeHUD(center: center, width: cutout) : observed
                     coordinator.recordLive(state)
-                    if display.systemIslandState != state {
-                        display.systemIslandState = state
-                        self.refreshBadges(animateSatellite: animated)
-                    }
+                    self.receiveIslandState(state, on: display)
                 }
                 continue
             }
+            display.pendingEdge = nil
             let next = coordinator.detectSystemState(
                 for: display.screen,
                 idleCenterX: display.anchor.center,
@@ -997,8 +1023,8 @@ final class ShelfController: NSObject, ObservableObject {
                 changed = true
             }
         }
-        if changed || forceRefresh || !animated {
-            refreshBadges(animateSatellite: animated)
+        if changed || forceRefresh {
+            refreshBadges()
         }
     }
 
@@ -1181,7 +1207,7 @@ final class ShelfController: NSObject, ObservableObject {
         show(display, incoming: false, requestFocus: requestFocus, quotaDrawer: destination == .aiQuota)
     }
 
-    private func refreshBadges(restoring restored: ShelfDisplay? = nil, animateSatellite: Bool = false) {
+    private func refreshBadges(restoring restored: ShelfDisplay? = nil) {
         if count != list.files.count { count = list.files.count }
         let activity = currentActivity
         lastActivity = activity
@@ -1227,7 +1253,7 @@ final class ShelfController: NSObject, ObservableObject {
                     state: state,
                     policy: islandPolicy,
                     satelliteWidth: satWidth,
-                    animated: animateSatellite && display.badge.isVisible
+                    animated: shouldShowSatellite && display.badge.isVisible
                 )
                 display.badgeView.update(
                     count,
@@ -1793,17 +1819,89 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     static func selfTest() -> Bool {
+        let estimate = SystemIslandState.compactActivity(rightEdge: 980)
+        let actual = SystemIslandState.compactActivity(rightEdge: 1017)
+        var edgeFilter = PendingIslandEdge(estimate, at: 0)
+        guard !edgeFilter.isReady(estimate, at: 0.3),
+              !edgeFilter.isReady(actual, at: 0.40),
+              !edgeFilter.isReady(actual, at: 0.48),
+              edgeFilter.isReady(actual, at: 0.55) else { return false }
+        var changing = PendingIslandEdge(estimate, at: 0)
+        guard !changing.isReady(actual, at: 0.41), !changing.isReady(estimate, at: 0.52),
+              changing.isReady(actual, at: 0.66) else { return false }
+        for hz: Double in [60, 120] {
+            var slide = SatelliteMotion(x: 0, destination: 86)
+            for destination: CGFloat in [86, 112, 0] {
+                slide.destination = destination
+                let start = slide.x
+                var settled = false
+                for _ in 0..<Int(hz * 0.65) {
+                    let before = slide.x
+                    settled = slide.advance(by: 1 / hz)
+                    guard (slide.x - before) * (destination - slide.x) >= 0,
+                          abs(slide.x - before) < abs(destination - start) * 0.2 else { return false }
+                    if settled { break }
+                }
+                guard settled, slide.x == destination else { return false }
+            }
+            slide.destination = 86
+            guard !slide.advance(by: 0.2), slide.x > 0, slide.x < 30 else { return false }
+            let turningPoint = slide.x
+            slide.destination = 0
+            guard !slide.advance(by: 1 / hz), slide.x > turningPoint else { return false }
+            for _ in 0..<Int(hz * 0.65) { _ = slide.advance(by: 1 / hz) }
+            guard slide.x == 0 else { return false }
+        }
+        // Keep the two terminal stops on the outer rims. See docs/clipboard-edges.md.
+        // The space between cards keeps its width as its contrast fades away.
+        guard ClipboardEdges.rowSpacing == 6,
+              ClipboardEdges.BottomFade.gapBlend(overlap: -ClipboardEdges.rowSpacing) == 0,
+              ClipboardEdges.BottomFade.gapBlend(overlap: -ClipboardEdges.rowSpacing / 2) == 0.5,
+              ClipboardEdges.BottomFade.gapBlend(overlap: 0) == 1
+        else { return false }
+        let upper = ClipboardEdges.topStops
+        guard upper.first?.position == 0, upper.first?.opacity == 0,
+              upper.last?.position == 1, upper.last?.opacity == 1,
+              zip(upper, upper.dropFirst()).allSatisfy({ $0.position < $1.position && $0.opacity < $1.opacity })
+        else { return false }
+        for camera: CGFloat in [0, 32, 38] {
+            let top = ClipboardEdges.topInset(cameraHeight: camera)
+            let firstCard = ShelfLayout.headerHeight(cameraHeight: camera) + ShelfLayout.bodyTop(cameraHeight: camera)
+                + ShelfLayout.mainControl + ShelfLayout.clipboardGap + ClipboardEdges.rowInset
+            guard ClipboardEdges.firstRowTop(topInset: top) == firstCard else { return false }
+            let base = (camera > 0 ? ShelfLayout.notchClipboardHeight + camera : ShelfLayout.clipboardHeight)
+                - ShelfLayout.bottomTrim
+            let start = ShelfLayout.clipboardFooterY(cameraHeight: camera) - ClipboardEdges.BottomFade.leadIn
+            for fraction: CGFloat in [0, 0.25, 0.5, 1, 0.75, 0.25, 0] {
+                let edge = base + fraction * ShelfLayout.drawerExtra(.aiQuota)
+                let extra = ClipboardEdges.BottomFade.visibleExtra(panelHeight: edge, cameraHeight: camera)
+                let fade = ClipboardEdges.BottomFade(extra: extra)
+                let shadeStart = ShelfBackdrop.fadeStart(height: edge, clipboardExtra: extra) * edge
+                guard abs(shadeStart - (base - ShelfBackdrop.fadeDepth)) < 0.001,
+                      fade.stops.first?.y == 0, fade.stops.first?.opacity == 1,
+                      fade.stops.last?.opacity == 0, fade.stops.last?.y == edge - start,
+                      fade.stops.contains(where: { $0.y == ClipboardEdges.BottomFade.leadIn && $0.opacity >= 0.9 }),
+                      zip(fade.stops, fade.stops.dropFirst()).allSatisfy({ a, b in
+                          // Reject a rapid opacity cliff just above the shortcuts.
+                          a.y < b.y && a.opacity > b.opacity && a.opacity - b.opacity <= 0.04 * (b.y - a.y)
+                      })
+                else { return false }
+            }
+        }
         let points = ShelfBackdrop.panelLocations
         let tint = ShelfBackdrop.panelColors
         for height: CGFloat in [38, 142, 184, 339, 442] {
             let start = ShelfBackdrop.fadeStart(height: height)
             guard start >= 0.5, abs(height * (1 - start) - min(height / 2, ShelfBackdrop.fadeDepth)) < 0.001 else { return false }
         }
-        guard tint.count == points.count, tint.first?.alpha == 1, tint.last?.alpha == 0,
+        let clipboardTint = ShelfBackdrop.clipboardColors
+        guard clipboardTint.count == points.count, clipboardTint.first?.alpha == 1, clipboardTint.last?.alpha == 0,
+              zip(clipboardTint, clipboardTint.dropFirst()).allSatisfy({ $0.alpha > $1.alpha }),
+              zip(points, clipboardTint).contains(where: { $0.doubleValue >= 0.9 && $1.alpha > 0.06 }),
+              tint.count == points.count, tint.first?.alpha == 1, tint.last?.alpha == 0,
               zip(tint, tint.dropFirst()).allSatisfy({ $0.alpha >= $1.alpha }),
               points.first == 0, points.last == 1,
               zip(points, points.dropFirst()).allSatisfy({ $0.doubleValue < $1.doubleValue }),
-              ClipboardEdges.topFade(headerReach: 0) - ClipboardEdges.rowInset - ClipboardEdges.searchReach == 3,
               (ShelfLayout.headerControlsHeight - ShelfLayout.compactControl) / 2 == ShelfLayout.verticalInset
         else { return false }
         for cameraHeight: CGFloat in [0, 32, 38] {
@@ -2265,8 +2363,56 @@ private final class ShelfPanel: NSPanel {
     }
 }
 
+// Ignore transient widths during the system spring. Bound the wait even if
+// the activity keeps changing, and let a cancelled transition settle in place.
+private struct PendingIslandEdge {
+    private let started: CFTimeInterval
+    private var changed: CFTimeInterval
+    private var last: SystemIslandState
+
+    init(_ state: SystemIslandState, at time: CFTimeInterval) {
+        started = time
+        changed = time
+        last = state
+    }
+
+    mutating func isReady(_ state: SystemIslandState, at time: CFTimeInterval) -> Bool {
+        if state != last {
+            last = state
+            changed = time
+        }
+        let age = time - started
+        return age >= 0.65 || (age >= (state == .idle ? 0.14 : 0.42) && time - changed >= 0.14)
+    }
+}
+
+// Exact critically damped translation. A new system edge changes only the
+// destination, preserving subpixel position and velocity across notifications.
+private struct SatelliteMotion {
+    var x: CGFloat
+    var destination: CGFloat
+    private(set) var velocity: CGFloat = 0
+
+    mutating func advance(by elapsed: TimeInterval) -> Bool {
+        let dt = CGFloat(min(1.0 / 30, max(0, elapsed)))
+        let rate: CGFloat = 18
+        let offset = x - destination
+        let slope = velocity + rate * offset
+        let decay = exp(-rate * dt)
+        x = destination + (offset + slope * dt) * decay
+        velocity = (velocity - rate * slope * dt) * decay
+        guard abs(x - destination) < 0.10, abs(velocity) < 2 else { return false }
+        x = destination
+        velocity = 0
+        return true
+    }
+}
+
 @MainActor
-private final class ShelfDisplay {
+private final class ShelfDisplay: NSObject {
+    private var satelliteMotion = SatelliteMotion(x: 0, destination: 0)
+    private var satelliteLink: CADisplayLink?
+    private var lastSatelliteTick: CFTimeInterval = 0
     let screen: NSScreen
     private(set) var anchor: ShelfAnchor
     let panel: ShelfPanel
@@ -2284,6 +2430,7 @@ private final class ShelfDisplay {
     var currentLeftWing: CGFloat = 0
     var currentRightWing: CGFloat = 0
     var probingIsland = false
+    var pendingEdge: PendingIslandEdge?
     var systemIslandState: SystemIslandState = .idle
     var canRetrieve: Bool { !awaitExit && (closing ? canReverseClose : badge.isVisible) }
     private(set) var badgeUnderlay = false
@@ -2291,7 +2438,7 @@ private final class ShelfDisplay {
 
     // The extra space for the fillets must not widen the hover target.
     var badgeBodyFrame: NSRect {
-        badge.frame.insetBy(dx: badgeView.cornerInset, dy: 0)
+        anchor.isDynamicIsland ? anchor.badge : badge.frame.insetBy(dx: badgeView.cornerInset, dy: 0)
     }
 
     func contains(_ point: NSPoint) -> Bool {
@@ -2339,6 +2486,7 @@ private final class ShelfDisplay {
         // Native NSGlassEffectView(style: .regular) renders its own optical shadow.
         panel.hasShadow = false
         panel.acceptsMouseMovedEvents = true
+        super.init()
         receiver.display = self
         canvas.display = self
         canvas.owner = owner
@@ -2433,27 +2581,76 @@ private final class ShelfDisplay {
         animated: Bool
     ) {
         guard anchor.isDynamicIsland else { return }
-        anchor.updateSatelliteLayout(systemState: state, policy: policy, satelliteWidth: satelliteWidth)
+        var layout = anchor
+        layout.updateSatelliteLayout(systemState: state, policy: policy, satelliteWidth: satelliteWidth)
+        var frame = layout.badge
+        guard !frame.isEmpty else {
+            stopSatelliteMotion()
+            anchor = layout
+            syncSatelliteTarget()
+            return
+        }
+
+        let current = anchor.badge
+        if animated && !current.isEmpty && !GlassAppearance.shared.reduceMotion &&
+            (satelliteLink != nil || current.minX != frame.minX) {
+            if satelliteLink == nil {
+                satelliteMotion = SatelliteMotion(x: current.minX, destination: frame.minX)
+                let link = screen.displayLink(target: self, selector: #selector(slideSatellite(_:)))
+                let hz = Float(screen.maximumFramesPerSecond)
+                if hz > 60 {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: hz, preferred: hz)
+                }
+                lastSatelliteTick = CACurrentMediaTime()
+                link.add(to: .main, forMode: .common)
+                satelliteLink = link
+            } else {
+                satelliteMotion.destination = frame.minX
+            }
+            // Temporarily cover the travel distance with a clear host. Move
+            // only the live capsule layer, including fractions of a point.
+            let path = badge.frame.union(frame).union(current)
+            frame.origin.x = current.minX
+            placeSatellite(frame, in: path)
+        } else {
+            stopSatelliteMotion()
+            placeSatellite(frame, in: frame)
+        }
+    }
+
+    private func placeSatellite(_ frame: NSRect, in host: NSRect) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if badge.frame != host { badge.setFrame(host, display: false) }
+        badgeView.positionSatellite(width: frame.width, offset: frame.minX - host.minX)
+        CATransaction.commit()
+        anchor.placeSatellite(frame)
+        syncSatelliteTarget()
+        if panel.isVisible { syncIslandOrigin() }
+    }
+
+    @objc private func slideSatellite(_ link: CADisplayLink) {
+        guard link === satelliteLink else { return }
+        let time = link.targetTimestamp
+        let finished = satelliteMotion.advance(by: time - lastSatelliteTick)
+        lastSatelliteTick = time
+        let finish = finished || !badge.isVisible || GlassAppearance.shared.reduceMotion
+        var frame = anchor.badge
+        frame.origin.x = finish ? satelliteMotion.destination : satelliteMotion.x
+        if finish { stopSatelliteMotion() }
+        placeSatellite(frame, in: finish ? frame : badge.frame)
+    }
+
+    private func stopSatelliteMotion() {
+        satelliteLink?.invalidate()
+        satelliteLink = nil
+    }
+
+    private func syncSatelliteTarget() {
         if target.isVisible && completedDrag == nil {
             let zone = panel.isVisible && !closing ? anchor.trigger.union(panel.frame) : anchor.trigger
             setTargetFrame(zone)
         }
-        let targetFrame = anchor.badge
-        guard !targetFrame.isEmpty else { return }
-        if badge.frame != targetFrame {
-            // Move out of the system HUD's way immediately. Animate only the return.
-            if animated && state == .idle && !GlassAppearance.shared.reduceMotion {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.18
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    badge.animator().setFrame(targetFrame, display: true)
-                }
-            } else {
-                badge.setFrame(targetFrame, display: true)
-            }
-        }
-        badgeView.autoresizingMask = [.width, .height]
-        badgeView.needsLayout = true
     }
 
     func updateBadgeGeometry(leftWing: CGFloat, rightWing: CGFloat, externalWidth: CGFloat) {
@@ -2604,6 +2801,7 @@ private final class ShelfDisplay {
     }
 
     func dispose() {
+        stopSatelliteMotion()
         canvas.stopAnimation()
         canvas.releaseContent()
         [panel, target, badge].forEach { $0.orderOut(nil) }
@@ -3352,6 +3550,24 @@ final class ShelfCapsule: NSView {
 private final class ShelfBadge: NSView {
     var activate: ((Bool) -> Void)?
     private let capsule: ShelfCapsule
+    private var satelliteWidth: CGFloat?
+    private var satelliteOffset: CGFloat = 0
+
+    private var capsuleFrame: NSRect {
+        var rect = bounds.insetBy(dx: cornerInset, dy: 0)
+        if let satelliteWidth { rect.size.width = satelliteWidth }
+        return rect
+    }
+
+    func positionSatellite(width: CGFloat, offset: CGFloat) {
+        if satelliteWidth != width {
+            satelliteWidth = width
+            capsule.frame = capsuleFrame
+        }
+        guard satelliteOffset != offset else { return }
+        satelliteOffset = offset
+        layer?.sublayerTransform = CATransform3DMakeTranslation(offset, 0, 0)
+    }
     private var corners: ShelfNotchCorners?
     private(set) var cornerInset: CGFloat = 0
     override var isFlipped: Bool { true }
@@ -3366,15 +3582,19 @@ private final class ShelfBadge: NSView {
 
     override func layout() {
         super.layout()
-        capsule.frame = bounds.insetBy(dx: cornerInset, dy: 0)
+        capsule.frame = capsuleFrame
         corners?.place(around: capsule.frame, reach: cornerInset)
     }
 
     init(anchor: ShelfAnchor) {
         let frame = NSRect(origin: .zero, size: anchor.badge.size)
         capsule = ShelfCapsule(frame: frame, hint: false, attached: anchor.hasNotch, satellite: anchor.isDynamicIsland)
-        capsule.autoresizingMask = [.width, .height]
+        capsule.autoresizingMask = anchor.isDynamicIsland ? [.height] : [.width, .height]
         super.init(frame: frame)
+        if anchor.isDynamicIsland {
+            wantsLayer = true
+            capsule.wantsLayer = true
+        }
         if anchor.hasNotch {
             let corners = ShelfNotchCorners(frame: .zero)
             self.corners = corners
@@ -3398,7 +3618,7 @@ private final class ShelfBadge: NSView {
         externalQuota: [AIQuotaSnapshot] = [],
         lowThreshold: Int = 15
     ) {
-        capsule.frame = bounds.insetBy(dx: cornerInset, dy: 0)
+        capsule.frame = capsuleFrame
         capsule.update(
             count,
             folder: folder,
@@ -3419,7 +3639,9 @@ private final class ShelfBadge: NSView {
             setAccessibilityLabel("展开暂存盘，共 \(count) 项")
         }
     }
-    override func hitTest(_ point: NSPoint) -> NSView? { capsule.frame.contains(point) ? self : nil }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        capsule.frame.offsetBy(dx: satelliteOffset, dy: 0).contains(point) ? self : nil
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     @objc private func tapped() { activate?(true) }
     override func mouseDown(with event: NSEvent) {

@@ -10,7 +10,9 @@ bash work/qa/run-shelf.sh --check
 bash work/qa/run-hover.sh --check Sources
 ```
 
-第一条命令编译 arm64 应用、校验代码签名并运行八个模块的离线自测。最后一行输出应用路径，不影响正在使用的版本。首次构建需要联网获取并校验 [Sparkle 2.11.0](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)，许可文本随应用分发。
+第一条命令编译 arm64 应用、校验代码签名并运行十个模块的离线自测。最后一行输出应用路径，不影响正在使用的版本。首次构建需要联网获取并校验 [Sparkle 2.11.0](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)，许可文本随应用分发。
+
+运行 `bash work/qa/run-shelf.sh --shared-tray` 可在一台 Mac 上用同一渲染器验证灵动岛和 32、38 点刘海高度下的开合、额度展开与底板渐变。测试使用独立偏好域，不会修改当前应用的材质。
 
 后两条命令只检查测试程序能否编译。实际交互测试需要内建刘海屏和外接屏，把 `--check` 换成 `--run`。测试使用临时文件、独立拖放板和模拟指针。
 
@@ -24,7 +26,7 @@ bash work/qa/run-hover.sh --check Sources
 
 单屏可运行 `bash work/qa/run-shelf.sh --clipboard` 检查剪贴板滚动。先检查 MacBook Air 和 MacBook Pro 的默认档位、机型名称不可用时的回退以及手动选择的保留。测试在临时目录生成 100 条混合记录，暂停图片解码队列并检查滚动、搜索和收起，随后往返滚动并检查缩略图加载、损坏回退和缓存清除。另检查图片行四个操作按钮的 30 点点击范围、6 点间距和文字边界，切换材质后核对当前按钮。滚轮事件只发送给测试窗口，不读写系统剪贴板。
 
-两档的剪贴板列表都从底部控件上方开始渐隐。AI 额度收起时渐隐区为 56 pt，展开时起点不变，向下延伸至新的玻璃底边，只有底边处为 0%。检查列表中段、接近末尾和最后一行的滚动位置在反复开合 AI 后保持不变。最后一行停在控件上方，渐隐中的记录不能抢占底栏点击。
+按[剪贴板上下渐隐规则](clipboard-edges.md)核验两端。条目只在整块面板的上沿和下沿完全消失。AI 额度开合或中途反向时，下方渐隐起点保持不动，终点跟随当前面板底边。检查列表中段、接近末尾和最后一行的滚动位置在反复开合 AI 后保持不变。最后一行停在控件上方，渐隐中的记录不能抢占底栏点击。
 
 质量档关闭「滚动边缘模糊」后，在开合、快速反向滚动和停稳时都只使用渐隐。打开开关后，检查列表上下两个边缘的渐进模糊滤镜和滚动位置，系统开启「减少透明度」时滤镜应保持关闭。切换到性能档再切回，检查开关记忆。性能档检查原生列表的行复用、键盘选择、搜索、筛选和操作菜单，以及滚动条是否留空。测试使用独立的偏好设置域，退出后不改变本机的档位。
 
@@ -56,10 +58,12 @@ bash work/qa/run-hover.sh --check Sources
 
 ## 维护者发布流程
 
+自 1.3.39 起，Sparkle 使用钥匙串账户 `local.chen.mactoolkit.v2`，应用标识仍为 `local.chen.mactoolkit`。请为签名密钥保留受保护的离线备份。当前清单为 `appcast-v2.xml`。旧客户端严格验证原签名，因此每次发布还要原样附带 `scripts/appcast-1.3.5.xml`，附件名为 `appcast.xml`。打包脚本核对固定校验值并复制旧清单。不要重新格式化该文件。旧版用户需手动升级一次。
+
 1. 递增 `Resources/Info.plist` 中的显示版本与整数构建号，更新 README 下载地址和 CHANGELOG。确认公开构建不使用个人开发身份。
 2. 运行 `./build.sh --stage`。在持有项目更新密钥的 Mac 上，用 Python 3.9 或更高版本运行下方命令。默认要求 Developer ID 和 Hardened Runtime。项目当前临时签名渠道需要显式追加 `--allow-adhoc`。
-3. 核对 `work/release/<版本号>/` 下的 ZIP、appcast.xml 和 SHA256SUMS.txt。打包脚本会重新解压 ZIP，验证包内文件、公钥、更新签名和校验和。
-4. 推送对应源码和版本标签，三个附件放入同一 GitHub Release。下载复查后再设置为最新版。不要手动编辑签名后的 XML。
+3. 核对 `work/release/<版本号>/` 下的 ZIP、appcast-v2.xml、appcast.xml 和 SHA256SUMS.txt。打包脚本会重新解压 ZIP，验证包内文件、公钥、更新签名和校验和。
+4. 推送对应源码和版本标签，四个附件放入同一 GitHub Release。下载复查后再设置为最新版。不要手动编辑签名后的 XML。
 
 ```sh
 python3 scripts/package-release.py "/path/to/Mac 工具集.app" --notes-file changes.txt

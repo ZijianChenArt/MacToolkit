@@ -9,6 +9,8 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
     @Published private(set) var availableVersion: String?
     @Published private(set) var automatic = true
     @Published private(set) var canCheck = false
+    @Published private(set) var automaticInstall = false
+    @Published private(set) var allowsAutomaticInstall = false
     private var controller: SPUStandardUpdaterController?
     private var observations: Set<AnyCancellable> = []
     private var postponedHandler: (() -> Void)?
@@ -21,6 +23,12 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
         let driver = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         controller = driver
         automatic = driver.updater.automaticallyChecksForUpdates
+        driver.updater.publisher(for: \.automaticallyDownloadsUpdates)
+            .receive(on: RunLoop.main).sink { [weak self] in self?.automaticInstall = $0 }
+            .store(in: &observations)
+        driver.updater.publisher(for: \.allowsAutomaticUpdates)
+            .receive(on: RunLoop.main).sink { [weak self] in self?.allowsAutomaticInstall = $0 }
+            .store(in: &observations)
         driver.updater.publisher(for: \.canCheckForUpdates)
             .receive(on: RunLoop.main).sink { [weak self] in self?.canCheck = $0 }
             .store(in: &observations)
@@ -33,6 +41,12 @@ final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @Mai
         guard let updater = controller?.updater else { return }
         updater.automaticallyChecksForUpdates = enabled
         automatic = updater.automaticallyChecksForUpdates
+    }
+
+    func setAutomaticInstall(_ enabled: Bool) {
+        guard let updater = controller?.updater, updater.allowsAutomaticUpdates else { return }
+        updater.automaticallyDownloadsUpdates = enabled
+        automaticInstall = updater.automaticallyDownloadsUpdates
     }
 
     func check() {

@@ -435,15 +435,17 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         item.menu = menu
     }
     private static func toolboxTemplate() -> NSImage {
-        // Case.svg glyph occupies ~66%x60% of its 1024x1024 viewBox, so zoom/crop to fill ~16.5x15pt cleanly.
         guard let url = Bundle.main.url(forResource: "Case", withExtension: "svg"),
               let source = NSImage(contentsOf: url) else {
             return NSImage(systemSymbolName: "briefcase.fill", accessibilityDescription: "Mac 工具集") ?? NSImage()
         }
         let targetSize = NSSize(width: 19, height: 18)
-        let cropped = NSImage(size: targetSize, flipped: false) { _ in
+        // Case.svg 的可见图形占画布约 66% × 60%。保留按钮范围，只缩小居中的工具箱。
+        let side: CGFloat = 20
+        let cropped = NSImage(size: targetSize, flipped: false) { bounds in
             source.draw(
-                in: NSRect(x: -3.0, y: -3.5, width: 25.0, height: 25.0),
+                in: NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2,
+                           width: side, height: side),
                 from: .zero,
                 operation: .sourceOver,
                 fraction: 1.0

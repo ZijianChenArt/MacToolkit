@@ -30,18 +30,26 @@ enum ShelfBackdrop {
             fade.map { NSNumber(value: Double(1 - (1 - $0.position) * span / 0.60)) }
     }
 
-    // The tray grows upwards from a fixed optical edge. A taller list or
-    // drawer adds solid black area instead of stretching the glass band.
+    // Anchor the black-to-glass transition to the closed clipboard. Only
+    // the lower end moves with the quota drawer. See docs/clipboard-edges.md.
     static let fadeDepth: CGFloat = 80
     private static let panelStops: [(position: Double, alpha: CGFloat)] = [
-        (0, 1), (0.20, 0.98), (0.38, 0.94), (0.53, 0.90), (0.66, 0.82),
-        (0.80, 0.55), (0.91, 0.22), (0.97, 0.05), (1, 0)
+        (0, 1), (0.20, 0.97), (0.38, 0.79), (0.53, 0.56), (0.66, 0.39),
+        (0.80, 0.16), (0.91, 0.04), (1, 0)
     ]
     static let panelLocations = panelStops.map { NSNumber(value: $0.position) }
     static let panelColors = panelStops.map { NSColor.black.withAlphaComponent($0.alpha).cgColor }
 
-    static func fadeStart(height: CGFloat) -> CGFloat {
-        1 - min(0.5, fadeDepth / max(1, height))
+    // Sample once at the same positions as the file tray. Ease into the
+    // clear rim later without shifting the start or clipping the highlight.
+    static let clipboardColors = panelStops.map { stop in
+        let t = CGFloat(stop.position)
+        let u = t * (1 + t * t) / 2
+        return NSColor.black.withAlphaComponent(1 - u * u * (3 - 2 * u)).cgColor
+    }
+
+    static func fadeStart(height: CGFloat, clipboardExtra: CGFloat = 0) -> CGFloat {
+        1 - min(0.5, (fadeDepth + clipboardExtra) / max(1, height))
     }
 
     static func configure(_ layer: CAGradientLayer) {

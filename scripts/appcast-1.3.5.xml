@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Mac 工具集</title>
+    <link>https://github.com/ZijianChenArt/MacToolkit</link>
+    <description>Mac 工具集版本更新</description>
+    <language>zh-CN</language>
+    <sparkle:bundleIdentifier>local.chen.mactoolkit</sparkle:bundleIdentifier>
+    <item>
+      <title>Mac 工具集 1.3.5</title>
+      <pubDate>Wed, 30 Dec 2026 09:27:38 GMT</pubDate>
+      <sparkle:version>19</sparkle:version>
+      <sparkle:shortVersionString>1.3.5</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="plain-text">截图后点击「做标注」，可以在原贴图上画线、圈出重点。点颜色或粗细按钮，在下方选择 8 种笔色或 4 档线宽。支持撤销、重做、确认和取消，按 ⌘C 即可以原分辨率复制。
+
+贴图、标注和托盘按钮共用「清透玻璃」或「常规玻璃」设置。增强白色背景上的图标对比度，剪贴板每行右侧的按钮放大到 30 点。
+
+贴图可成组收到暂存盘，并在原来的屏幕和位置重新展开。转换和压缩的结果可继续处理。MacBook Air 默认用性能档并启用托盘液态玻璃，MacBook Pro 默认用质量档。已有手动选择会保留。改进剪贴板滚动及 AI 额度显示。兼容的 MacBook 可选用开合动效。
+
+升级前请先取出暂存文件并完成正在处理的任务。公开包使用临时签名，未经 Apple Developer ID 签名和公证。更新后若权限失效，请在「权限管理」中查看提示。</description>
+      <enclosure url="https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.5/MacToolkit-1.3.5.zip" length="4068886" type="application/octet-stream" sparkle:edSignature="09fH7jNganJnzhqkuklDCALd6sdUY/ovCDro4K0vZtiFj+YqEOS0zHtR/jXWEF0varp/HhxOlgzqiIFv5ni5CQ=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: dGIb18GneP273FoEW8/uTdIFBfSwtHi2UjQ/BoKfJcdwRomaaYWTUzTXgRMv4odaNMsWNoElP6YmSbT52N8nDg==
+length: 2272
+-->

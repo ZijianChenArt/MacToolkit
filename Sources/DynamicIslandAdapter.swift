@@ -287,6 +287,7 @@ final class DynamicIslandCoordinator: ObservableObject {
         var right = center + width / 2
         let idleRight = right
         var menuPID: pid_t?
+        var companions: [CGRect] = []
         for row in rows {
             guard let layer = row[kCGWindowLayer as String] as? Int, layer >= 20,
                   let owner = row[kCGWindowOwnerName as String] as? String,
@@ -295,8 +296,12 @@ final class DynamicIslandCoordinator: ObservableObject {
                   (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
             // MenuBarAgent can host the island inside a screen-sized window.
             // Keep its PID even though the window itself is too wide to classify.
-            if owner == "MenuBarAgent", rect.contains(CGPoint(x: center, y: screenTop + height / 2)) {
-                menuPID = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if owner == "MenuBarAgent" {
+                if rect.contains(CGPoint(x: center, y: screenTop + height / 2)) {
+                    menuPID = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+                } else if layer != Int(CGWindowLevelForKey(.cursorWindow)), rect.minX >= idleRight {
+                    companions.append(rect)
+                }
             }
             guard let state = classifyWindow(owner: owner, layer: layer, bounds: rect, screenTop: screenTop,
                       screenWidth: screenWidth, idleCenterX: center, idleWidth: width, cutoutHeight: height)
@@ -308,16 +313,39 @@ final class DynamicIslandCoordinator: ObservableObject {
             }
         }
         if let menuPID, let item = menuBarIsland(pid: menuPID, screenTop: screenTop,
-                                                screenWidth: screenWidth, center: center, width: width, height: height) {
+                                                screenWidth: screenWidth, center: center, width: width, height: height,
+                                                companions: &companions) {
             switch item {
             case .expanded: return .expanded
             case .compactActivity(let edge): right = max(right, edge)
             case .idle: break
             }
         }
-        // Some recording indicators expose only a dot, or no window at all.
-        if isMicrophoneActive() { right = max(right, idleRight + 44) }
-        return right > idleRight ? .compactActivity(rightEdge: right.rounded(.up)) : .idle
+        return compactState(idleRight: idleRight, primaryRight: right, screenTop: screenTop,
+                            height: height, companions: companions, microphone: isMicrophoneActive())
+    }
+
+    // With a live microphone, macOS can detach the other activity into a
+    // round item to the right. Use screen coordinates, never our badge frame.
+    nonisolated static func compactState(idleRight: CGFloat, primaryRight: CGFloat, screenTop: CGFloat,
+                                         height: CGFloat, companions: [CGRect], microphone: Bool) -> SystemIslandState {
+        let micRight = idleRight + 44
+        let primary = microphone ? max(primaryRight, micRight) : primaryRight
+        var edge = primary
+        for item in companions {
+            let gap = item.minX - primary
+            guard (-2...16).contains(gap), item.minY >= screenTop - 2,
+                  item.minY <= screenTop + 16, item.maxY <= screenTop + height + 6,
+                  item.height >= height * 0.6, item.height <= height + 4,
+                  abs(item.width - item.height) <= 10 else { continue }
+            edge = max(edge, item.maxX)
+        }
+        // Some versions expose only the microphone in accessibility. Reserve
+        // one slot, anchored to the camera, without counting a reported slot twice.
+        if microphone && edge == primary {
+            edge = max(edge, micRight + 8 + ceil(height * 0.88))
+        }
+        return edge > idleRight ? .compactActivity(rightEdge: edge.rounded(.up)) : .idle
     }
 
     nonisolated static func classifyWindow(
@@ -363,7 +391,8 @@ final class DynamicIslandCoordinator: ObservableObject {
     // Called on the existing background probe. Inspect only the direct items
     // of the full-screen host, without reading labels or walking other menus.
     nonisolated private static func menuBarIsland(pid: pid_t, screenTop: CGFloat, screenWidth: CGFloat,
-                                                  center: CGFloat, width: CGFloat, height: CGFloat) -> SystemIslandState? {
+                                                  center: CGFloat, width: CGFloat, height: CGFloat,
+                                                  companions: inout [CGRect]) -> SystemIslandState? {
         guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
@@ -393,8 +422,12 @@ final class DynamicIslandCoordinator: ObservableObject {
                   let items = children as? [AXUIElement] else { continue }
             for item in items.prefix(12) {
                 guard let (frame, role) = read(item, extra: kAXRoleAttribute),
-                      role as? String == kAXMenuBarItemRole, frame.contains(camera),
-                      let state = classifyWindow(owner: "MenuBarAgent", layer: 26, bounds: frame,
+                      role as? String == kAXMenuBarItemRole else { continue }
+                if !frame.contains(camera) {
+                    if frame.minX >= center + width / 2 { companions.append(frame) }
+                    continue
+                }
+                guard let state = classifyWindow(owner: "MenuBarAgent", layer: 26, bounds: frame,
                                                  screenTop: screenTop, screenWidth: screenWidth,
                                                  idleCenterX: center, idleWidth: width, cutoutHeight: height)
                 else { continue }
@@ -641,6 +674,17 @@ final class DynamicIslandCoordinator: ObservableObject {
         let host = classify("MenuBarAgent", 26, CGRect(x: 0, y: 0, width: 1800, height: 1182))
         let camera = classify("MenuBarAgent", 26, CGRect(x: 865, y: 7, width: 70, height: 40))
         let adjacent = classify("Control Center", 25, CGRect(x: 944, y: 8, width: 38, height: 38))
+        let side = CGRect(x: 987, y: 7, width: 42, height: 40)
+        func compact(_ right: CGFloat, _ items: [CGRect], mic: Bool) -> SystemIslandState {
+            compactState(idleRight: 935, primaryRight: right, screenTop: 0, height: 48,
+                         companions: items, microphone: mic)
+        }
+        guard compact(979, [side], mic: true) == .compactActivity(rightEdge: 1029),
+              compact(969, [], mic: true) == .compactActivity(rightEdge: 1030),
+              compact(1030, [], mic: true) == .compactActivity(rightEdge: 1030),
+              compact(979, [side, side.offsetBy(dx: 50, dy: 0)], mic: false) == .compactActivity(rightEdge: 1029),
+              compact(969, [side, CGRect(x: 977, y: 10, width: 22, height: 22)], mic: false) == embedded,
+              compact(935, [], mic: false) == .idle else { return false }
         let unrelated = classify("Window Server", 1000, CGRect(x: 1640, y: 13, width: 29, height: 29))
         return stateA != stateB && stateB != stateC && demoQuotaSnapshots().count == 2
             && embedded == .compactActivity(rightEdge: 969) && host == nil && camera == nil

@@ -57,7 +57,7 @@ private extension ShelfTile {
 
     func qaGroupMotion(_ checks: ShelfChecks) {
         guard let pinButton, let groupCount else { checks.check(false, "missing group actions"); return }
-        let pose = ClipboardMotion.Offsets(phase: 0.35, weight: 1, lightweight: GlassAppearance.shared.lightweight)
+        let pose = ClipboardMotion.Offsets(phase: 0.35, weight: 1)
         applyMotion(pose, column: 0, minimumY: nil)
         let left = pinButton.layer!, right = closeButton.layer!
         checks.check(left.opacity / Float(pinButton.alphaValue) > right.opacity / Float(closeButton.alphaValue) &&
@@ -74,149 +74,81 @@ private extension ShelfCanvas {
     var qaIncomingGroups: [ShelfTile] { groupTargets }
     var qaActions: [FileProcessAction] { chromeModel.fileActions }
 
-    static func qaLightweightMotion(_ checks: ShelfChecks, quotaCount: Int, externalWidth: CGFloat) {
-        for screen in NSScreen.screens {
-            let anchor = ShelfAnchor(screen)
-            let external = !anchor.hasNotch
-            let canvas = ShelfCanvas()
-            let height = external ? ShelfLayout.clipboardHeight : ShelfLayout.notchClipboardHeight
-            canvas.frame = NSRect(origin: .zero, size: anchor.frame(height: height).size)
-            canvas.floating = external
-            canvas.cameraHeight = anchor.cameraHeight
-            canvas.neck = external ? externalWidth : anchor.neck
-            canvas.compactRight = external ? 0 : ShelfLayout.rightWingWidth(quotaCount: quotaCount, hasFiles: false)
-            canvas.compactExtension = external ? ShelfLayout.badgeHeight : 0
-            canvas.activeTab = .clipboard
-            canvas.ensureHeader(compact: !external)
-            func sample(_ t: CGFloat) -> NSRect {
-                canvas.phase = t
-                canvas.render()
-                checks.check((canvas.glass.isHidden || canvas.lowTrayGlass) && canvas.shoulderGlass.isHidden &&
-                             canvas.shoulderClip.isHidden && canvas.cameraCore.isHidden && canvas.notchBlackout.isHidden &&
-                             canvas.cameraVeil.opacity == 0 && canvas.motionViewport.layer?.mask == nil &&
-                             canvas.headerHost?.contentFilters.isEmpty != false && canvas.content.contentFilters.isEmpty,
-                             "lightweight transition has no secondary glass or motion blur")
-                return canvas.currentGlassRect
-            }
-            canvas.destination = 1
-            canvas.smoothOpening = true
-            let start = sample(0)
-            checks.check(canvas.glass.isHidden && canvas.lens.layer?.backgroundColor == NSColor.black.cgColor,
-                         "compact silhouette is black with no native rim")
-            let initialViewport = canvas.glassClip.frame
-            let initialContent = canvas.content.frame
-            let finalWidth = canvas.bounds.width - 2 * ShelfLayout.glassInset(floating: external)
-            var previous = start.width
-            var fits = previous == canvas.neck + canvas.compactRight
-            var stable = true
-            var previousGlass: CGFloat = 0
-            var plateFollows = true
-            var safe = true, fading = false, dark = true
-            func checkClearance() {
-                if !canvas.lowTrayGlass || canvas.pose.depth < 0.56 {
-                    dark = dark && canvas.panelShadowLayer.opacity == 0 && canvas.notchRim.layer.opacity == 0
-                }
-                guard !external, let header = canvas.headerHost else { return }
-                let alpha = header.alphaValue
-                fading = fading || (alpha > 0 && alpha < 1)
-                if alpha > 0 {
-                    let area = canvas.currentGlassRect
-                    safe = safe && header.superview === canvas.motionViewport &&
-                        header.frame.origin == canvas.content.frame.origin &&
-                        area.minX < canvas.edgeInset && area.maxX > canvas.bounds.width - canvas.edgeInset
-                }
-                let s = canvas.pose.clipboard
-                if canvas.content.alphaValue > 0 && s.searchOpacity > 0 {
-                    let transform = canvas.content.layer!.sublayerTransform
-                    let y = canvas.cameraHeight + ShelfLayout.bodyTop(cameraHeight: canvas.cameraHeight)
-                    for i in 0...4 {
-                        let top = (y + s.search + ClipboardPart.filter(i).sample(s).y) * transform.m22 + transform.m42
-                        safe = safe && top >= canvas.cameraHeight
+    // Exercise both geometries on one machine, without faking a system cutout
+    // or depending on an external monitor. Sample the actual shared renderer.
+    static func qaSharedTray(_ checks: ShelfChecks) {
+        precondition(Bundle.main.bundleIdentifier?.hasPrefix("local.chen.mactoolkit.qa.") == true)
+        let appearance = GlassAppearance.shared
+        let saved = appearance.trayMaterials
+        defer { appearance.setGlass(saved.contains(TrayPart.plate.id), for: .plate) }
+        for glass in [false, true] {
+            appearance.setGlass(glass, for: .plate)
+            let enabled = appearance.enabled(.plate)
+            for camera: CGFloat in [0, 32, 38] {
+                let island = camera == 0
+                for count in [0, 2, 3] {
+                    checks.context = "camera=\(camera) quota=\(count) glass=\(enabled)"
+                    let canvas = ShelfCanvas()
+                    canvas.dynamicIsland = island
+                    canvas.floating = island
+                    canvas.cameraHeight = camera
+                    canvas.neck = island ? 76 : 208
+                    canvas.compactRight = island ? 0 : ShelfLayout.rightWingWidth(quotaCount: count, hasFiles: false)
+                    canvas.compactExtension = island ? 38 : 0
+                    canvas.activeTab = .clipboard
+                    let height = island ? ShelfLayout.clipboardHeight : ShelfLayout.notchClipboardHeight
+                    canvas.frame = NSRect(x: 0, y: 0, width: island ? 632 : 692,
+                                          height: height + camera + ShelfLayout.shadowExtraBottom)
+                    canvas.ensureHeader(compact: !island)
+                    canvas.refreshTrayMaterial()
+                    canvas.animate(to: 1, completion: nil)
+                    canvas.link?.invalidate()
+                    canvas.link = nil
+                    let start = canvas.currentGlassRect
+                    var stable = true, clear = true, revealed = false
+                    var last: CGFloat = 0
+                    for i in 0...120 {
+                        canvas.phase = CGFloat(i) / 120
+                        canvas.render()
+                        let rect = canvas.currentGlassRect
+                        stable = stable && canvas.motionViewport.frame == canvas.glassClip.bounds &&
+                            canvas.lens.frame == canvas.glassClip.bounds && rect.width > 0 &&
+                            canvas.glassClip.alphaValue == 1 && canvas.content.contentFilters.isEmpty
+                        if canvas.pose.depth < 1 { clear = clear && canvas.plate.isHidden }
+                        if !canvas.plate.isHidden {
+                            clear = clear && enabled && canvas.plate.alphaValue == 1 &&
+                                canvas.plateHost.frame == canvas.glassClip.bounds
+                            revealed = revealed || canvas.plateExposure > 0
+                        }
+                        clear = clear && canvas.plateExposure >= last
+                        last = canvas.plateExposure
                     }
+                    checks.check(stable && canvas.currentGlassRect.width > start.width, "shared clip and unfiltered motion")
+                    checks.check(clear && revealed == enabled && canvas.qaPanelPlate, "bottom reveal and shared gradient")
+                    let base = canvas.currentGlassRect.height
+                    let extra = ShelfLayout.drawerExtra(.aiQuota)
+                    canvas.settledPanelHeight = canvas.bounds.height + extra
+                    canvas.render()
+                    let expanded = canvas.currentGlassRect.height
+                    checks.check(abs(expanded - base - extra) < 1 && (!enabled ||
+                        abs(canvas.plateShade.startPoint.y * expanded - (base - ShelfBackdrop.fadeDepth)) < 2),
+                        "quota extends the fade without moving its start")
+                    canvas.settledPanelHeight = nil
+                    canvas.render()
+                    canvas.progress = 1
+                    canvas.animate(to: 0, completion: nil)
+                    canvas.link?.invalidate()
+                    canvas.link = nil
+                    var covered = true
+                    for i in 0...60 {
+                        canvas.phase = CGFloat(i) / 60
+                        canvas.render()
+                        if canvas.pose.travel < 0.9999 { covered = covered && canvas.plate.isHidden }
+                    }
+                    checks.check(covered && canvas.currentGlassRect == start, "solid return to original geometry")
+                    canvas.stopAnimation()
                 }
             }
-            for index in 1...120 {
-                canvas.phase = CGFloat(index) / 120
-                canvas.render()
-                checkClearance()
-                let w = canvas.currentGlassRect.width
-                let mask = canvas.flatMask.frame
-                if !canvas.glass.isHidden {
-                    plateFollows = plateFollows && canvas.glass.frame == mask &&
-                        canvas.glass.alphaValue >= previousGlass && canvas.glass.contentView == nil
-                    previousGlass = canvas.glass.alphaValue
-                }
-                stable = stable && canvas.glassClip.frame == initialViewport && canvas.content.frame == initialContent &&
-                    canvas.lens.layer?.mask === canvas.flatMask && abs(mask.width - w) < 0.001 &&
-                    abs(mask.midX - canvas.currentGlassRect.midX) < 0.001 &&
-                    abs(mask.maxY + initialViewport.minY - canvas.currentGlassRect.maxY) < 0.001
-                fits = fits && w >= previous && w <= finalWidth
-                if canvas.content.alphaValue > 0 && index < 120 {
-                    let transform = canvas.content.layer!.sublayerTransform
-                    let headerWidth = (canvas.bounds.width - 2 * ShelfLayout.edgeInset(floating: external)) * transform.m11
-                    fits = fits && headerWidth <= w - 27 && transform.m11 == transform.m22
-                }
-                previous = w
-            }
-            checks.check(fits && previous == finalWidth,
-                         "low tier fits the badge and tray on \(screen.localizedName) with \(quotaCount) indicators (\(start.width) to \(finalWidth))")
-            checks.check(stable, "rounded mask follows the moving surface without changing list layout")
-            checks.check(plateFollows && previousGlass == (GlassAppearance.shared.usesLowTrayGlass ? 1 : 0),
-                         "tray glass follows the silhouette and the local low-tier preference")
-            checks.check(canvas.clipboardState.motion.offsets == .init() && canvas.headerHost?.alphaValue == 1,
-                         "content settles without residual transforms or opacity")
-            let plate = sample(0.60)
-            let slide = canvas.clipboardState.motion.offsets.footer
-            let latePlate = sample(0.85)
-            checks.check(latePlate == plate && slide != canvas.clipboardState.motion.offsets.footer,
-                         "controls finish moving after the lightweight plate reaches its final size")
-            let fullHeight = canvas.settledPanelHeight
-            canvas.settledPanelHeight = canvas.bounds.height - 12
-            let shorter = sample(0.85)
-            let resized = shorter.height < plate.height && canvas.flatMask.frame.height == shorter.height - initialViewport.minY
-            canvas.settledPanelHeight = fullHeight
-            checks.check(resized && sample(1) == plate && (!canvas.lowTrayGlass || canvas.glass.frame == canvas.flatMask.frame),
-                         "a changed panel height updates the mask even with a settled spring")
-            canvas.initialPose = canvas.pose
-            canvas.destination = 0
-            for index in 0...120 {
-                canvas.phase = CGFloat(index) / 120
-                canvas.render()
-                checkClearance()
-            }
-            checks.check(dark, "shadow and lower reflection vanish before the capsule handoff")
-            if !external { checks.check(safe && fading, "stationary tabs fade only in clear space and filters stay below the camera") }
-            canvas.initialPose = .init()
-            canvas.destination = 1
-            // At 200 ms, compare physical edge travel rather than percentages
-            // of the very different distances on the two screens.
-            let early = sample(0.15)
-            let near = sample(0.30)
-            let edge = max(near.minX - plate.minX, plate.maxX - near.maxX)
-            checks.check(early.width > (start.width + finalWidth) / 2 &&
-                         (7...9).contains(edge) && plate.height - near.height < 16,
-                         "long openings move early and leave only a short glide on each display")
-            let state = canvas.clipboardState.motion.offsets
-            let first = ClipboardPart.card(0).sample(state).withoutBlur
-            let second = ClipboardPart.card(1).sample(state).withoutBlur
-            checks.check(first.opacity > second.opacity && first.y != second.y && first.blur == 0 && second.blur == 0,
-                         "cards keep the full tier's staggered entry with opacity in place of blur")
-            let late = sample(0.40)
-            checks.check(max(late.minX - plate.minX, plate.maxX - late.maxX) <= 2.5 &&
-                         abs(plate.height - late.height) <= 4,
-                         "the final frame-sized adjustments stay small")
-            let mid = sample(0.21)
-            let transform = canvas.content.layer!.sublayerTransform
-            checks.check(mid.width > start.width && mid.height > start.height &&
-                         canvas.content.alphaValue > 0 && canvas.content.alphaValue < 1 &&
-                         !CATransform3DIsIdentity(transform), "low tier expands and reveals moving content")
-            canvas.initialPose = canvas.pose
-            canvas.destination = 0
-            checks.check(sample(0) == mid && CATransform3DEqualToTransform(transform, canvas.content.layer!.sublayerTransform),
-                         "low tier reverses without jumping")
-            let closing = sample(0.36)
-            checks.check(closing.width < mid.width && closing.width > start.width && sample(1) == start,
-                         "low tier contracts back to the original silhouette")
         }
     }
 }
@@ -231,16 +163,8 @@ private extension ShelfController {
             c.check(false, "isolated temporary home")
             return
         }
-        if GlassAppearance.shared.lightweight {
-            precondition(Bundle.main.bundleIdentifier?.hasPrefix("local.chen.mactoolkit.qa.") == true)
-            let saved = GlassAppearance.shared.lowTrayGlass
-            for glass in [!saved, saved] {
-                GlassAppearance.shared.lowTrayGlass = glass
-                for count in [0, 2, 3] {
-                    ShelfCanvas.qaLightweightMotion(c, quotaCount: count,
-                        externalWidth: Self.externalCapsuleWidth(count: 0, activity: .none, quotaCount: count))
-                }
-            }
+        if Bundle.main.bundleIdentifier?.hasPrefix("local.chen.mactoolkit.qa.") == true {
+            ShelfCanvas.qaSharedTray(c)
         }
         let manager = ScreenPinManager()
         manager.shelfEnabled = true
@@ -357,10 +281,8 @@ private extension ShelfController {
         ShelfTestInput.mouseLocation = d.qaEdge
         show(d,incoming:false,dropped:true)
         await pauseMS(720)
-        if GlassAppearance.shared.lightweight {
-            c.check(d.canvas.qaGlass?.isHidden == !GlassAppearance.shared.usesLowTrayGlass,
-                    "settled material shelf uses only the requested background")
-        }
+        c.check(d.canvas.qaGlass?.isHidden == !GlassAppearance.shared.enabled(.plate),
+                "settled material shelf uses only the requested background")
         try await qaPicture(d.panel,"group")
         d.qaVisibleTiles.first?.qaGroupMotion(c)
         if let button = d.qaVisibleTiles.first?.qaGroupControl {

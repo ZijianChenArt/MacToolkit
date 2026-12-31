@@ -21,9 +21,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.28</string>
+	<string>1.3.39</string>
 	<key>CFBundleVersion</key>
-	<string>43</string>
+	<string>54</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
@@ -41,9 +41,9 @@
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://github.com/ZijianChenArt/MacToolkit/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/ZijianChenArt/MacToolkit/releases/latest/download/appcast-v2.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>8wrXYdVpbueZTux4PfxO3kFO4LNMwPoCpGMHGzgs+4U=</string>
+	<string>q0ocNe4GBWOp/iphgqYG1N7AxT8OkZ4o8gwyIXB1gWM=</string>
 	<key>SURequireFeedBundleIdentifier</key>
 	<true/>
 	<key>SURequireSignedFeed</key>

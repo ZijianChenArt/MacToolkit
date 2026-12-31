@@ -116,7 +116,7 @@ struct TrayMaterialTests: View {
 @MainActor @Observable
 final class TrayMaterialMotion {
     var amount: Double = 0
-    var clipboardFadeHeight: CGFloat?
+    var clipboardDrawerExtra: CGFloat?
     var reserveClipboardDrawer = false
     // A newly inserted drawer can start at zero without resetting the tray.
     let drawer: TrayMaterialMotion?

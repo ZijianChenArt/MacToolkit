@@ -339,30 +339,45 @@ private struct NotchHeaderClearPill: View {
     }
 }
 
-// Match the two footer controls without nesting two native glass surfaces.
-// Only the actionable capsules respond to pointer movement and presses.
+// One contrast layer above either material, below the rim and labels.
+// Keep the gap between controls clear, including during glass transitions.
 struct NotchFooterGlass: ViewModifier {
-    var part: TrayPart = .shortcuts
+    let part: TrayPart
     var active = false
-    var hint = false
+    var hovering = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var appearance = GlassAppearance.shared
 
     var feedbackTint: Color?
     var feedback = false
 
+    private var contrast: some View {
+        Capsule().fill(LinearGradient(stops: [
+            .init(color: .black.opacity(0.25), location: 0),
+            .init(color: .black.opacity(0.78), location: 0.32),
+            .init(color: .black.opacity(0.76), location: 0.66),
+            .init(color: .black.opacity(0.25), location: 1)
+        ], startPoint: .top, endPoint: .bottom))
+    }
+
     func body(content: Content) -> some View {
-        if hint || part == .refresh || part == .settings || feedback {
+        if part == .shortcuts || part == .quota || part == .refresh || part == .settings || feedback {
             content
                 .background {
                     TraySurface(enabled: appearance.enabled(part) && !reduceTransparency) {
-                        TrayButtonFace(shape: Capsule())
+                        Capsule().fill(reduceTransparency ? Color(white: 0.15) : .black.opacity(0.25))
                     } optical: {
                         Capsule().fill(.black.opacity(0.22))
-                            .glassEffect(appearance.controlGlass(tint: feedbackTint, interactive: !hint && !feedback),
+                            .glassEffect(appearance.controlGlass(tint: feedbackTint,
+                                                                interactive: part != .shortcuts && !feedback),
                                          in: Capsule())
-                            .overlay(Capsule().strokeBorder(TrayButtonFace<Capsule>.rim, lineWidth: 0.65))
                     }
+                    .overlay { if !feedback && !reduceTransparency { contrast } }
+                    .overlay(Capsule().strokeBorder(TrayButtonFace<Capsule>.rim, lineWidth: 0.65))
+                    .overlay {
+                        if hovering { Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.65) }
+                    }
+                    .allowsHitTesting(false)
                 }
                 .environment(\.colorScheme, .dark)
         } else {
@@ -666,29 +681,6 @@ private struct QuotaCardSurface: ViewModifier {
     }
 }
 
-private struct QuotaPillSurface: ViewModifier {
-    let part: TrayPart
-    @ObservedObject private var appearance = GlassAppearance.shared
-    @Environment(\.accessibilityReduceTransparency) private var opaque
-    var active = false
-    var hovering = false
-
-    func body(content: Content) -> some View {
-        let tint: Color? = active ? .white.opacity(0.20) : (hovering ? .white.opacity(0.16) : nil)
-        content
-            .background {
-                TraySurface(enabled: !opaque && appearance.enabled(part)) {
-                    TrayButtonFace(shape: Capsule(), tint: tint)
-                } optical: {
-                    Capsule().fill(.black.opacity(0.22))
-                        .glassEffect(appearance.controlGlass(tint: tint, interactive: true), in: Capsule())
-                        .overlay(Capsule().strokeBorder(TrayButtonFace<Capsule>.rim, lineWidth: 0.65))
-                }
-            }
-            .environment(\.colorScheme, .dark)
-    }
-}
-
 struct NotchAIQuotaOnlyView: View {
     @ObservedObject var model: NotchChromeModel
 
@@ -878,7 +870,7 @@ struct NotchInlineAIQuotaCapsule: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .modifier(QuotaPillSurface(part: .quota, active: isActive, hovering: hovering))
+        .modifier(NotchFooterGlass(part: .quota, hovering: hovering))
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityLabel(isActive ? "收起 AI 额度" : "展开 AI 额度")
         .accessibilityValue(snapshots.map { "\($0.provider.displayName) \($0.summaryLine)" }.joined(separator: "，"))

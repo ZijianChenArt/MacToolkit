@@ -2,8 +2,8 @@
 # No GUI by default. Run --run on a Mac with both a notched display and a normal display.
 set -euo pipefail
 case "${1:---check}" in
-    --check|--run|--clipboard|--processing|--groups|--groups-low|--markup) ;;
-    *) echo 'Usage: run-shelf.sh [--check|--run|--clipboard|--processing|--groups|--groups-low|--markup]' >&2; exit 64 ;;
+    --check|--shared-tray|--run|--clipboard|--processing|--groups|--groups-low|--markup) ;;
+    *) echo 'Usage: run-shelf.sh [--check|--shared-tray|--run|--clipboard|--processing|--groups|--groups-low|--markup]' >&2; exit 64 ;;
 esac
 
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -61,7 +61,11 @@ fi
 printf 'Shelf source snapshot\n'
 shasum -a 256 Sources/Shelf*.swift
 bash "$here/compile-shelf.sh" Sources "$workdir/ShelfHarness.swift" "$workdir/ShelfHarness"
-if [ "${1:---check}" = --processing ] || [ "${1:-}" = --groups ] || [ "${1:-}" = --groups-low ]; then
+if [ "${1:---check}" = --shared-tray ]; then
+    plutil -replace CFBundleIdentifier -string "local.chen.mactoolkit.qa.$(uuidgen)" "$workdir/Contents/Info.plist"
+    mkdir "$workdir/fixtures"
+    CFFIXED_USER_HOME="$workdir/fixtures" "$workdir/ShelfHarness" --shared-tray
+elif [ "${1:---check}" = --processing ] || [ "${1:-}" = --groups ] || [ "${1:-}" = --groups-low ]; then
     # The real codecs write to Library/Caches. Isolate their output from the running app.
     mkdir "$workdir/fixtures"
     # Always check the rendered glyphs on the fixture windows. Keep the PNGs

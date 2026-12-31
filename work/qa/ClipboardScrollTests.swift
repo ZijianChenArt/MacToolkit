@@ -114,7 +114,7 @@ private enum ClipboardScrollTests {
         defer { panel.orderOut(nil); store.flush() }
 
         let chrome = NotchChromeModel()
-        func show(headerReach: CGFloat = 0) async throws -> NSScrollView {
+        func show(headerReach: CGFloat = ClipboardEdges.topInset(cameraHeight: 0)) async throws -> NSScrollView {
             panel.contentView = FirstMouseHostingView(rootView: NotchClipboardView(
                 manager: manager, state: state, chromeModel: chrome, listHeight: 200, headerReach: headerReach, onDismiss: {}))
             panel.orderFrontRegardless()
@@ -179,10 +179,11 @@ private enum ClipboardScrollTests {
         print("PASS blocked decoder, wheel travel \(travel) pt, file icon, search, delete, dismiss")
 
         state.query = ""
-        let scroll = try await show(headerReach: 83)
+        let reach = ClipboardEdges.topInset(cameraHeight: 38)
+        let scroll = try await show(headerReach: reach)
         let clip = scroll.contentView
         let top = scroll.contentInsets.top, bottom = scroll.contentInsets.bottom
-        precondition(top == 83 && bottom == ClipboardEdges.footer)
+        precondition(top == reach && bottom == ClipboardEdges.footer)
         checkFadeOnly(in: scroll)
         let startOrigin = clip.bounds.origin
         func jump(_ dy: CGFloat) {
@@ -263,8 +264,12 @@ private enum ClipboardScrollTests {
         verifyHigh(high)
         chrome.aiQuotaSnapshots = [.notDetected(.codex)]
         let standard = ClipboardEdges.BottomFade.standard, expanded = ClipboardEdges.BottomFade.withQuota
-        precondition(standard.height == 56 && standard.stops.map(\.opacity) == [1, 0.73, 0.25, 0])
-        precondition(expanded.height == 56 + ShelfLayout.drawerExtra(.aiQuota) && expanded.stops.last?.opacity == 0)
+        precondition(standard.height == bottom - ShelfLayout.clipboardGap + 6)
+        precondition(expanded.height == standard.height + ShelfLayout.drawerExtra(.aiQuota))
+        for fade in [standard, expanded] {
+            precondition(fade.stops.last?.y == fade.height && fade.stops.last?.opacity == 0)
+            precondition(fade.stops.dropLast().allSatisfy { $0.opacity > 0 })
+        }
         func drawer(_ open: Bool, in list: NSScrollView) async throws {
             let y = list.contentView.bounds.minY
             withAnimation(.easeOut(duration: 0.19)) { chrome.activeDrawer = open ? .aiQuota : nil }

@@ -362,6 +362,14 @@ struct SettingsRoot: View {
                 }
             }
             Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: { m.updates.setAutomatic($0) }))
+            Toggle(isOn: Binding(
+                get: { m.updates.automatic && m.updates.automaticInstall },
+                set: { m.updates.setAutomaticInstall($0) }
+            )) {
+                Text("自动下载并安装更新")
+                Text("从 GitHub 下载已签名的更新，使用中会推迟重启")
+            }
+            .disabled(!m.updates.automatic || !m.updates.allowsAutomaticInstall)
             LabeledContent {
                 Button(m.updates.availableVersion == nil ? "检查更新…" : "查看更新…") {
                     m.updates.check()

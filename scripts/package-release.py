@@ -19,9 +19,12 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCOUNT = "local.chen.mactoolkit"
+BUNDLE_ID = "local.chen.mactoolkit"
+ACCOUNT = BUNDLE_ID + ".v2"
+# Legacy installations require the untouched 1.3.5 feed at the original URL.
+LEGACY_SHA256 = "6c44a1afb0d5161dbc3a9076f00b7ae24128f876bfc3ed5571d9f7511087c204"
 REPO = "https://github.com/ZijianChenArt/MacToolkit"
-FEED = REPO + "/releases/latest/download/appcast.xml"
+FEED = REPO + "/releases/latest/download/appcast-v2.xml"
 SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ET.register_namespace("sparkle", SPARKLE)
 S = "{" + SPARKLE + "}"
@@ -55,7 +58,7 @@ def check_app(app, allow_adhoc=False):
         require("Authority=Developer ID Application:" in sig_info, "应用未使用 Developer ID Application 证书签名（本地测试可加 --allow-adhoc）")
         require("runtime" in sig_info, "应用未开启 Hardened Runtime")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    require(info["CFBundleIdentifier"] == ACCOUNT, "应用标识不匹配")
+    require(info["CFBundleIdentifier"] == BUNDLE_ID, "应用标识不匹配")
     require(info.get("SUFeedURL") == FEED, f"应用的 SUFeedURL 应为 {FEED}")
     for key in ("SUVerifyUpdateBeforeExtraction", "SURequireSignedFeed",
                 "SURequireFeedBundleIdentifier", "SUEnableAutomaticChecks"):
@@ -134,7 +137,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as tmp:
         stage = Path(tmp)
         archive = stage / f"MacToolkit-{version}.zip"
-        feed = stage / "appcast.xml"
+        feed = stage / "appcast-v2.xml"
+        legacy = stage / "appcast.xml"
+        legacy.write_bytes((ROOT / "scripts/appcast-1.3.5.xml").read_bytes())
+        require(file_sha256(legacy) == LEGACY_SHA256, "旧版更新清单必须保留原签名和内容")
         checksums = stage / "SHA256SUMS.txt"
         # Keep framework symlinks. Omit local metadata, quarantine and ACLs.
         run("/usr/bin/ditto", "-c", "-k", "--keepParent", "--norsrc", "--noextattr",
@@ -155,9 +161,9 @@ def main():
         enclosure = signed.find("channel/item/enclosure")
         run(*signer, "--verify", archive, enclosure.attrib[S + "edSignature"])
         checksums.write_text("".join(f"{file_sha256(p)}  {p.name}\n"
-                                     for p in (archive, feed)), encoding="ascii")
+                                     for p in (archive, feed, legacy)), encoding="ascii")
         run("/usr/bin/shasum", "-a", "256", "-c", checksums.name, cwd=stage)
-        for asset in (archive, feed, checksums):
+        for asset in (archive, feed, legacy, checksums):
             asset.replace(out / asset.name)
     print(out)
 
