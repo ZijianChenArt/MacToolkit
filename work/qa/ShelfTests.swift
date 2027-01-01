@@ -985,8 +985,130 @@ private extension ShelfController {
         }
     }
 
+    func qaTouchDrop(_ temp: URL, _ c: ShelfChecks) async throws {
+        precondition(dragBoard.name != .drag)
+        c.context = "touch drop"
+        let file = temp.appendingPathComponent("touch.txt")
+        try Data("touch".utf8).write(to: file)
+        let x = TestDrag()
+        defer { dragBoard.releaseGlobally(); x.draggingPasteboard.releaseGlobally() }
+        // Compare identical island states, independent of other apps' live status.
+        let island = DynamicIslandCoordinator.shared
+        let original = island.simulatedState
+        island.simulatedState = .idle
+        defer { island.simulatedState = original }
+        enabled = true
+        configureDisplays()
+        guard let d = displays.first, let receiver = d.target.contentView as? ShelfDropView else {
+            c.check(false,"missing screen or receiver"); return
+        }
+        print("DISPLAY", d.screen.frame, "island", d.anchor.isDynamicIsland, "trigger", d.anchor.trigger)
+        let normal = d.anchor.trigger
+        let hover = d.anchor.hover
+        ShelfTestInput.mouseLocation = d.qaOutside
+        dragBoard.clearContents()
+        dragBoard.setString("not a file", forType: .string)
+        observeTouchDrag(ended: false)
+        await pauseMS(100)
+        c.check(!armed && !d.target.isVisible && active == nil, "ordinary contact never intercepts input")
+        observeTouchDrag(ended: true)
+        c.check(detectionRetry == nil && !touchDragging, "lift stops probing")
+        observeTouchDrag(ended: false)
+        await pauseMS(540)
+        dragBoard.clearContents()
+        c.check(dragBoard.writeObjects([file as NSURL]), "publish delayed file URL")
+        await pauseMS(140)
+        c.check(armed && d.target.isVisible && !d.panel.isVisible, "arm without mouse or premature tray")
+        await pauseMS(630)
+        c.check(armed && touchDragging && d.target.isVisible, "no mouse-up timeout while moving to top")
+        c.check(x.load([file]), "separate dragging pasteboard")
+        let zone = d.target.frame
+        print("TOUCH ZONE", zone, "hover", hover, "current", d.anchor.hover)
+        let left = NSPoint(x: zone.minX + 2, y: zone.minY + 2)
+        let right = NSPoint(x: zone.maxX - 2, y: zone.minY + 2)
+        c.check(zone.minX == max(d.screen.frame.minX, normal.minX - 96) &&
+                zone.maxX == min(d.screen.frame.maxX, normal.maxX + 96) &&
+                zone.minY == max(d.screen.frame.minY, normal.minY - 48) && zone.maxY == normal.maxY,
+                "touch extends sideways and down, preserving the top edge")
+        c.check(!normal.contains(left) && !normal.contains(right) &&
+                [left,right].allSatisfy { receiver.bounds.contains(d.target.convertPoint(fromScreen:$0)) },
+                "both new lower corners land inside the actual receiving view")
+        c.check(d.anchor.trigger == normal && d.anchor.hover == hover, "hover and pointer zones unchanged")
+        if d.anchor.isDynamicIsland {
+            let width = d.anchor.badge.width
+            d.updateSatelliteGeometry(state: .compactActivity(rightEdge: d.anchor.center + 155),
+                                      policy: .shiftRight, satelliteWidth: width, animated: false)
+            c.check(d.target.frame.maxX == min(d.screen.frame.maxX, d.anchor.trigger.maxX + 96) &&
+                    d.target.frame.minY == zone.minY, "shifted island keeps touch margins")
+            d.updateSatelliteGeometry(state: .idle, policy: .shiftRight, satelliteWidth: width, animated: false)
+            c.check(d.target.frame == zone, "touch zone restored after island returns")
+        }
+        x.position(at: d.target, screenPoint: left)
+        c.check(receiver.draggingEntered(x) == .copy && d.incoming && d.panel.isVisible, "file opens tray on entry")
+        c.check(d.target.frame.contains(zone), "expanded receiver retains touch margins")
+        x.position(at: d.target, screenPoint: right)
+        c.check(receiver.draggingUpdated(x) == .copy, "drag across to opposite new corner")
+        c.check(receiver.wantsPeriodicDraggingUpdates(), "receive stationary drag updates")
+        observeTouchDrag(ended: true)
+        await pauseMS(160)
+        c.check(receiver.prepareForDragOperation(x) && receiver.performDragOperation(x), "lift before delayed drop")
+        receiver.draggingEnded(x)
+        await pauseMS(420)
+        c.check(count == 1 && active === d && !d.incoming && !armed && !d.target.isVisible,
+                "one file retained despite parked pointer")
+        c.check(pinnedOpen && touchOpened, "touch result stays open")
+        collapse()
+        remove(Set(list.files.map(\.id)))
+        await pauseMS(480)
+        observeTouchDrag(ended: false)
+        c.check(!armed, "old file pasteboard not reused")
+        observeTouchDrag(ended: true)
+        c.check(d.badgeView.registeredDraggedTypes.contains(.fileURL), "native capsule drop target")
+        x.draggingPasteboard.clearContents()
+        x.draggingPasteboard.setString("text",forType:.string)
+        c.check(d.badgeView.draggingEntered(x).isEmpty && !armed, "reject non-files on capsule")
+        c.check(x.load([file]), "private session")
+        x.position(at:d.badge,screenPoint:d.qaBadge)
+        filesEnabled = false
+        observeTouchDrag(ended: false)
+        c.check(d.badgeView.draggingEntered(x).isEmpty && detectionRetry == nil && !armed, "disabled shelf")
+        filesEnabled = true
+        c.check(d.badgeView.draggingEntered(x) == .copy && d.panel.isVisible && d.incoming && armed,
+                "private file session opens directly at capsule")
+        d.badgeView.draggingExited(x)
+        x.position(at:d.target,screenPoint:d.qaEdge)
+        c.check(receiver.draggingEntered(x) == .copy && d.target.frame.contains(d.panel.frame),
+                "transfer from capsule to expanded receiver")
+        receiver.draggingEnded(x)
+        await pauseMS(430)
+        c.check(!armed && !d.target.isVisible && active == nil && count == 0, "cancel without a mouse-up")
+        dragBoard.clearContents()
+        dragBoard.writeObjects([file as NSURL])
+        observeTouchDrag(ended: false)
+        observeTouchDrag(ended: true)
+        await pauseMS(560)
+        c.check(!armed && !d.target.isVisible && !touchDragging, "lift away from tray removes target")
+        dragBoard.clearContents()
+        dragBoard.writeObjects([file as NSURL])
+        observeTouchDrag(ended: false)
+        touchDragUntil = ProcessInfo.processInfo.systemUptime - 1
+        await pauseMS(350)
+        c.check(!armed && !d.target.isVisible, "lost touch stream expires without blocking clicks")
+        dragBoard.clearContents()
+        dragBoard.writeObjects([file as NSURL])
+        probeFileDrag()
+        c.check(armed && !touchDragging && d.target.isVisible, "mouse file drag still arms immediately")
+        c.check(d.target.frame == d.anchor.trigger && !d.target.frame.contains(left),
+                "mouse receiver returns to original bounds")
+        disarmAfterMouseUp()
+        await pauseMS(360)
+        c.check(!armed && !d.target.isVisible, "mouse-up still removes the target")
+        c.check((try? Data(contentsOf: file)) == Data("touch".utf8), "original file unchanged")
+    }
+
     func qaRun(_ c: ShelfChecks) async throws {
         let temp = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
+        if CommandLine.arguments.contains("--touch-drop") { return try await qaTouchDrop(temp, c) }
         if CommandLine.arguments.contains("--processing") { return try await qaProcessing(temp, c) }
         if CommandLine.arguments.contains("--groups") { return try await qaGroups(temp, c) }
         if CommandLine.arguments.contains("--markup") { return try await qaMarkup(temp, c) }

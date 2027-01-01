@@ -561,9 +561,7 @@ final class ShelfController: NSObject, ObservableObject {
             display.canvas.screenPinHotkeyText = screenPinHotkey
             display.canvas.clipboardHotkeyText = clipboardHotkey
         }
-        if !filesEnabled && armed {
-            endTargets()
-        }
+        if !filesEnabled && (armed || detectionRetry != nil) { endTargets() }
         if enabled { refreshBadges() }
         guard let active else { return }
         if !filesEnabled && !clipboardEnabled && !aiQuotaEnabled {
@@ -633,6 +631,9 @@ final class ShelfController: NSObject, ObservableObject {
     private var exporting = Set<UUID>()
     private var dropWatch: Timer?
     private var detectionRetry: Timer?
+    // Direct drags can outlive the source's touch stream without ever holding a mouse button.
+    private var touchDragUntil: TimeInterval?
+    private var probeUntil: TimeInterval = 0
     private var dynamicIslandTimer: Timer?
     private let islandOutput = IslandOutputMonitor()
     private var volumeHUDUntil: CFTimeInterval = 0
@@ -706,6 +707,17 @@ final class ShelfController: NSObject, ObservableObject {
         if let observer = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
         }) { monitors.append(observer) }
+        if #available(macOS 27, *),
+           let observer = NSEvent.addGlobalMonitorForEvents(matching: .directTouch, handler: { [weak self] event in
+               guard let self, self.canReceiveFiles else { return }
+               let contacts = event.touches(matching: .any, in: nil)
+               // Some global events omit contacts. Only inspect phases, never the
+               // other app's local coordinates or the position of the mouse.
+               let touching = contacts.contains { !$0.phase.intersection(.touching).isEmpty }
+               // A cancellation can also mean AppKit took over the gesture.
+               // Leave the bounded probe running through that handoff.
+               self.observeTouchDrag(ended: !touching && contacts.contains { $0.phase == .ended })
+           }) { monitors.append(observer) }
         if let observer = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
             self?.observe(event)
             return event
@@ -1036,6 +1048,7 @@ final class ShelfController: NSObject, ObservableObject {
             lastMotion = nil
             stopDetectionRetry()
             if armed { endTargets() }
+            touchDragUntil = nil
             dragOriginWindow = event.type == .leftMouseDown ? event.windowNumber : nil
             if let active {
                 guard event.window !== active.panel, event.window !== active.badge else { return }
@@ -1048,7 +1061,11 @@ final class ShelfController: NSObject, ObservableObject {
                 }
             }
         case .leftMouseDragged:
-            guard filesEnabled, !armed else { return }
+            guard filesEnabled else { return }
+            if event.subtype == .touch && NSEvent.pressedMouseButtons & 1 == 0 {
+                observeTouchDrag(ended: false)
+            }
+            guard !armed else { return }
             // Dock stacks use a per-drag pasteboard, leaving .drag unchanged.
             // Check the source window once, only after a drag has actually begun.
             // The destination still validates the real pasteboard and file URLs.
@@ -1059,31 +1076,57 @@ final class ShelfController: NSObject, ObservableObject {
                     return
                 }
             }
-            detectFileDrag()
-            // A source can publish the drag types after the last motion event.
-            // Recheck briefly while the button is down, never while idle.
-            guard !armed, detectionRetry == nil else { return }
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.5
-            let retry = Timer(timeInterval: 0.04, repeats: true) { [weak self] timer in
-                MainActor.assumeIsolated {
-                    guard let self, NSEvent.pressedMouseButtons & 1 != 0,
-                          ProcessInfo.processInfo.systemUptime < deadline else {
-                        timer.invalidate()
-                        self?.detectionRetry = nil
-                        return
-                    }
-                    self.detectFileDrag()
-                }
-            }
-            RunLoop.main.add(retry, forMode: .common)
-            detectionRetry = retry
+            if !touchDragging { probeFileDrag() }
         case .leftMouseUp:
             dragOriginWindow = nil
             stopDetectionRetry()
             dragChange = dragBoard.changeCount
-            if armed { disarmAfterMouseUp() }
+            if touchDragging { observeTouchDrag(ended: true) }
+            else if armed { disarmAfterMouseUp() }
         default: break
         }
+    }
+
+    private func observeTouchDrag(ended: Bool) {
+        guard enabled, filesEnabled, exporting.isEmpty else { return }
+        if ended {
+            guard touchDragUntil != nil else { return }
+            stopDetectionRetry()
+            if armed {
+                // AppKit may deliver prepare/perform after the contact has ended.
+                let grace = receivingSequence == nil ? 0.25 : 1.5
+                touchDragUntil = ProcessInfo.processInfo.systemUptime + grace
+            } else {
+                touchDragUntil = nil
+            }
+            return
+        }
+        if armed && touchDragUntil == nil { return }
+        touchDragUntil = ProcessInfo.processInfo.systemUptime + 4
+        if !armed { probeFileDrag() }
+    }
+
+    private func probeFileDrag() {
+        // A long press can publish file types after the last touch event.
+        // Poll only during this brief handoff, never while idle.
+        probeUntil = ProcessInfo.processInfo.systemUptime + (touchDragging ? 1.5 : 0.5)
+        if !touchDragging || detectionRetry == nil { detectFileDrag() }
+        guard !armed, detectionRetry == nil else { return }
+        let retry = Timer(timeInterval: 0.04, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                guard self.enabled, self.filesEnabled, self.exporting.isEmpty,
+                      self.touchDragUntil != nil || NSEvent.pressedMouseButtons & 1 != 0,
+                      ProcessInfo.processInfo.systemUptime < self.probeUntil else {
+                    self.stopDetectionRetry()
+                    self.touchDragUntil = nil
+                    return
+                }
+                self.detectFileDrag()
+            }
+        }
+        RunLoop.main.add(retry, forMode: .common)
+        detectionRetry = retry
     }
 
     private func stopDetectionRetry() {
@@ -1099,7 +1142,7 @@ final class ShelfController: NSObject, ObservableObject {
     }
 
     private func detectFileDrag() {
-        guard enabled, !armed, exporting.isEmpty else { return }
+        guard enabled, filesEnabled, !armed, exporting.isEmpty else { return }
         let change = dragBoard.changeCount
         guard change != dragChange, dragBoard.types?.contains(.fileURL) == true else { return }
         dragChange = change
@@ -1116,16 +1159,44 @@ final class ShelfController: NSObject, ObservableObject {
         displays.forEach { $0.arm() }
         // Some source apps swallow mouse-up. Only run this failsafe during a live file drag.
         let timer = Timer(timeInterval: 0.22, repeats: true) { [weak self] timer in
-            guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
-            timer.invalidate()
-            MainActor.assumeIsolated { self?.disarmAfterMouseUp() }
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                if let until = self.touchDragUntil {
+                    if !self.preparingDrop && ProcessInfo.processInfo.systemUptime >= until {
+                        self.endTargets()
+                    }
+                } else if NSEvent.pressedMouseButtons & 1 == 0 {
+                    timer.invalidate()
+                    self.disarmAfterMouseUp()
+                }
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         dropWatch = timer
     }
 
+    fileprivate var canReceiveFiles: Bool { enabled && filesEnabled && exporting.isEmpty }
+    fileprivate var touchDragging: Bool { touchDragUntil != nil }
+
+    // A private dragging pasteboard may never appear on NSPasteboard.Name.drag.
+    // The badge can still receive AppKit's real drag directly.
+    fileprivate func enteredBadge() {
+        guard !armed else { return }
+        if NSEvent.pressedMouseButtons & 1 == 0 {
+            touchDragUntil = ProcessInfo.processInfo.systemUptime + 4
+        }
+        armDropTargets()
+    }
+
+    fileprivate func updateTouchDrag() {
+        if touchDragging {
+            touchDragUntil = ProcessInfo.processInfo.systemUptime + 4
+        }
+    }
+
     fileprivate func receiving(_ sequence: Int, preparing: Bool = false) {
         receivingSequence = sequence
+        updateTouchDrag()
         if preparing { preparingDrop = true }
     }
 
@@ -1147,7 +1218,7 @@ final class ShelfController: NSObject, ObservableObject {
         let grace = receivingSequence == nil ? 0.25 : 1.5
         DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
             guard let self, self.dragGeneration == generation, !self.preparingDrop,
-                  NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                  !self.touchDragging, NSEvent.pressedMouseButtons & 1 == 0 else { return }
             if grace < 1, self.receivingSequence != nil { self.disarmAfterMouseUp(); return }
             self.endTargets()
         }
@@ -1155,6 +1226,7 @@ final class ShelfController: NSObject, ObservableObject {
 
     private func endTargets() {
         stopDetectionRetry()
+        touchDragUntil = nil
         dragGeneration &+= 1
         receivingSequence = nil
         preparingDrop = false
@@ -1684,6 +1756,7 @@ final class ShelfController: NSObject, ObservableObject {
         // icons and changing windows can wait until AppKit has the result of the drop.
         let generation = dragGeneration
         let fromDock = dockDrag
+        let fromTouch = touchDragging
         let target = sender.flatMap { display.canvas.dropGroup(at: $0) }
         var supplied = [URL: CGImage]()
         if fromDock, let sender {
@@ -1721,7 +1794,8 @@ final class ShelfController: NSObject, ObservableObject {
                     display.canvas.revealPage(containing: id)
                 }
                 self.endTargets()
-                self.trackPointer(display)
+                if fromTouch { self.keepOpenForTouch(display) }
+                else { self.trackPointer(display) }
             }
             self.refreshBadges()
         }
@@ -2488,6 +2562,7 @@ private final class ShelfDisplay: NSObject {
         panel.acceptsMouseMovedEvents = true
         super.init()
         receiver.display = self
+        badgeView.display = self
         canvas.display = self
         canvas.owner = owner
         canvas.neck = a.neck
@@ -2526,13 +2601,29 @@ private final class ShelfDisplay: NSObject {
         if !visible { badgeView.alphaValue = 1 }
     }
 
+    // Only enlarge the file receiver during a touch drag. Hover and tap
+    // hit-testing continue to use the original anchor, including while sliding.
+    private var dropTrigger: NSRect {
+        let base = anchor.trigger
+        guard owner?.touchDragging == true else { return base }
+        let left = max(screen.frame.minX, base.minX - 96)
+        let right = min(screen.frame.maxX, base.maxX + 96)
+        let bottom = max(screen.frame.minY, base.minY - 48)
+        return NSRect(x: left, y: bottom, width: right - left, height: base.maxY - bottom)
+    }
+
+    private func fitDropTarget() {
+        let zone = dropTrigger
+        setTargetFrame(panel.isVisible && !closing ? zone.union(panel.frame) : zone)
+    }
+
     func arm() {
         setBadgeUnderlay(false)
         completedDrag = nil
         // The island is the visual origin of the drop. Keep it in place
         // beneath the transparent receiver instead of swapping in a second cue.
         if !anchor.isDynamicIsland { badge.orderOut(nil) }
-        setTargetFrame(panel.isVisible && !closing ? anchor.trigger.union(panel.frame) : anchor.trigger)
+        fitDropTarget()
         cue?.isHidden = panel.isVisible
         cue?.alphaValue = 1
         target.orderFrontRegardless()
@@ -2648,8 +2739,7 @@ private final class ShelfDisplay: NSObject {
 
     private func syncSatelliteTarget() {
         if target.isVisible && completedDrag == nil {
-            let zone = panel.isVisible && !closing ? anchor.trigger.union(panel.frame) : anchor.trigger
-            setTargetFrame(zone)
+            fitDropTarget()
         }
     }
 
@@ -2739,7 +2829,7 @@ private final class ShelfDisplay: NSObject {
         let height = targetHeight(files: files, incoming: incoming, tab: canvas.activeTab, drawer: canvas.activeDrawer)
         let frame = anchor.frame(height: height)
         let routed = incoming && target.isVisible
-        if routed { setTargetFrame(anchor.trigger.union(frame)) }
+        if routed { setTargetFrame(dropTrigger.union(frame)) }
         panel.ignoresMouseEvents = routed
         if !allowDrop || routed { canvas.unregisterDraggedTypes() }
         else if canvas.registeredDraggedTypes.isEmpty { canvas.registerForDraggedTypes([.fileURL]) }
@@ -2766,7 +2856,7 @@ private final class ShelfDisplay: NSObject {
         ShelfTooltipPanel.shared.hide()
         incoming = false
         closing = true
-        if target.isVisible && completedDrag == nil { setTargetFrame(anchor.trigger) }
+        if target.isVisible && completedDrag == nil { setTargetFrame(dropTrigger) }
         let hasNotchWings = currentLeftWing > 0 || currentRightWing > 0
         let returningToBadge = !target.isVisible && ((owner?.count ?? 0) > 0 || hasNotchWings)
         if anchor.isDynamicIsland {
@@ -2818,11 +2908,12 @@ class ShelfDropView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSource == nil, let display, let owner = display.owner,
+        guard sender.draggingSource == nil, let display, let owner = display.owner, owner.canReceiveFiles,
               display.completedDrag != sender.draggingSequenceNumber,
               sender.draggingPasteboard.types?.contains(.fileURL) == true else { return [] }
         let op = allowed(sender)
         if !op.isEmpty {
+            if self === display.badgeView { owner.enteredBadge() }
             owner.receiving(sender.draggingSequenceNumber)
             owner.show(display, incoming: true)
         }
@@ -2835,26 +2926,32 @@ class ShelfDropView: NSView {
         if mask.contains(.generic) { return .generic }
         return []
     }
-    override func wantsPeriodicDraggingUpdates() -> Bool { false }
+    override func wantsPeriodicDraggingUpdates() -> Bool { display?.owner?.touchDragging == true }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSource == nil, let display, let owner = display.owner,
+        guard sender.draggingSource == nil, let display, let owner = display.owner, owner.canReceiveFiles,
               display.completedDrag != sender.draggingSequenceNumber else { return [] }
+        guard sender.draggingPasteboard.types?.contains(.fileURL) == true else { return [] }
         let op = allowed(sender)
-        if !op.isEmpty && !display.incoming { owner.show(display, incoming: true) }
-        if !op.isEmpty { _ = display.canvas.dropGroup(at: sender) }
+        if !op.isEmpty {
+            owner.updateTouchDrag()
+            if !display.incoming { owner.show(display, incoming: true) }
+            _ = display.canvas.dropGroup(at: sender)
+        }
         return op
     }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard sender.draggingSource == nil, let display, let owner = display.owner,
+        guard sender.draggingSource == nil, let display, let owner = display.owner, owner.canReceiveFiles,
               display.completedDrag != sender.draggingSequenceNumber, !allowed(sender).isEmpty else { return false }
         owner.receiving(sender.draggingSequenceNumber, preparing: true)
         return true
     }
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        if let display { display.owner?.leaveDrop(display) }
+        guard let display else { return }
+        if self === display.badgeView && display.target.isVisible { return }
+        display.owner?.leaveDrop(display)
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard sender.draggingSource == nil, let display, let owner = display.owner,
+        guard sender.draggingSource == nil, let display, let owner = display.owner, owner.canReceiveFiles,
               display.completedDrag != sender.draggingSequenceNumber, !allowed(sender).isEmpty else { return false }
         let board = sender.draggingPasteboard
         let urls = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ?? [])
@@ -3547,7 +3644,7 @@ final class ShelfCapsule: NSView {
 }
 
 @MainActor
-private final class ShelfBadge: NSView {
+private final class ShelfBadge: ShelfDropView {
     var activate: ((Bool) -> Void)?
     private let capsule: ShelfCapsule
     private var satelliteWidth: CGFloat?

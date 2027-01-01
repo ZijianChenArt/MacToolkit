@@ -10,7 +10,9 @@ bash work/qa/run-shelf.sh --check
 bash work/qa/run-hover.sh --check Sources
 ```
 
-第一条命令编译 arm64 应用、校验代码签名并运行十个模块的离线自测。最后一行输出应用路径，不影响正在使用的版本。首次构建需要联网获取并校验 [Sparkle 2.11.0](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)，许可文本随应用分发。
+第一条命令编译 arm64 应用、校验代码签名并运行14 项离线自测。最后一行输出应用路径，不影响正在使用的版本。首次构建需要联网获取并校验 [Sparkle 2.11.0](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)，许可文本随应用分发。
+
+运行 `bash work/qa/run-shelf.sh --touch-drop` 可在单屏上检查触控文件拖放。测试使用独立拖放板和临时文件，模拟触点、延迟交付、胶囊直达、取消与鼠标回退，不模拟物理触摸硬件。
 
 运行 `bash work/qa/run-shelf.sh --shared-tray` 可在一台 Mac 上用同一渲染器验证灵动岛和 32、38 点刘海高度下的开合、额度展开与底板渐变。测试使用独立偏好域，不会修改当前应用的材质。
 
@@ -60,7 +62,7 @@ bash work/qa/run-hover.sh --check Sources
 
 自 1.3.39 起，Sparkle 使用钥匙串账户 `local.chen.mactoolkit.v2`，应用标识仍为 `local.chen.mactoolkit`。请为签名密钥保留受保护的离线备份。当前清单为 `appcast-v2.xml`。旧客户端严格验证原签名，因此每次发布还要原样附带 `scripts/appcast-1.3.5.xml`，附件名为 `appcast.xml`。打包脚本核对固定校验值并复制旧清单。不要重新格式化该文件。旧版用户需手动升级一次。
 
-1. 递增 `Resources/Info.plist` 中的显示版本与整数构建号，更新 README 下载地址和 CHANGELOG。确认公开构建不使用个人开发身份。
+1. 递增 `Resources/Info.plist` 中的显示版本与整数构建号，更新 README 下载地址和 CHANGELOG。确认公开构建不使用个人开发身份。新安装默认关闭自动检查及下载安装。打包脚本同时校验这些默认值、更新源签名要求与应用标识。
 2. 运行 `./build.sh --stage`。在持有项目更新密钥的 Mac 上，用 Python 3.9 或更高版本运行下方命令。默认要求 Developer ID 和 Hardened Runtime。项目当前临时签名渠道需要显式追加 `--allow-adhoc`。
 3. 核对 `work/release/<版本号>/` 下的 ZIP、appcast-v2.xml、appcast.xml 和 SHA256SUMS.txt。打包脚本会重新解压 ZIP，验证包内文件、公钥、更新签名和校验和。
 4. 推送对应源码和版本标签，四个附件放入同一 GitHub Release。下载复查后再设置为最新版。不要手动编辑签名后的 XML。

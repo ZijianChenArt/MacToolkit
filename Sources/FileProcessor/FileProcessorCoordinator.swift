@@ -17,6 +17,7 @@ final class FileProcessorCoordinator: ObservableObject {
     var onPinImage: ((URL) -> Void)?
     private var clearStatusWork: DispatchWorkItem?
     private var cleanupTimer: Timer?
+    private var ownsCache = false
     private var activeTask: Task<Void, Never>?
     private var activeTaskID: UInt64 = 0
 
@@ -28,6 +29,7 @@ final class FileProcessorCoordinator: ObservableObject {
     // must never purge the running app's files or keep a scheduled timer alive.
     func startCacheMaintenance() {
         guard cleanupTimer == nil else { return }
+        ownsCache = true
         cleanCache(expiredOnly: true)
         let timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
@@ -37,6 +39,11 @@ final class FileProcessorCoordinator: ObservableObject {
         }
         timer.tolerance = 120
         cleanupTimer = timer
+    }
+
+    func pauseCacheMaintenance() {
+        cleanupTimer?.invalidate()
+        cleanupTimer = nil
     }
 
     func cleanCache(expiredOnly: Bool, completion: (() -> Void)? = nil) {
@@ -63,13 +70,11 @@ final class FileProcessorCoordinator: ObservableObject {
         activeTask = nil
         isBusy = false
         progress = nil
-        let ownsCache = cleanupTimer != nil
-        cleanupTimer?.invalidate()
-        cleanupTimer = nil
+        pauseCacheMaintenance()
         clearStatusWork?.cancel()
         clearStatusWork = nil
         LANShareServer.shared.stop()
-        if ownsCache { FileProcessorCache.cleanupOnExit() }
+        if ownsCache { FileProcessorCache.cleanupOnExit(); ownsCache = false }
     }
 
     func copyLastResult() {

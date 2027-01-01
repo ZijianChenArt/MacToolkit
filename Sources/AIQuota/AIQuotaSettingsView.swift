@@ -76,13 +76,6 @@ struct AIQuotaSettingsView: View {
         let enabled = m.modules.contains(.aiQuota)
 
         Section {
-            Toggle(isOn: m.toggle(.aiQuota)) {
-                Text("启用 AI 额度胶囊")
-                Text(enabled ? quota.statusSummary : "已关闭，不在刘海面板右下角显示")
-            }
-        }
-
-        Section {
             Toggle(isOn: $quota.onlyShowConnected) {
                 Text("仅显示已连接平台")
                 Text("未检测到或未获取额度的平台自动隐藏")

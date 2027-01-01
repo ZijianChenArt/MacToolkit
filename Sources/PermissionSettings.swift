@@ -38,7 +38,7 @@ extension IsletModel {
             PermissionCheck(title: "录屏与系统录音", detail: "用于截图和开合动效。动效画面不保存。", status: canCapture ? "已允许" : "未允许", missing: needsCapture, allowed: canCapture) { [weak self] in
                 self?.openCaptureAccess()
             },
-            PermissionCheck(title: accessName, detail: "调整滚动方向、发送映射按键和自动粘贴。", status: canPost ? "已允许" : "未允许", missing: needsPost, allowed: canPost) { [weak self] in
+            PermissionCheck(title: accessName, detail: "用于滚动方向、按键映射、语音小球和自动粘贴。", status: canPost ? "已允许" : "未允许", missing: needsPost, allowed: canPost) { [weak self] in
                 guard let self else { return }
                 if canPost { openPrivacy("Privacy_Accessibility") } else { authorize(input: false) }
             },
@@ -86,33 +86,25 @@ struct PermissionSettings: View {
             HStack(spacing: 10) {
                 Image(systemName: missing.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                     .font(.title).foregroundStyle(missing.isEmpty ? Color.green : .orange)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(missing.isEmpty ? "已启用的功能没有待处理权限" : "有 \(missing.count) 项权限待处理")
-                        .font(.headline)
-                    Text("从系统设置返回时会自动重新检测。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
+                Text(missing.isEmpty ? "没有待处理的权限" : "有 \(missing.count) 项权限待处理")
+                    .font(.headline)
                 Spacer()
                 Button("重新检测") { m.refresh() }
             }
             .padding(.vertical, 3)
         }
-        Section("权限状态") {
-            ForEach(missing + checks.filter { !$0.missing }, id: \.title) { row($0) }
-        }
         Section {
-            ForEach(m.optionalPermissions, id: \.title) { row($0) }
-        } header: {
-            Text("按需授权")
-        } footer: {
-            Text("这些权限在使用对应功能时由系统询问，请在系统设置中查看实际状态。")
-        }
-        Section {
-            Button("在访达中显示当前应用") {
-                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            ForEach(missing, id: \.title) { row($0) }
+            DisclosureGroup("其他权限与登录项") {
+                ForEach(checks.filter { !$0.missing } + m.optionalPermissions, id: \.title) { row($0) }
             }
-            Text("如果已勾选仍未生效，请在系统设置中移除旧条目，重新添加上方定位的 Mac 工具集，然后重启应用。")
-                .font(.callout).foregroundStyle(.secondary)
+            DisclosureGroup("已授权但未生效？") {
+                Text("在系统设置中移除旧条目，重新添加当前应用并重启 Mac 工具集。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("在访达中显示当前应用") {
+                    NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                }
+            }
         }
     }
 

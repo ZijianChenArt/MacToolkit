@@ -7,7 +7,7 @@ import Sparkle
 @MainActor
 final class ToolkitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @MainActor SPUStandardUserDriverDelegate {
     @Published private(set) var availableVersion: String?
-    @Published private(set) var automatic = true
+    @Published private(set) var automatic = false
     @Published private(set) var canCheck = false
     @Published private(set) var automaticInstall = false
     @Published private(set) var allowsAutomaticInstall = false

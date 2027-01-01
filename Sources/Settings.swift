@@ -169,6 +169,9 @@ private struct SidebarWidthEnforcer: NSViewRepresentable {
 struct SettingsRoot: View {
     @ObservedObject var m: IsletModel
     @State private var query = ""
+    @State private var trayExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("toolbox.hiddenShortcuts") private var hiddenShortcuts = 0
     @State private var ffmpegPathInput = MediaProcessor.customFFmpegPath
     @State private var detectedFFmpegPath: String? = nil
     @State private var cacheSizeLabel = "计算中…"
@@ -183,7 +186,7 @@ struct SettingsRoot: View {
 
     var filtered: [Pane] {
         let terms = [
-            "登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 液态玻璃 清透玻璃 常规玻璃 滚动边缘模糊 透明 外观 Liquid Glass 外接 屏幕 刘海 顶部 胶囊 默认显示 AI 额度 暂存盘 剪贴板 动效 托盘效果 托盘材质测试 仅底板",
+            "设置向导 引导 欢迎 功能 开关 登录 启动 后台 权限 自动 更新 版本 通用 菜单栏 工具箱 快捷工具 常用工具 液态玻璃 清透玻璃 常规玻璃 滚动边缘模糊 透明 外观 Liquid Glass 外接 屏幕 刘海 顶部 胶囊 默认显示 AI 额度 暂存盘 剪贴板 动效 托盘效果 托盘材质测试 仅底板",
             "鼠标 滚轮 自然 传统 反转 滑动 触控板 方向",
             "刘海 灵动岛 暂存 文件 处理 抠图 压缩 PDF ffmpeg 缓存 外接 屏幕 扩展 拖放 预览 背景 亮暗 录屏 权限 自适应",
             "快捷键 映射 语音 转发 外设 Option 按住 单击 键盘",
@@ -192,7 +195,8 @@ struct SettingsRoot: View {
             "AI 额度 Codex Claude Gemini Antigravity 反重力 胶囊 进度",
             "权限管理 辅助功能 系统与 App 保护覆盖 录屏 输入监控 剪贴板 局域网 自动化 文件与文件夹 登录项",
             "Duo 开盖 合盖 开合 转轴 角度 折叠 屏幕 模糊 动效 MacBook",
-            "语音 小球 悬浮 语音转文字 听写 光标 竖线 液态玻璃 快捷键 麦克风"
+            "语音 小球 悬浮 语音转文字 听写 光标 竖线 液态玻璃 快捷键 麦克风",
+            "显示器 外接 屏幕 亮度 对比度 音量 声音 静音 TCL 32X3A DDC 色温 暖色 冷色 色彩 RGB 增益 自定义 白平衡"
         ]
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ([.home, .permissions] + Pane.modules).filter {
@@ -223,19 +227,14 @@ struct SettingsRoot: View {
                         .padding(.vertical, 2)
                     }
                 }
-                if filtered.contains(.home) || filtered.contains(.permissions) {
-                    Section {
-                        if filtered.contains(.home) { sidebarRow(.home) }
-                        if filtered.contains(.permissions) {
-                            sidebarRow(.permissions, badge: m.missingPermissions)
-                        }
-                    }
-                }
-                let moduleItems = filtered.filter { Pane.modules.contains($0) }
-                if !moduleItems.isEmpty {
-                    Section {
-                        ForEach(moduleItems) { item in
-                            sidebarRow(item)
+                let matches = Set(filtered)
+                ForEach(Pane.groups.indices, id: \.self) { index in
+                    let items = Pane.groups[index].filter { matches.contains($0) }
+                    if !items.isEmpty {
+                        Section {
+                            ForEach(items) { item in
+                                sidebarRow(item, badge: item == .permissions ? m.missingPermissions : 0)
+                            }
                         }
                     }
                 }
@@ -250,17 +249,32 @@ struct SettingsRoot: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             Form {
-                switch m.pane {
-                case .home: home
-                case .permissions: PermissionSettings(m: m)
-                case .scroll: scrolling
-                case .shelf: shelf
-                case .keys: mapping
-                case .pin: screenPinView
-                case .clipboard: clipboardView
-                case .aiQuota: AIQuotaSettingsView(m: m)
-                case .duo: DuoSettings(m: m, duo: m.duo)
-                case .voiceOrb: VoiceOrbSettingsView(m: m)
+                let pane = m.pane
+                let isTool = Pane.modules.contains(pane)
+                if isTool {
+                    Section {
+                        Toggle(isOn: m.toggle(pane)) {
+                            Text(pane == .display ? "自动启用显示器控制" : "启用\(pane.title)")
+                            Text(pane.introduction)
+                        }
+                    }
+                }
+                if !isTool || m.modules.contains(pane) {
+                    switch m.pane {
+                    case .home: home
+                    case .permissions: PermissionSettings(m: m)
+                    case .scroll: scrolling
+                    case .shelf: shelf
+                    case .keys: mapping
+                    case .pin: screenPinView
+                    case .clipboard: clipboardView
+                    case .aiQuota: AIQuotaSettingsView(m: m)
+                    case .duo: DuoSettings(m: m, duo: m.duo)
+                    case .voiceOrb: VoiceOrbSettingsView(m: m)
+                    case .display: DisplaySettings(m: m)
+                    }
+                } else if pane == .clipboard && !m.clipboard.items.isEmpty {
+                    clipboardView
                 }
             }
             .formStyle(.grouped)
@@ -302,14 +316,23 @@ struct SettingsRoot: View {
             ToolkitIconView(pane: pane, size: 22)
             Text(pane.title)
                 .lineLimit(1)
+            if m.modules.contains(pane) {
+                Spacer()
+                enabledMark
+            }
         }
         .badge(badge)
         .tag(pane)
     }
 
-    private static let permissionUpdateHint = "更新后若已勾选仍提示未授权，请先点「−」移除旧条目，再点「+」重新添加并重启应用。"
+    private var enabledMark: some View {
+        Circle().fill(.green).frame(width: 7, height: 7)
+            .overlay(Circle().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
+            .accessibilityLabel("已开启")
+            .help("已开启")
+    }
+
     private static let permissionFixSteps: [String] = [
-        "因本应用使用本地临时签名，更新覆盖后 macOS 可能仍显示已勾选但实际失效。",
         "打开「系统设置 → 隐私与安全性」，进入对应权限（辅助功能 / 输入监控 / 录屏与系统录音）。",
         "选中旧的「Mac 工具集」，点击左下角「−」移除，再点击「+」重新添加本应用并打开开关。",
         "完成后退出并重新打开 Mac 工具集即可生效。"
@@ -322,32 +345,14 @@ struct SettingsRoot: View {
     // MARK: - Pane 0: 通用
     @ViewBuilder var home: some View {
         Section {
-            TrayAppearanceSettings()
-            Picker(selection: Binding(
-                get: { m.shelf.idleDisplay },
-                set: { m.shelf.idleDisplay = $0 }
-            )) {
-                ForEach(TopBarIdleDisplay.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
+            LabeledContent {
+                Button("设置向导") { m.showSetup() }
             } label: {
-                Text("顶部收起时显示")
-                Text("仅设置收起时的内容。暂存盘为空时优先打开剪贴板")
-            }
-            if m.shelf.idleDisplay == .aiQuota {
-                Picker("圆环显示周期", selection: Binding(
-                    get: { m.shelf.notchQuotaMode },
-                    set: { m.shelf.notchQuotaMode = $0 }
-                )) {
-                    ForEach(NotchQuotaMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+                HStack(spacing: 7) {
+                    if !m.modules.isEmpty { enabledMark }
+                    Text("已开启 \(m.modules.count) 项功能，共 \(Pane.modules.count) 项")
                 }
             }
-            DynamicIslandSettingsRows()
-        }
-
-        Section {
             if m.approval {
                 LabeledContent {
                     Button("登录项设置…") { SMAppService.openSystemSettingsLoginItems() }
@@ -361,15 +366,72 @@ struct SettingsRoot: View {
                     if !m.loginHint.isEmpty { Text(m.loginHint) }
                 }
             }
-            Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: { m.updates.setAutomatic($0) }))
-            Toggle(isOn: Binding(
-                get: { m.updates.automatic && m.updates.automaticInstall },
-                set: { m.updates.setAutomaticInstall($0) }
-            )) {
-                Text("自动下载并安装更新")
-                Text("从 GitHub 下载已签名的更新，使用中会推迟重启")
+        }
+        Section {
+            LabeledContent {
+                Menu("选择工具") {
+                    ForEach(Pane.shortcuts) { pane in
+                        let bit = 1 << pane.rawValue
+                        Toggle(pane.title, isOn: Binding(
+                            get: { hiddenShortcuts & bit == 0 },
+                            set: { selected in
+                                if selected { hiddenShortcuts &= ~bit } else { hiddenShortcuts |= bit }
+                            }))
+                    }
+                }.fixedSize()
+            } label: {
+                Text("菜单栏快捷工具")
+                Text("仅显示已开启的工具")
             }
-            .disabled(!m.updates.automatic || !m.updates.allowsAutomaticInstall)
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    trayExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(trayExpanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                    Text("顶部托盘与外观")
+                    Spacer()
+                }
+                .frame(minHeight: 24)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(trayExpanded ? "已展开" : "已收起")
+        }
+        // Native grouped form rows preserve label alignment, separators and spacing.
+        // Putting the rows inside a DisclosureGroup compresses them into one cell.
+        if trayExpanded {
+            Section {
+                Picker("收起时显示", selection: Binding(
+                    get: { m.shelf.idleDisplay },
+                    set: { m.shelf.idleDisplay = $0 }
+                )) {
+                    ForEach(TopBarIdleDisplay.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                if m.shelf.idleDisplay == .aiQuota {
+                    Picker("圆环显示周期", selection: Binding(
+                        get: { m.shelf.notchQuotaMode },
+                        set: { m.shelf.notchQuotaMode = $0 }
+                    )) {
+                        ForEach(NotchQuotaMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                }
+                DynamicIslandSettingsRows()
+            }
+            Section {
+                TrayAppearanceSettings()
+            }
+        }
+        Section {
             LabeledContent {
                 Button(m.updates.availableVersion == nil ? "检查更新…" : "查看更新…") {
                     m.updates.check()
@@ -379,16 +441,13 @@ struct SettingsRoot: View {
                 Text("软件更新")
                 Text(updateMessage)
             }
-        } footer: {
-            if !needsPermission {
-                footerActionBar {
-                    SettingsHelpButton(title: "更新后权限处理步骤", items: Self.permissionFixSteps)
-                }
+            Toggle("自动检查更新", isOn: Binding(get: { m.updates.automatic }, set: { m.updates.setAutomatic($0) }))
+            if m.updates.automatic && m.updates.allowsAutomaticInstall {
+                Toggle("自动下载并安装更新", isOn: Binding(
+                    get: { m.updates.automaticInstall },
+                    set: { m.updates.setAutomaticInstall($0) }
+                ))
             }
-        }
-
-        if needsPermission {
-            accessSection(showHelpButton: true)
         }
     }
 
@@ -398,6 +457,7 @@ struct SettingsRoot: View {
         if m.screenPin.isCapturing { return "正在截图，完成后即可更新" }
         if m.screenPin.activeCount > 0 { return "请先保存并关闭贴图后再检查更新" }
         if LANShareServer.shared.isActive { return "局域网传输进行中" }
+        if m.display.playback != nil || m.display.starting { return "停止显示器软件音量后即可更新" }
         if m.keys.busyForUpdate { return "完成按键操作后即可更新" }
         if let version = m.updates.availableVersion { return "新版本 \(version) 已可用" }
         return "当前版本 \(appVersion)"
@@ -419,15 +479,8 @@ struct SettingsRoot: View {
                 Text(m.guidance.isEmpty ? "在「隐私与安全性 → \(isListen ? "输入监控" : m.accessName)」中允许 Mac 工具集" : m.guidance)
             }
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(Self.permissionUpdateHint)
-                extraFooter()
-            }
+            extraFooter()
         }
-    }
-
-    @ViewBuilder private func accessSection(showHelpButton: Bool, listen: Bool? = nil) -> some View {
-        accessSection(showHelpButton: showHelpButton, listen: listen) { EmptyView() }
     }
 
     private func footerActionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -445,15 +498,6 @@ struct SettingsRoot: View {
     // MARK: - Pane 1: 暂存盘
     @ViewBuilder var shelf: some View {
         Section {
-            Toggle(isOn: m.toggle(.shelf)) {
-                Text("启用暂存盘")
-                if m.shelf.count > 0 {
-                    Text("已暂存 \(m.shelf.count) 项")
-                }
-            }
-        }
-
-        Section {
             LabeledContent {
                 Button("权限管理…") { m.navigate(.permissions) }
             } label: {
@@ -466,62 +510,64 @@ struct SettingsRoot: View {
             Toggle("图片和视频缩略图", isOn: $mediaPreviews)
             Toggle(isOn: $dockPreviews) {
                 Text("读取 Dock 原件")
-                Text("开启后可能请求文件夹访问权限")
+                Text("可能需要文件夹访问权限")
             }
             .disabled(!mediaPreviews)
         }
 
         Section {
-            LabeledContent {
-                HStack(spacing: 6) {
-                    TextField("", text: $ffmpegPathInput, prompt: Text("自动检测"))
-                        .accessibilityLabel("FFmpeg 可执行文件路径")
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.leading)
-                        .frame(width: 148)
-                        .onChange(of: ffmpegPathInput) { _, value in
-                            MediaProcessor.customFFmpegPath = value
-                        }
-                        .task(id: ffmpegPathInput) {
-                            // Editing a network path must not probe it on every keystroke.
-                            try? await Task.sleep(for: .milliseconds(180))
-                            guard !Task.isCancelled else { return }
-                            let path = await Task.detached(priority: .utility) {
-                                MediaProcessor.resolveFFmpegPath()
-                            }.value
-                            if !Task.isCancelled { detectedFFmpegPath = path }
-                        }
-                    Button("选择…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = true
-                        panel.canChooseDirectories = false
-                        panel.begin { response in
-                            guard response == .OK, let url = panel.url else { return }
-                            Task { @MainActor in
-                                ffmpegPathInput = url.path
+            DisclosureGroup("文件处理与缓存") {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        TextField("", text: $ffmpegPathInput, prompt: Text("自动检测"))
+                            .accessibilityLabel("FFmpeg 可执行文件路径")
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: 148)
+                            .onChange(of: ffmpegPathInput) { _, value in
+                                MediaProcessor.customFFmpegPath = value
+                            }
+                            .task(id: ffmpegPathInput) {
+                                // Editing a network path must not probe it on every keystroke.
+                                try? await Task.sleep(for: .milliseconds(180))
+                                guard !Task.isCancelled else { return }
+                                let path = await Task.detached(priority: .utility) {
+                                    MediaProcessor.resolveFFmpegPath()
+                                }.value
+                                if !Task.isCancelled { detectedFFmpegPath = path }
+                            }
+                        Button("选择…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = true
+                            panel.canChooseDirectories = false
+                            panel.begin { response in
+                                guard response == .OK, let url = panel.url else { return }
+                                Task { @MainActor in
+                                    ffmpegPathInput = url.path
+                                }
                             }
                         }
                     }
+                } label: {
+                    Text("FFmpeg 路径")
+                    Text(detectedFFmpegPath.map { "已检测：\($0)" } ?? "未检测到，用于视频压缩与转 GIF")
                 }
-            } label: {
-                Text("FFmpeg 路径")
-                Text(detectedFFmpegPath.map { "已检测：\($0)" } ?? "未检测到，用于视频压缩与转 GIF")
-            }
-            LabeledContent {
-                Button(m.shelf.processor.isCleaningCache ? "清理中…" : "清理缓存") {
-                    m.shelf.processor.cleanCache(expiredOnly: false) {
-                        Task {
-                            cacheSizeLabel = await Task.detached(priority: .utility) {
-                                FileProcessorCache.formattedCacheSize()
-                            }.value
+                LabeledContent {
+                    Button(m.shelf.processor.isCleaningCache ? "清理中…" : "清理缓存") {
+                        m.shelf.processor.cleanCache(expiredOnly: false) {
+                            Task {
+                                cacheSizeLabel = await Task.detached(priority: .utility) {
+                                    FileProcessorCache.formattedCacheSize()
+                                }.value
+                            }
                         }
                     }
+                    .disabled(!m.shelf.processor.canCleanCache)
+                } label: {
+                    Text("处理缓存")
+                    Text(m.shelf.processor.canCleanCache || m.shelf.processor.isCleaningCache
+                         ? "当前占用：\(cacheSizeLabel)" : "暂存、贴图或处理任务结束后可清理")
                 }
-                .disabled(!m.shelf.processor.canCleanCache)
-            } label: {
-                Text("处理缓存")
-                Text(m.shelf.processor.canCleanCache || m.shelf.processor.isCleaningCache
-                     ? "当前占用：\(cacheSizeLabel)" : "暂存、贴图或处理任务结束后可清理")
             }
         } footer: {
             footerActionBar {
@@ -550,15 +596,6 @@ struct SettingsRoot: View {
 
     // MARK: - Pane 2: 截图贴图
     @ViewBuilder var screenPinView: some View {
-        Section {
-            Toggle(isOn: m.toggle(.pin)) {
-                Text("启用截图贴图")
-                if m.screenPin.activeCount > 0 {
-                    Text("当前悬浮 \(m.screenPin.activeCount) 张贴图")
-                }
-            }
-        }
-
         Section {
             LabeledContent {
                 HotkeyRecorderButton(
@@ -614,33 +651,26 @@ struct SettingsRoot: View {
         let showAccess = m.modules.contains(.clipboard) && !m.canPost
 
         Section {
-            Toggle(isOn: m.toggle(.clipboard)) {
-                Text("启用剪贴板历史")
-                if m.modules.contains(.clipboard) {
-                    Text("已记录 \(m.clipboard.items.count) 条")
+            if m.modules.contains(.clipboard) {
+                LabeledContent {
+                    HotkeyRecorderButton(
+                        spec: Binding(get: { m.clipboard.hotkey }, set: { m.clipboard.hotkey = $0 }),
+                        defaultSpec: .defaultClipboard
+                    )
+                } label: {
+                    Text("呼出快捷键")
+                    if m.modules.contains(.clipboard) && !m.clipboard.hotkeyRegistered {
+                        Text("快捷键与系统或其他功能冲突，请重新录制")
+                            .foregroundStyle(.orange)
+                    }
                 }
-            }
-        }
-
-        Section {
-            LabeledContent {
-                HotkeyRecorderButton(
-                    spec: Binding(get: { m.clipboard.hotkey }, set: { m.clipboard.hotkey = $0 }),
-                    defaultSpec: .defaultClipboard
-                )
-            } label: {
-                Text("呼出快捷键")
-                if m.modules.contains(.clipboard) && !m.clipboard.hotkeyRegistered {
-                    Text("快捷键与系统或其他功能冲突，请重新录制")
-                        .foregroundStyle(.orange)
-                }
-            }
-            Picker("最大保留条数", selection: Binding(
-                get: { m.clipboard.maxItems },
-                set: { m.clipboard.maxItems = $0 }
-            )) {
-                ForEach([50, 100, 200, 500], id: \.self) { count in
-                    Text("\(count) 条").tag(count)
+                Picker("最大保留条数", selection: Binding(
+                    get: { m.clipboard.maxItems },
+                    set: { m.clipboard.maxItems = $0 }
+                )) {
+                    ForEach([50, 100, 200, 500], id: \.self) { count in
+                        Text("\(count) 条").tag(count)
+                    }
                 }
             }
             LabeledContent {
@@ -666,7 +696,7 @@ struct SettingsRoot: View {
                 }
             }
         } footer: {
-            if !showAccess {
+            if !showAccess && m.modules.contains(.clipboard) {
                 clipboardFooterBar
             }
         }
@@ -712,10 +742,6 @@ struct SettingsRoot: View {
         let showAccess = m.modules.contains(.scroll) && !m.canPost
 
         Section {
-            Toggle("启用滚动方向", isOn: m.toggle(.scroll))
-        }
-
-        Section {
             Picker(selection: m.direction(mouse: true)) {
                 Text("传统滚动").tag(false)
                 Text("自然滚动").tag(true)
@@ -746,10 +772,6 @@ struct SettingsRoot: View {
     // MARK: - Pane 5: 按键映射
     @ViewBuilder var mapping: some View {
         let showAccess = m.modules.contains(.keys) && needsPermission
-
-        Section {
-            Toggle("启用按键映射", isOn: m.toggle(.keys))
-        }
 
         if showAccess {
             KeyRulesView(engine: m.keys, edit: m.editRule, showFooterHelp: false)
@@ -796,7 +818,7 @@ private struct TrayAppearanceSettings: View {
     var body: some View {
         Toggle(isOn: $glass.qualityEdgeBlur) {
             Text("滚动边缘模糊")
-            Text(reduceTransparency ? "系统已开启「减少透明度」，列表边缘仅渐隐。" : "让剪贴板列表的上下边缘逐渐模糊。关闭后仅渐隐。")
+            Text(reduceTransparency ? "系统已开启「减少透明度」，列表边缘仅渐隐。" : "滚动时模糊剪贴板列表的上下边缘。")
         }
         .disabled(reduceTransparency)
         LiquidGlassSettingsRow()
@@ -808,29 +830,28 @@ private struct LiquidGlassSettingsRow: View {
     @ObservedObject private var glass = GlassAppearance.shared
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 20) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("液态玻璃材质")
-                    .font(.system(size: 13))
-                Text("适用于托盘中启用玻璃的元素，以及贴图和标注。")
-                    .font(.system(size: 11))
+                Text("用于托盘、贴图和标注。")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 12)
-            VStack(spacing: 10) {
-                previewCard
                 Picker("液态玻璃材质", selection: $glass.level) {
                     ForEach(GlassAppearance.Level.allCases, id: \.self) { level in
                         Text(level.title).tag(level)
                     }
                 }
-                .pickerStyle(.segmented)
                 .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .padding(.top, 8)
             }
-            .frame(width: 280)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            previewCard
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 9)
     }
 
     private var previewCard: some View {
@@ -987,7 +1008,8 @@ private struct LiquidGlassSettingsRow: View {
             .padding(.bottom, 34)
             .environment(\.colorScheme, .dark)
         }
-        .frame(width: 280, height: 136)
+        .frame(minWidth: 232, maxWidth: 280, minHeight: 136, maxHeight: 136)
+        .layoutPriority(-1)
         .clipShape(cardShape)
         .overlay(cardShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
     }

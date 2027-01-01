@@ -21,7 +21,8 @@ final class ScrollEngine: ObservableObject {
     private var cachedSystemNatural = true
     private var swipeDirObserver: NSObjectProtocol?
 
-    init() {
+    private func observeSystemDirection() {
+        guard swipeDirObserver == nil else { return }
         swipeDirObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("AppleSwipeScrollDirection"),
             object: nil,
@@ -38,6 +39,7 @@ final class ScrollEngine: ObservableObject {
         self.trackpadNatural = trackpadNatural
         guard enabled else { stop(); return }
         self.enabled = true
+        observeSystemDirection()
         if applications == nil {
             // KVO also covers menu-bar-only apps, without polling for processes.
             applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
@@ -125,6 +127,10 @@ final class ScrollEngine: ObservableObject {
 
     func stop() {
         enabled = false
+        if let swipeDirObserver {
+            DistributedNotificationCenter.default().removeObserver(swipeDirObserver)
+            self.swipeDirObserver = nil
+        }
         applications = nil
         mos = nil
         logitechPIDs.removeAll()

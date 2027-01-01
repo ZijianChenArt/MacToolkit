@@ -2,8 +2,8 @@
 # No GUI by default. Run --run on a Mac with both a notched display and a normal display.
 set -euo pipefail
 case "${1:---check}" in
-    --check|--shared-tray|--run|--clipboard|--processing|--groups|--groups-low|--markup) ;;
-    *) echo 'Usage: run-shelf.sh [--check|--shared-tray|--run|--clipboard|--processing|--groups|--groups-low|--markup]' >&2; exit 64 ;;
+    --check|--shared-tray|--touch-drop|--run|--clipboard|--processing|--groups|--groups-low|--markup) ;;
+    *) echo 'Usage: run-shelf.sh [--check|--shared-tray|--touch-drop|--run|--clipboard|--processing|--groups|--groups-low|--markup]' >&2; exit 64 ;;
 esac
 
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -22,7 +22,7 @@ test -f Sources/ShelfController.swift && test -f Sources/ShelfCanvas.swift || {
     cat "$here/VirtualInput.swift"
     for file in Sources/Shelf*.swift; do
         printf '\n'
-        sed -E 's/NSEvent\.(mouseLocation|pressedMouseButtons|addGlobalMonitorForEvents|addLocalMonitorForEvents|removeMonitor)/ShelfTestInput.\1/g' "$file"
+        sed -E 's/let dragBoard = NSPasteboard\(name: \.drag\)/let dragBoard = NSPasteboard.withUniqueName()/;s/NSEvent\.(mouseLocation|pressedMouseButtons|addGlobalMonitorForEvents|addLocalMonitorForEvents|removeMonitor)/ShelfTestInput.\1/g' "$file"
     done
     printf '\n'
     if [ "${1:---check}" != --clipboard ]; then cat "$here/ShelfTests.swift" "$here/GroupTests.swift" "$here/PinMarkupTests.swift"; fi
@@ -65,6 +65,10 @@ if [ "${1:---check}" = --shared-tray ]; then
     plutil -replace CFBundleIdentifier -string "local.chen.mactoolkit.qa.$(uuidgen)" "$workdir/Contents/Info.plist"
     mkdir "$workdir/fixtures"
     CFFIXED_USER_HOME="$workdir/fixtures" "$workdir/ShelfHarness" --shared-tray
+elif [ "${1:---check}" = --touch-drop ]; then
+    plutil -replace CFBundleIdentifier -string "local.chen.mactoolkit.qa.$(uuidgen)" "$workdir/Contents/Info.plist"
+    mkdir "$workdir/fixtures"
+    CFFIXED_USER_HOME="$workdir/fixtures" "$workdir/ShelfHarness" "$workdir/fixtures" --touch-drop
 elif [ "${1:---check}" = --processing ] || [ "${1:-}" = --groups ] || [ "${1:-}" = --groups-low ]; then
     # The real codecs write to Library/Caches. Isolate their output from the running app.
     mkdir "$workdir/fixtures"

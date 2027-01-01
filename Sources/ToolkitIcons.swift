@@ -5,10 +5,6 @@ import SwiftUI
 enum ToolkitIcons {
     private static var cache: [String: NSImage] = [:]
 
-    static func menuBadgeImage(for pane: Pane) -> NSImage {
-        image(for: pane, size: 22, inset: 0.5)
-    }
-
     static func image(for pane: Pane, size: CGFloat, inset: CGFloat = 0) -> NSImage {
         let key = "\(pane.rawValue)_\(Int(size * 10))_\(Int(inset * 10))"
         if let cached = cache[key] { return cached }
@@ -125,6 +121,7 @@ enum ToolkitIcons {
         case .keys:      return (0x6D6AF8, 0x4942DC)
         case .aiQuota:   return (0x22C58B, 0x0D9468)
         case .duo:       return (0x51BCFF, 0x3058CC)
+        case .display:   return (0x41BBFD, 0x135AE8)
         case .voiceOrb:  return (0xFF5D8F, 0xE0245E)
         }
     }
@@ -185,6 +182,16 @@ enum ToolkitIcons {
                 cg.addLine(to: CGPoint(x: 50 + width / 2, y: 38 + 8*i))
                 cg.strokePath()
             }
+        case .display:
+            cg.setLineWidth(6)
+            cg.setLineCap(.round)
+            cg.addPath(CGPath(roundedRect: CGRect(x: 16, y: 22, width: 68, height: 45), cornerWidth: 6, cornerHeight: 6, transform: nil))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: 50, y: 67))
+            cg.addLine(to: CGPoint(x: 50, y: 79))
+            cg.move(to: CGPoint(x: 35, y: 79))
+            cg.addLine(to: CGPoint(x: 65, y: 79))
+            cg.strokePath()
         case .voiceOrb:
             drawVoiceMic(in: cg)
         }

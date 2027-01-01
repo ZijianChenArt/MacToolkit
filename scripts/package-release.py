@@ -61,8 +61,10 @@ def check_app(app, allow_adhoc=False):
     require(info["CFBundleIdentifier"] == BUNDLE_ID, "应用标识不匹配")
     require(info.get("SUFeedURL") == FEED, f"应用的 SUFeedURL 应为 {FEED}")
     for key in ("SUVerifyUpdateBeforeExtraction", "SURequireSignedFeed",
-                "SURequireFeedBundleIdentifier", "SUEnableAutomaticChecks"):
+                "SURequireFeedBundleIdentifier"):
         require(info.get(key) is True, f"应用未开启 {key}")
+    for key in ("SUEnableAutomaticChecks", "SUAutomaticallyUpdate"):
+        require(info.get(key) is False, f"首次安装应默认关闭 {key}")
     for key in ("CFBundleShortVersionString", "CFBundleVersion", "LSMinimumSystemVersion"):
         val = info[key]
         require(isinstance(val, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", val), f"无效的 {key}")
