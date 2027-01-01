@@ -4,13 +4,13 @@
 
 把文件拖到屏幕顶部，打包、转换，再拖到要用的地方。
 
-**[下载公开版 1.3.39 · ZIP](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.39/MacToolkit-1.3.39.zip)**　·　[公开版记录](CHANGELOG.md)　·　[文件处理指南](docs/file-processing.md)　·　[所有版本](https://github.com/ZijianChenArt/MacToolkit/releases)
+**[下载公开版 1.3.42 · ZIP](https://github.com/ZijianChenArt/MacToolkit/releases/download/v1.3.42/MacToolkit-1.3.42.zip)**　·　[公开版记录](CHANGELOG.md)　·　[文件处理指南](docs/file-processing.md)　·　[所有版本](https://github.com/ZijianChenArt/MacToolkit/releases)
 
 Apple 芯片 · macOS 26 及以上 · 菜单栏应用
 
 </div>
 
-**升级到 1.3.39（构建 54）**　旧版更新签名密钥已丢失。使用 1.3.5 或其他旧版时，请从上方发行页下载新版，退出旧版后在原位置替换一次。新版默认每天自动检查，可在「设置 → 通用」开启「自动下载并安装更新」。旧通道保留在 1.3.5，不会提示本次升级。
+**升级到 1.3.42（构建 57）**　菜单栏的工具箱图标比 1.3.39 更大，点击范围保持不变。已安装 1.3.39 或更高版本时，可在应用内检查更新。更早的版本使用旧签名密钥，需从上方下载新版，退出旧版后在原位置手动替换一次。
 
 **托盘和剪贴板**　顶部按钮轻微回弹，搜索栏和筛选按钮回弹稍大，底部按钮保留原有动效。截图贴图优先按系统记录的选区定位。macOS 27 上的副岛、暂存文件和语音小球接入直接触摸手势。触屏点开后，面板外的第一下点按用于收起面板。剪贴板与暂存盘默认只有底板使用液态玻璃，按钮和信息卡使用普通样式，列表边缘渐隐。剪贴板和暂存盘的顶部保持纯黑，底部默认有 80 点逐渐透出玻璃。剪贴板展开 AI 额度时，玻璃渐变从原位延伸到新底边，接近下沿才完全透光。面板阴影只留在外侧。[剪贴板条目渐隐](docs/clipboard-edges.md)延伸至面板上沿和下沿，展开 AI 额度时下方渐隐随面板拉长。「顶部收起时显示」只决定副岛显示什么。没有暂存文件时，点击或悬停副岛会在下方打开剪贴板，即使历史为空也会显示剪贴板页。已有暂存文件时优先打开暂存盘。设置窗口可用 ⌘W 关闭。原生液态玻璃语音小球可直接拖动，右键选择悬浮位置可重置。AI 额度以独立黑色胶囊显示在相机右侧，默认间隔 8 点。系统出现紧凑活动时，按避让设置，胶囊会等系统边界稳定后平滑右移，或立即隐藏。活动结束后滑回原位。开启辅助功能权限后，也能识别菜单栏内常驻的系统胶囊。指针经过两颗胶囊的间隙时，副岛保持原位。视频处理会自动查找 `~/Library/Application Support/MacToolkit/bin/ffmpeg`，该文件单独安装。
 
@@ -18,11 +18,11 @@ Apple 芯片 · macOS 26 及以上 · 菜单栏应用
 
 ## 首次安装公开版
 
-1. 下载 **MacToolkit-1.3.39.zip**，解压，把「Mac 工具集.app」拖入「应用程序」。直接使用无需 Xcode 或 GitHub 账号。
+1. 下载 **MacToolkit-1.3.42.zip**，解压，把「Mac 工具集.app」拖入「应用程序」。直接使用无需 Xcode 或 GitHub 账号。
 2. 从「应用程序」启动。点击菜单栏的工具箱图标进入设置。在「通用」中打开需要的功能，在「权限管理」中查看授权状态。
 3. 从访达拖两个文件到屏幕顶部中央，出现提示后松手。选「打包压缩 → ZIP」，等新压缩包出现在暂存盘，再把它拖到桌面。
 
-> **安装提醒**　公开版使用临时签名，尚未通过 Apple Developer ID 签名和公证。若 macOS 提示无法验证开发者，请核对[发行页和校验文件](https://github.com/ZijianChenArt/MacToolkit/releases/tag/v1.3.39)，再参考 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。如果系统提示文件损坏或含恶意软件，请停止安装。
+> **安装提醒**　公开版使用临时签名，尚未通过 Apple Developer ID 签名和公证。若 macOS 提示无法验证开发者，请核对[发行页和校验文件](https://github.com/ZijianChenArt/MacToolkit/releases/tag/v1.3.42)，再参考 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。如果系统提示文件损坏或含恶意软件，请停止安装。
 
 ## 暂存盘
 
@@ -125,6 +125,6 @@ Apple 芯片 · macOS 26 及以上 · 菜单栏应用
 
 **更新后已勾选权限仍无效**　临时签名会随构建变化。先在「权限管理」点「在访达中显示当前应用」，核对实际安装位置。只对失效的权限，在系统设置中移除旧条目，重新添加当前应用，再退出并重新打开。
 
-**想验证下载包**　从同一发行页下载 ZIP 和 SHA256SUMS.txt，在下载目录执行 `shasum -a 256 MacToolkit-1.3.39.zip`，与校验文件中对应行比较。应用内更新通过 Sparkle 校验[更新源](https://github.com/ZijianChenArt/MacToolkit/releases/latest/download/appcast-v2.xml)与安装包签名。
+**想验证下载包**　从同一发行页下载 ZIP 和 SHA256SUMS.txt，在下载目录执行 `shasum -a 256 MacToolkit-1.3.42.zip`，与校验文件中对应行比较。应用内更新通过 Sparkle 校验[更新源](https://github.com/ZijianChenArt/MacToolkit/releases/latest/download/appcast-v2.xml)与安装包签名。
 
 [构建与发布说明](docs/build.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/ZijianChenArt/MacToolkit/issues)

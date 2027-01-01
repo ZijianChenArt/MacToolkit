@@ -440,8 +440,8 @@ final class IsletApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             return NSImage(systemSymbolName: "briefcase.fill", accessibilityDescription: "Mac 工具集") ?? NSImage()
         }
         let targetSize = NSSize(width: 19, height: 18)
-        // Case.svg 的可见图形占画布约 66% × 60%。保留按钮范围，只缩小居中的工具箱。
-        let side: CGFloat = 20
+        // Case.svg 的可见图形占画布约 66% × 60%，居中绘制约 15.6 × 14.1 点。
+        let side: CGFloat = 23.70375
         let cropped = NSImage(size: targetSize, flipped: false) { bounds in
             source.draw(
                 in: NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2,
